@@ -119,6 +119,11 @@
 - H-01 | Wrapper forks before its hook fast path
 - H-02 | A hook can start a build
 - H-03 | hooks::run parses the whole payload before the has_state check
+- I11-01 | The binary-missing fallback fails closed after every feature is done
+- I11-02 | The README offers an in-session rebuild via .checkpoint/lmc, but the fallback blocks that Bash call
+- I11-03 | The reviewer passed spec-named invalid-CSV failures (Infinity traceback, NaN accepted) as nits
+- I11-04 | 'Not yet' at approval is logged as kind approve, result pass
+- I11-06 | The launcher comment says 'A hook never builds', but the SessionStart hook builds
 
 # Deferred (needs the owner)
 - I2-03 (part: signer identity) |  | Needs a product decision. Any typed text is accepted as a signer's name, and tier 2 "distinct" is string inequality. lmc has no identity source to check against. The rest of I2-03 (what the sign-off question shows) is fixed.
@@ -129,3 +134,4 @@
 - I8-10 | Decision pop-ups show the internal tag and sign-off offers only 'Not yet' and 'Replan' | By design: the hook matches an answer by the tag in the question text, in the `answers` object and in the text form of the tool result. Moving the tag elsewhere needs a live check that every form still carries it. A sign-off is a typed name, so no option can stand for it
 - I8-14 (part: context growth) | Nested session context grew about 10 points in the TUI leg for one small build round | Rests on the runner's report only (status line 25% to 35%); no evidence file confirms it. The improvised steps that I8-02 forced are the likely cause; measure again in a live run with foreground agents
 - I10-09 | 13 assumption confirmations, all answered Confirm | Owner decision, same as deferred I5-09
+- I11-05 | A pre-approval gate deny leaves no ledger row | Not a fault: README promises deny rows only for irreversible rules; logging every pre-approval deny is a new audit feature for the owner to decide.

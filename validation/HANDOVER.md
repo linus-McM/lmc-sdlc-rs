@@ -67,14 +67,21 @@ Resume works from that session only.
 | L9 | tamper-and-abandon | `v3-L09-...` | done, 7 fixed | `42984da` |
 | L10 | capstone | `v3-L10-...` | done, 7 fixed, 1 deferred | `c103385` |
 | (launcher) | hook review findings H-01 to H-03 | none | 3 fixed, no live run yet | `f132d13` |
-| L11 | launcher-and-regression | `v4-L11-...` | running | |
+| L11 | launcher-and-regression | `v4-L11-...` | done, 3 minor functional issues; 5 fixed, 1 deferred | `78f1b12` |
 
-No run has been clean, so the plugin is **not validated**: the ten-iteration limit was reached
-with L10. Functional or major plugin issues per run, in the order run: 15, 16, 20, 17, 14, 6, 6
-(L8), 6 (L5), 4 (L9), 5 (L10). Iteration 11 is extra, asked for by the owner to cover the launcher
-fix; one run cannot give two clean runs in a row. 120 issues are fixed (fixed-issue log). At
-`f132d13`: `cargo test` 118 passed, clippy with `-D warnings` clean, `scripts/lmc-bin` rebuilt,
-`claude plugin validate` passed (as reported by the refactor step).
+**The loop is finished. No workflow is running. The plugin is not validated**: no run of the 11 was
+clean. Functional or major plugin issues per run, in the order run: 15, 16, 20, 17, 14, 6, 6 (L8),
+6 (L5), 4 (L9), 5 (L10), 3 (L11). Every run reached `done` with a correct deliverable. L11 found no
+blocker or major issue and no regression of a fixed issue. 125 issues are fixed and 9 entries are
+deferred (fixed-issue log). The last fix commit, `78f1b12`, has had no live run.
+
+Checked by the second session at `78f1b12`: `cargo test` 119 passed, clippy with `-D warnings` clean,
+`scripts/lmc-bin` current, `claude plugin validate` passed.
+
+Live evidence from L11 for the launcher fix: the gate hooks fired through the new `hooks.json`
+commands, a second feature waited for its own approval, and no gate hook started cargo while
+`lmc-bin` was missing. Not shown live: the Stop hook holding a build (the coordinator never tried to
+stop early), and the post-edit and post-bash plan-sync logic (no off-plan file was written).
 
 The L8 fix was made on branch `lmc-l8-fix` (worktree `.claude/worktrees/lmc-l8-fix`), rebased onto
 the L5 fix and fast-forwarded into this branch. The L8 issue list is in
@@ -128,6 +135,9 @@ and 2 were checked against `lmc-sdlc/scripts/lmc` at `4415036` and hold. Timings
 Fixed as H-01, H-02 and H-03: hooks.json starts `lmc-bin` directly and falls back to `scripts/lmc`
 (9.4 ms to 4.7 ms per hook, measured); a hook never builds (no state: exit 0; state: `pre-tool` exits
 2, other hooks exit 1). L11 is the live run for it.
+
+- **I11-05.** A gate deny before approval leaves no ledger row. The README promises deny rows only
+  for irreversible rules; logging every deny is a new audit feature.
 
 ## How to continue
 
