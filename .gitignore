@@ -1,0 +1,4 @@
+.DS_Store
+lmc-sdlc/scripts/lmc-bin
+lmc-sdlc/scripts/lmc-bin.tmp
+lmc-sdlc/scripts/.build.lock/

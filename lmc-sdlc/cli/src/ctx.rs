@@ -1,0 +1,510 @@
+//! Project root, the gate-owned state file, the append-only ledger, and small shared helpers.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const GATE: &str = ".checkpoint";
+pub const WORK: &str = "lmc";
+pub const RETURNS_CAP: u32 = 3; // CHECKPOINT §11.3
+pub const PLANNER_CAP: u32 = 3;
+pub const DIAGRAM_TRIES: u32 = 2;
+/// Under $HOME: the tamper seals, one per project.
+pub const SEAL_DIR: &str = ".lmc/seals";
+
+/// An expected refusal. `main` turns it into `{"ok": false, "reason": ..., ...extra}`.
+#[derive(Debug)]
+pub struct Blocked {
+    pub reason: String,
+    pub extra: Map<String, Value>,
+}
+
+pub type Res<T> = Result<T, Blocked>;
+
+pub fn fail<T>(reason: impl Into<String>) -> Res<T> {
+    Err(Blocked {
+        reason: reason.into(),
+        extra: Map::new(),
+    })
+}
+
+pub fn fail_with<T>(reason: impl Into<String>, extra: Value) -> Res<T> {
+    let extra = match extra {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    Err(Blocked {
+        reason: reason.into(),
+        extra,
+    })
+}
+
+pub fn io<T, E: std::fmt::Display>(what: &str, r: Result<T, E>) -> Res<T> {
+    r.map_err(|e| Blocked {
+        reason: format!("{what}: {e}"),
+        extra: Map::new(),
+    })
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct TaskState {
+    pub status: String,
+    #[serde(default)]
+    pub returns: u32,
+    #[serde(default)]
+    pub start: Option<u64>,
+    #[serde(default)]
+    pub dispatched: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Answer {
+    pub text: String,
+    #[serde(default)]
+    pub question: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Approved {
+    pub plan: String,
+    pub spec: String,
+    pub tier: i64,
+    #[serde(default)]
+    pub head: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct DiagramState {
+    pub key: String,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub opened: bool,
+    #[serde(default)]
+    pub problems: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct State {
+    pub version: u32,
+    pub slug: String,
+    pub title: String,
+    pub phase: String,
+    pub spec: String,
+    #[serde(default)]
+    pub tasks: BTreeMap<String, TaskState>,
+    #[serde(default)]
+    pub answers: BTreeMap<String, Answer>,
+    #[serde(default)]
+    pub signoffs: Vec<String>,
+    #[serde(default)]
+    pub approved: Option<Approved>,
+    #[serde(default)]
+    pub planner_rounds: u32,
+    #[serde(default)]
+    pub checked: Option<String>,
+    #[serde(default)]
+    pub diagram: DiagramState,
+    #[serde(default)]
+    pub verify_seq: Option<u64>,
+    #[serde(default)]
+    pub verify_escalated: bool,
+    #[serde(default)]
+    pub abandoned: bool,
+    /// The human asked for a change before approval; the next `lmc next` sends the planner back.
+    #[serde(default)]
+    pub revise: bool,
+    /// The human decision lmc is waiting on (asked with AskUserQuestion).
+    #[serde(default)]
+    pub pending: Option<Pending>,
+    /// The human said "not now": wait for them instead of asking again.
+    #[serde(default)]
+    pub held: bool,
+    #[serde(default)]
+    pub decision_seq: u64,
+    /// The command driving `lmc next`: "plan" (/lmc-sdlc:plan) or "build" (/lmc-sdlc:run).
+    /// None runs both stages in one loop.
+    #[serde(default)]
+    pub stage: Option<String>,
+    /// The plan stage ended at approval and handed over to /lmc-sdlc:run; until a build-stage
+    /// `lmc next`, the Stop hook lets the session end.
+    #[serde(default)]
+    pub handoff: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Pending {
+    pub id: String,
+    pub kind: String,
+    pub question: String,
+}
+
+pub struct Ctx {
+    pub root: PathBuf,
+    pub gate: PathBuf,
+}
+
+impl Ctx {
+    pub fn discover() -> Ctx {
+        for key in ["LMC_ROOT", "CLAUDE_PROJECT_DIR"] {
+            if let Ok(v) = std::env::var(key) {
+                if !v.is_empty() {
+                    return Ctx::at(PathBuf::from(v));
+                }
+            }
+        }
+        let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        for d in here.ancestors() {
+            if d.join(GATE).join("state.json").exists() {
+                return Ctx::at(d.to_path_buf());
+            }
+        }
+        for d in here.ancestors() {
+            if d.join(".git").exists() {
+                return Ctx::at(d.to_path_buf());
+            }
+        }
+        Ctx::at(here)
+    }
+
+    pub fn at(root: PathBuf) -> Ctx {
+        let root = root.canonicalize().unwrap_or(root);
+        let gate = root.join(GATE);
+        Ctx { root, gate }
+    }
+
+    fn state_path(&self) -> PathBuf {
+        self.gate.join("state.json")
+    }
+
+    pub fn ledger_path(&self) -> PathBuf {
+        self.gate.join("log.jsonl")
+    }
+
+    pub fn has_state(&self) -> bool {
+        self.state_path().exists()
+    }
+
+    pub fn state(&self) -> Res<State> {
+        if !self.has_state() {
+            return fail("no active feature: run `lmc init <spec>` first");
+        }
+        let text = io(
+            "read .checkpoint/state.json",
+            fs::read_to_string(self.state_path()),
+        )?;
+        io(
+            ".checkpoint/state.json is not valid",
+            serde_json::from_str(&text),
+        )
+    }
+
+    pub fn save(&self, st: &State) -> Res<()> {
+        io("create .checkpoint", fs::create_dir_all(&self.gate))?;
+        let _lock = self.lock();
+        let intact = self.seal_problem().is_none();
+        let tmp = self.gate.join("state.json.tmp");
+        let body = serde_json::to_string_pretty(st).expect("state serialises") + "\n";
+        io("write state", fs::write(&tmp, body))?;
+        io("replace state", fs::rename(&tmp, self.state_path()))?;
+        if intact {
+            self.reseal();
+        }
+        Ok(())
+    }
+
+    pub fn work(&self, st: &State) -> PathBuf {
+        self.root.join(WORK).join(&st.slug)
+    }
+
+    pub fn rel(&self, p: &Path) -> String {
+        p.strip_prefix(&self.root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Every ledger row, oldest first (CHECKPOINT V-7).
+    pub fn ledger(&self) -> Vec<Value> {
+        let Ok(text) = fs::read_to_string(self.ledger_path()) else {
+            return vec![];
+        };
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    /// Append one row `{ts, job, gate, result, detail, seq, ...extra}` and return its seq.
+    pub fn record(&self, job: &str, gate: &str, result: &str, detail: &str, extra: Value) -> u64 {
+        let _ = fs::create_dir_all(&self.gate);
+        let _lock = self.lock();
+        let intact = self.seal_problem().is_none();
+        let seq = self.ledger().len() as u64;
+        let mut row = json!({"ts": now(), "job": job, "gate": gate, "result": result, "detail": detail, "seq": seq});
+        if let (Value::Object(r), Value::Object(e)) = (&mut row, extra) {
+            for (k, v) in e {
+                if !v.is_null() {
+                    r.insert(k, v);
+                }
+            }
+        }
+        let _ = fs::create_dir_all(&self.gate);
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.ledger_path())
+        {
+            let _ = writeln!(f, "{}", row);
+        }
+        if intact {
+            self.reseal();
+        }
+        seq
+    }
+
+    /// Where the tamper seal lives: outside the project, so a write that slips past the
+    /// permission deny and the hook into `.checkpoint/` still breaks the seal.
+    pub fn seal_path(&self) -> PathBuf {
+        let home = std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/tmp"));
+        let key = sha_str(&self.root.display().to_string());
+        home.join(SEAL_DIR).join(&key[..16])
+    }
+
+    fn digest(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(fs::read(self.state_path()).unwrap_or_default());
+        h.update([0u8]);
+        h.update(fs::read(self.ledger_path()).unwrap_or_default());
+        hex(&h.finalize())
+    }
+
+    /// Record the current state and ledger as lmc's own writes.
+    pub fn reseal(&self) {
+        let p = self.seal_path();
+        if let Some(d) = p.parent() {
+            let _ = fs::create_dir_all(d);
+        }
+        let _ = fs::write(p, self.digest());
+    }
+
+    /// `Some(reason)` when state or ledger changed outside lmc. A broken seal stays broken (lmc's
+    /// own writes do not heal it) until the human accepts the current state.
+    pub fn broken_seal(&self) -> Option<String> {
+        let _lock = self.lock();
+        self.seal_problem()
+    }
+
+    fn seal_problem(&self) -> Option<String> {
+        if !self.has_state() {
+            return None;
+        }
+        match fs::read_to_string(self.seal_path()) {
+            Ok(s) if s.trim() == self.digest() => None,
+            Ok(_) => Some(
+                ".checkpoint/ changed outside lmc (state or ledger edited by hand or by a tool)"
+                    .into(),
+            ),
+            Err(_) => {
+                Some(".checkpoint/ has no seal: it was created or restored outside lmc".into())
+            }
+        }
+    }
+    pub fn git(&self, args: &[&str]) -> Option<String> {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&self.root)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    pub fn head(&self) -> Option<String> {
+        self.git(&["rev-parse", "--short", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// A short-lived lock so parallel hooks never see a write and its reseal apart.
+pub struct Lock(PathBuf);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+impl Ctx {
+    pub fn lock(&self) -> Option<Lock> {
+        let p = self.gate.join(".lock");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&p)
+                .is_ok()
+            {
+                return Some(Lock(p));
+            }
+            let stale = fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() > 10);
+            if stale {
+                let _ = fs::remove_file(&p);
+                continue;
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+/// The last row of `gate` for `task` with seq greater than `after`.
+pub fn last<'a>(
+    ledger: &'a [Value],
+    gate: &str,
+    task: &str,
+    after: Option<u64>,
+) -> Option<&'a Value> {
+    ledger.iter().rev().find(|r| {
+        r["gate"] == gate
+            && r["task"] == task
+            && after.map_or(true, |a| r["seq"].as_u64().unwrap_or(0) > a)
+    })
+}
+
+pub fn sha_file(p: &Path) -> Option<String> {
+    fs::read(p).ok().map(|b| hex(&Sha256::digest(&b)))
+}
+
+pub fn sha_str(s: &str) -> String {
+    hex(&Sha256::digest(s.as_bytes()))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn tail(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+pub fn slugify(text: &str) -> String {
+    let mut s = String::new();
+    let mut dash = false;
+    for c in text.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            s.push(c);
+            dash = false;
+        } else if !dash && !s.is_empty() {
+            s.push('-');
+            dash = true;
+        }
+    }
+    let s = s.trim_end_matches('-');
+    let s: String = s.chars().take(48).collect();
+    let s = s.trim_end_matches('-').to_string();
+    if s.is_empty() {
+        "feature".into()
+    } else {
+        s
+    }
+}
+
+/// UTC timestamp `YYYY-MM-DDTHH:MM:SSZ` without a date crate (Howard Hinnant's civil-from-days).
+pub fn now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// Run a shell command in the project root with a timeout; returns (exit code, combined output).
+pub fn run_shell(root: &Path, command: &str, timeout_s: u64) -> (i32, String) {
+    use std::process::Stdio;
+    let mut child = match Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return (127, format!("could not start sh: {e}")),
+    };
+    let out = child.stdout.take();
+    let err = child.stderr.take();
+    let reader = |s: Option<std::process::ChildStdout>| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            if let Some(mut s) = s {
+                let _ = std::io::Read::read_to_string(&mut s, &mut buf);
+            }
+            buf
+        })
+    };
+    let t_out = reader(out);
+    let t_err = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut s) = err {
+            let _ = std::io::Read::read_to_string(&mut s, &mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_s);
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.code().unwrap_or(1),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break 124;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => break 1,
+        }
+    };
+    let mut text = t_out.join().unwrap_or_default();
+    text.push_str(&t_err.join().unwrap_or_default());
+    if code == 124 {
+        text.push_str(&format!("\ntimed out after {timeout_s}s"));
+    }
+    (code, text)
+}

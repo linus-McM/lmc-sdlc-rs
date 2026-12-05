@@ -1,0 +1,160 @@
+//! Human-only decisions, asked in Claude Code with AskUserQuestion.
+//!
+//! `lmc next` returns an `ask` action whose question ends with a tag `[lmc <id>]`. The human
+//! answers in Claude Code. The PostToolUse hook copies that answer into the ledger as a `human`
+//! row, and `lmc next` acts on it. Claude never writes the answer: the PreToolUse hook refuses an
+//! AskUserQuestion call that arrives with answers already filled in, and refuses any shell call
+//! to `lmc hook`.
+
+use crate::ctx::*;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::sync::LazyLock;
+
+pub static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[lmc ([a-z]+-\d+)\]").unwrap());
+
+/// Set the pending decision and return the `ask` action for it. The human may also type their own
+/// answer ("Other"); each decision says what free text means.
+pub fn ask(
+    st: &mut State,
+    kind: &str,
+    header: &str,
+    intro: String,
+    prompt: &str,
+    options: &[(&str, &str)],
+) -> Value {
+    st.decision_seq += 1;
+    let id = format!("{kind}-{}", st.decision_seq);
+    let question = format!("{prompt} [lmc {id}]");
+    st.pending = Some(Pending {
+        id,
+        kind: kind.into(),
+        question: question.clone(),
+    });
+    st.held = false;
+    let options: Vec<Value> = options
+        .iter()
+        .map(|(l, d)| json!({"label": l, "description": d}))
+        .collect();
+    json!({"kind": "ask", "intro": intro, "decision": true,
+           "questions": [{"header": header, "question": question, "multiSelect": false, "options": options}]})
+}
+
+/// The human's answer to the pending decision, once the hook has recorded it. Clears it.
+pub fn take(ctx: &Ctx, st: &mut State) -> Option<(String, String)> {
+    let p = st.pending.clone()?;
+    let led = ctx.ledger();
+    let row = led
+        .iter()
+        .rev()
+        .find(|r| r["gate"] == "human" && r["decision"] == p.id.as_str())?;
+    st.pending = None;
+    Some((
+        p.kind,
+        row["detail"].as_str().unwrap_or("").trim().to_string(),
+    ))
+}
+
+/// PostToolUse on AskUserQuestion: record the answer to the pending decision.
+///
+/// Claude Code has delivered the answers in more than one place, so all are read, in order:
+/// `tool_response.answers`, `tool_input.answers` (filled in by the permission component once the
+/// human answers), then the text of `tool_response` (`"<question>"="<answer>"` pairs). The
+/// PreToolUse hook has already refused a call whose input carried answers before the human saw it.
+/// An event that names the pending decision but carries no answer is recorded as a failed
+/// `human-unread` row, so the ledger shows why `lmc next` is still waiting.
+pub fn record_answer(ctx: &Ctx, st: &State, ev: &Value) {
+    let Some(p) = &st.pending else { return };
+    let mut found = false;
+    for (q, text) in answers_of(ev) {
+        if TAG.captures(&q).is_some_and(|m| m[1] == p.id) {
+            found = true;
+            ctx.record(
+                &st.slug,
+                "human",
+                "pass",
+                &text,
+                json!({"decision": p.id, "kind": p.kind}),
+            );
+        }
+    }
+    if !found && ev.to_string().contains(&format!("[lmc {}]", p.id)) {
+        ctx.record(
+            &st.slug,
+            "human-unread",
+            "fail",
+            "the AskUserQuestion event named the decision but lmc found no answer in it",
+            json!({"decision": p.id, "kind": p.kind,
+                   "keys": {"tool_input": keys(&ev["tool_input"]), "tool_response": keys(&ev["tool_response"])}}),
+        );
+    }
+}
+
+fn keys(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => json!(m.keys().collect::<Vec<_>>()),
+        Value::String(_) => json!("<string>"),
+        other => json!(other.to_string()),
+    }
+}
+
+fn answer_text(a: &Value) -> String {
+    match a {
+        Value::String(s) => s.clone(),
+        Value::Array(xs) => xs
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => other.to_string(),
+    }
+}
+
+/// A `"<question>"="<answer>"` pair in the text form of the tool result, for a tagged question.
+static PAIR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""([^"]*\[lmc [a-z]+-\d+\][^"]*)"="([^"]*)""#).unwrap());
+
+/// Every string inside `v`, one per line, such as the text blocks of a tool result.
+fn strings(v: &Value, out: &mut String) {
+    match v {
+        Value::String(s) => {
+            out.push_str(s);
+            out.push('\n');
+        }
+        Value::Array(xs) => xs.iter().for_each(|x| strings(x, out)),
+        Value::Object(m) => m.values().for_each(|x| strings(x, out)),
+        _ => {}
+    }
+}
+
+/// Every (question, answer) pair the PostToolUse event carries.
+pub fn answers_of(ev: &Value) -> Vec<(String, String)> {
+    for src in [
+        &ev["tool_response"]["answers"],
+        &ev["tool_input"]["answers"],
+    ] {
+        if let Some(m) = src.as_object().filter(|m| !m.is_empty()) {
+            return m.iter().map(|(q, a)| (q.clone(), answer_text(a))).collect();
+        }
+    }
+    let mut text = String::new();
+    strings(&ev["tool_response"], &mut text);
+    PAIR.captures_iter(&text)
+        .map(|c| (c[1].to_string(), c[2].to_string()))
+        .collect()
+}
+
+/// PreToolUse on AskUserQuestion: an lmc decision must reach the human unanswered.
+pub fn prefilled(ev: &Value) -> bool {
+    let ti = &ev["tool_input"];
+    let ours = ti["questions"].as_array().is_some_and(|qs| {
+        qs.iter()
+            .any(|q| q["question"].as_str().is_some_and(|t| TAG.is_match(t)))
+    });
+    let filled = match &ti["answers"] {
+        Value::Object(m) => !m.is_empty(),
+        Value::Null => false,
+        _ => true,
+    };
+    ours && filled
+}

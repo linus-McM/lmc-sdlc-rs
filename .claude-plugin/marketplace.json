@@ -1,0 +1,7 @@
+{
+  "name": "lmc-sdlc-rs",
+  "owner": { "name": "linus-McM" },
+  "plugins": [
+    { "name": "lmc-sdlc", "source": "./lmc-sdlc", "description": "CHECKPOINT framework runner: spec → plan → questions → approval → gated build loop." }
+  ]
+}

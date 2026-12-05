@@ -1,0 +1,46 @@
+#!/bin/sh
+# lmc launcher. Builds the Rust binary (scripts/lmc-bin) on first use and whenever the cli/
+# sources are newer, then runs it. Build output goes to stderr: hooks read only stdout.
+here=$(cd "$(dirname "$0")" && pwd)
+bin="$here/lmc-bin"
+cli="$here/../cli"
+stale() {
+  [ ! -x "$bin" ] || [ -n "$(find "$cli/src" "$cli/Cargo.toml" "$cli/Cargo.lock" -newer "$bin" 2>/dev/null | head -n 1)" ]
+}
+# A hook never builds: its timeout (10 s) is shorter than a release build, and a hook killed
+# mid-build would leave the lock behind and block every later tool call. Hooks run the binary
+# that exists; the SessionStart hook and `.checkpoint/lmc` calls rebuild it.
+if [ "$1" = hook ] && [ -x "$bin" ]; then
+  exec "$bin" "$@"
+fi
+if [ -d "$cli" ] && stale; then
+  if command -v cargo >/dev/null 2>&1; then
+    lock="$here/.build.lock"
+    n=0
+    until mkdir "$lock" 2>/dev/null; do
+      n=$((n + 1))
+      [ "$n" -gt 600 ] && rmdir "$lock" 2>/dev/null # a build left a stale lock 5 minutes ago
+      sleep 0.5
+    done
+    trap 'rmdir "$lock" 2>/dev/null' EXIT INT TERM HUP
+    if stale; then
+      echo "lmc-sdlc: building lmc (first run or changed sources)..." >&2
+      if (cd "$cli" && cargo build --release --locked --quiet) >&2 \
+        && install -m 0755 "$cli/target/release/lmc" "$bin.tmp" && mv "$bin.tmp" "$bin"; then
+        :
+      elif [ -x "$bin" ]; then
+        echo "lmc-sdlc: build failed; using the previous lmc" >&2
+        touch "$bin"
+      else
+        rmdir "$lock"
+        echo "lmc-sdlc: building lmc failed; see the cargo output above" >&2
+        exit 2
+      fi
+    fi
+    rmdir "$lock"
+  elif [ ! -x "$bin" ]; then
+    echo "lmc-sdlc: lmc is not built and cargo is missing. Install Rust 1.80+ (https://rustup.rs)." >&2
+    exit 2
+  fi
+fi
+exec "$bin" "$@"

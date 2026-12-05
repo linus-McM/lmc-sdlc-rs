@@ -1,0 +1,31 @@
+---
+description: Build an approved CHECKPOINT plan task by task until done. Resumes the build where it stopped. Plan and approve first with /lmc-sdlc:plan.
+argument-hint: "[status]"
+allowed-tools: Bash(.checkpoint/lmc *), Bash(open *), AskUserQuestion, Agent, Skill
+---
+Arguments: $ARGUMENTS
+
+- `status`: run `.checkpoint/lmc status` and report it. Stop.
+- Nothing: the loop. It starts the build of the approved plan, or resumes it where it stopped.
+- A spec path: say that `/lmc-sdlc:plan <spec-path>` plans and approves a spec, and `/lmc-sdlc:run` then builds it. Stop.
+
+## Loop
+Run `.checkpoint/lmc next --stage build`. It prints one JSON verdict. Do every entry of `actions` in order, then run `.checkpoint/lmc next --stage build` again. Stop only at `wait_human` or `done`.
+
+| `kind` | Do |
+|---|---|
+| `agent` | Call `Agent` with `subagent_type` = `agent`, `description` and `prompt` verbatim. Agents listed together go in one message, so they run in parallel. |
+| `skill` | Call `Skill` with `skill` and `args`. If the skill is missing, run `fallback`. |
+| `run` | Run `command` with Bash, exactly as given, with `timeout` = `timeout_ms`. A failing exit is data for the next `lmc next`, not a stop. |
+| `open` | Run `command`. If that fails, show `message`. |
+| `ask` | Show `intro` verbatim if present. Call `AskUserQuestion` with `questions` exactly as given, and never pass `answers`. If the action has `record`, run it for each answer with `<header>` and the answer filled in, single-quoted. A `decision` ask has no `record`: a hook records the human's answer. |
+| `wait_human` | Show `message` verbatim, then end your turn. When the human replies, run the matching entry of `commands` (`resume`, `replan` or `abandon`), then continue the loop. |
+| `done` | Report `report`: tasks, returns, reviews, sign-offs, the ledger and the diagram path. |
+
+When `ok` is false, show `reason` and stop. If `.checkpoint/lmc` is missing, no feature is planned: say to run `/lmc-sdlc:plan <spec-path>` first.
+
+Rules:
+- Never edit under `.checkpoint/`.
+- Never answer a question for the human, and never pass `answers` to AskUserQuestion.
+- Never rephrase a command a hook denied.
+- Run `.checkpoint/lmc` bare: no `cd`, no `$(...)`.

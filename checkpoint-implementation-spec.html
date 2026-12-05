@@ -1,0 +1,1290 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <meta charset="utf-8" />
+  <meta name="generator" content="pandoc 3.14" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
+  <title>CHECKPOINT Framework — Implementation Specification</title>
+  <style>
+
+span.smallcaps{font-variant: small-caps;}
+em, em em em, em em em em em {
+font-style: italic;
+}
+em em, em em em em {
+font-style: normal;
+}
+div.columns{display: flex; gap: 1.5em;}
+div.column{flex: auto;}
+@media screen {
+div.columns{gap: min(4vw, 1.5em);}
+div.column{overflow-x: auto;}
+}
+div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
+
+ul.task-list[class]{list-style: none;}
+ul.task-list li input[type="checkbox"] {
+font-size: inherit;
+width: 0.8em;
+margin: 0 0.8em 0.2em -1.6em;
+vertical-align: middle;
+}
+
+html { -webkit-text-size-adjust: 100%; }
+pre > code.sourceCode { white-space: pre; position: relative; }
+pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+pre > code.sourceCode > span:empty { height: 1.2em; }
+.sourceCode { overflow: visible; }
+code.sourceCode > span { color: inherit; text-decoration: inherit; }
+div.sourceCode { margin: 1em 0; }
+pre.sourceCode { margin: 0; }
+@media screen {
+div.sourceCode { overflow: auto; }
+}
+@media print {
+pre > code.sourceCode { white-space: pre-wrap; }
+pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+}
+pre.numberSource code
+{ counter-reset: source-line 0; }
+pre.numberSource code > span
+{ position: relative; left: -4em; counter-increment: source-line; }
+pre.numberSource code > span > a:first-child::before
+{ content: counter(source-line);
+position: relative; left: -1em; text-align: right; vertical-align: baseline;
+border: none; display: inline-block;
+-webkit-touch-callout: none; -webkit-user-select: none;
+-khtml-user-select: none; -moz-user-select: none;
+-ms-user-select: none; user-select: none;
+padding: 0 4px; width: 4em;
+color: #aaaaaa;
+}
+pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa; padding-left: 4px; }
+div.sourceCode
+{ }
+@media screen {
+pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+}
+code span.al { color: #ff0000; font-weight: bold; } 
+code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } 
+code span.at { color: #7d9029; } 
+code span.bn { color: #40a070; } 
+code span.bu { color: #008000; } 
+code span.cf { color: #007020; font-weight: bold; } 
+code span.ch { color: #4070a0; } 
+code span.cn { color: #880000; } 
+code span.co { color: #60a0b0; font-style: italic; } 
+code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } 
+code span.do { color: #ba2121; font-style: italic; } 
+code span.dt { color: #902000; } 
+code span.dv { color: #40a070; } 
+code span.er { color: #ff0000; font-weight: bold; } 
+code span.ex { } 
+code span.fl { color: #40a070; } 
+code span.fu { color: #06287e; } 
+code span.im { color: #008000; font-weight: bold; } 
+code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } 
+code span.kw { color: #007020; font-weight: bold; } 
+code span.op { color: #666666; } 
+code span.ot { color: #007020; } 
+code span.pp { color: #bc7a00; } 
+code span.sc { color: #4070a0; } 
+code span.ss { color: #bb6688; } 
+code span.st { color: #4070a0; } 
+code span.va { color: #19177c; } 
+code span.vs { color: #4070a0; } 
+code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } 
+@media print {
+html {
+color-scheme: light only;
+}
+html, body, pre, code {
+background-color: transparent;
+}
+body, a, a:visited, blockquote {
+color: black;
+}
+pre, code {
+padding: 0;
+}
+p, h2, h3 {
+orphans: 3;
+widows: 3;
+}
+h2, h3, h4 {
+page-break-after: avoid;
+}
+} </style>
+  <style type="text/css">:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--code:#f6f8fa;--border:#d1d9e0;--accent:#c96442}
+@media (prefers-color-scheme:dark){:root{--fg:#e6edf3;--muted:#9198a1;--bg:#0d1117;--code:#161b22;--border:#30363d;--accent:#e08a6b}}
+html{background:var(--bg);color:var(--fg)}
+body{font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;max-width:980px;margin:0 auto;padding:2rem 1.5rem 4rem}
+h1{font-size:2rem;border-bottom:3px solid var(--accent);padding-bottom:.4rem}
+h2{margin-top:2.5rem;border-bottom:1px solid var(--border);padding-bottom:.3rem}
+h3{margin-top:1.8rem}
+a{color:var(--accent)}
+code{font:0.88em ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);padding:.1em .35em;border-radius:4px}
+pre{background:var(--code);border:1px solid var(--border);border-radius:6px;padding:1rem;overflow-x:auto;line-height:1.45}
+pre code{background:none;padding:0}
+table{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.94em;display:block;overflow-x:auto}
+th,td{border:1px solid var(--border);padding:.45rem .7rem;text-align:left;vertical-align:top}
+th{background:var(--code)}
+blockquote{margin:1rem 0;padding:.5rem 1rem;border-left:4px solid var(--accent);color:var(--muted);background:var(--code)}
+hr{border:0;border-top:1px solid var(--border);margin:2rem 0}
+nav#TOC{background:var(--code);border:1px solid var(--border);border-radius:6px;padding:.8rem 1.2rem;margin:1.5rem 0}
+nav#TOC ul{padding-left:1.2rem;margin:.2rem 0}
+nav#TOC>ul{columns:2}
+@media (max-width:700px){nav#TOC>ul{columns:1}}
+@media print{body{max-width:none}pre,table{page-break-inside:avoid}}
+</style>
+</head>
+<body>
+<nav id="TOC" role="doc-toc">
+<ul>
+<li><a href="#checkpoint-framework--detailed-implementation-specification" id="toc-checkpoint-framework--detailed-implementation-specification">CHECKPOINT
+Framework — Detailed Implementation Specification</a>
+<ul>
+<li><a href="#0-evidence-legend" id="toc-0-evidence-legend">0. Evidence
+legend</a></li>
+<li><a href="#1-goals-and-non-goals" id="toc-1-goals-and-non-goals">1.
+Goals and non-goals</a></li>
+<li><a href="#2-architecture-overview" id="toc-2-architecture-overview">2. Architecture overview</a></li>
+<li><a href="#3-file-layout" id="toc-3-file-layout">3. File
+layout</a></li>
+<li><a href="#4-pillars-12-continuous-verification-with-hooks-l3" id="toc-4-pillars-12-continuous-verification-with-hooks-l3">4. Pillars
+1–2: Continuous verification with hooks (L3)</a></li>
+<li><a href="#5-pillar-3-permissions-by-policy--auto-mode-l2" id="toc-5-pillar-3-permissions-by-policy--auto-mode-l2">5. Pillar 3:
+Permissions by policy — auto mode (L2)</a></li>
+<li><a href="#6-pillar-6-irreversibility-test-and-deny-rules-l2" id="toc-6-pillar-6-irreversibility-test-and-deny-rules-l2">6. Pillar 6:
+Irreversibility test and deny rules (L2)</a></li>
+<li><a href="#7-pillar-4-deterministic-recurring-jobs-design" id="toc-7-pillar-4-deterministic-recurring-jobs-design">7. Pillar 4:
+Deterministic recurring jobs [DESIGN]</a></li>
+<li><a href="#8-pillar-7-isolation-l1" id="toc-8-pillar-7-isolation-l1">8. Pillar 7: Isolation (L1)</a></li>
+<li><a href="#9-pillar-5-context-efficient-tool-use--code-mode-doc-unless-tagged" id="toc-9-pillar-5-context-efficient-tool-use--code-mode-doc-unless-tagged">9.
+Pillar 5: Context-efficient tool use — Code Mode [DOC unless
+tagged]</a></li>
+<li><a href="#10-pillar-8-risk-tiered-review-l6" id="toc-10-pillar-8-risk-tiered-review-l6">10. Pillar 8: Risk-tiered
+review (L6)</a></li>
+<li><a href="#11-pillar-9-orchestration--coordinator-and-workers-l4l5" id="toc-11-pillar-9-orchestration--coordinator-and-workers-l4l5">11.
+Pillar 9: Orchestration — coordinator and workers (L4/L5)</a></li>
+<li><a href="#12-rollout-plan" id="toc-12-rollout-plan">12. Rollout
+plan</a></li>
+<li><a href="#13-risks-and-open-items" id="toc-13-risks-and-open-items">13. Risks and open items</a></li>
+<li><a href="#14-sources" id="toc-14-sources">14. Sources</a></li>
+</ul></li>
+</ul>
+</nav>
+<h1 id="checkpoint-framework--detailed-implementation-specification">CHECKPOINT
+Framework — Detailed Implementation Specification</h1>
+<p><strong>Status:</strong> Draft v1 · 2026-12-05
+<strong>Scope:</strong> Claude Code v2.1.337 (latest release,
+2026-12-04) with Claude Opus 5.5 (<code>claude-opus-5-5</code>) and
+Claude Fable 5.2 (<code>claude-fable-5-2</code>)
+<strong>Inputs:</strong> the outline in
+<code>01-transcript-clean-and-outline.md</code>, a deep-research run (25
+claims confirmed 3–0 against official docs) and direct reads of the
+official docs pages listed in §13.</p>
+<hr />
+<h2 id="0-evidence-legend">0. Evidence legend</h2>
+<p>Every requirement is tagged with the strength of its source.</p>
+<table>
+<thead>
+<tr>
+<th>Tag</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>[DOC]</strong></td>
+<td>Stated in official Claude Code docs (code.claude.com), checked on
+2026-12-05</td>
+</tr>
+<tr>
+<td><strong>[BLOG]</strong></td>
+<td>Stated in an official Anthropic or Claude blog or engineering
+post</td>
+</tr>
+<tr>
+<td><strong>[TX]</strong></td>
+<td>Comes only from the source video transcript; not confirmed in
+official docs</td>
+</tr>
+<tr>
+<td><strong>[DESIGN]</strong></td>
+<td>A design decision of this framework; not a product fact</td>
+</tr>
+</tbody>
+</table>
+<h3 id="corrections-to-the-transcript">Corrections to the
+transcript</h3>
+<table>
+<thead>
+<tr>
+<th>Transcript says</th>
+<th>Verified fact</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>&quot;<code>/auto mode setup</code>&quot;</td>
+<td>The command is <strong><code>/auto-mode-setup</code></strong>
+[DOC]</td>
+</tr>
+<tr>
+<td>&quot;14% of people caught them, auto mode blocked 89%&quot;</td>
+<td>Humans caught <strong>13.6%</strong> (143/1,053). Auto mode caught
+<strong>89%</strong> (937/1,053). This was a controlled, blind study
+with paid testers [BLOG].</td>
+</tr>
+<tr>
+<td>&quot;Auto mode default since August&quot;</td>
+<td>New Pro, Max and Team sessions default to auto mode from
+<strong>2026-08-14</strong>. Most Claude apps followed from late
+October. Enterprise, API, Bedrock, Vertex and Foundry are still opt-in,
+except some provider/model combinations since v2.1.332 [BLOG][DOC].</td>
+</tr>
+<tr>
+<td>&quot;Exit code 1, Claude marks task done anyway&quot;</td>
+<td>Correct. Exit 1 is a <em>non-blocking error</em>, and the action
+proceeds. <strong>Exit 2 blocks.</strong> Since v2.1.295,
+<code>onFailure: &quot;block&quot;</code> can make other failures block on some
+events [DOC].</td>
+</tr>
+<tr>
+<td>&quot;Code mode released 12 November&quot;</td>
+<td>The docs give no date. They require <strong>v2.1.323 or
+later</strong>, or v2.1.331+ on cloud providers. The feature is still
+experimental [DOC].</td>
+</tr>
+<tr>
+<td>&quot;Half the tokens, a third of the context&quot;</td>
+<td>No official figures exist. Treat these as anecdotal [TX].</td>
+</tr>
+<tr>
+<td>&quot;Fable 5.2 for the main session, Opus 5.5 for threads&quot;</td>
+<td>Projects let you set the coordinator and thread models separately
+[DOC]. The specific Fable-judges/Opus-works pairing is a
+<strong>recommendation from the transcript only</strong> [TX].</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="1-goals-and-non-goals">1. Goals and non-goals</h2>
+<p><strong>Goals</strong></p>
+<ul>
+<li>G1. Recurring Claude Code jobs run unattended and fail <em>early and
+visibly</em> when wrong.</li>
+<li>G2. Irreversible actions are impossible by configuration, not
+discouraged by prompting.</li>
+<li>G3. Untrusted code (plugins, scripts, MCP servers) runs with the
+smallest reachable surface.</li>
+<li>G4. Human review effort is proportional to the risk of the
+outcome.</li>
+<li>G5. One coordinating session drives parallel work. The human talks
+to one chat, not eight.</li>
+</ul>
+<p><strong>Non-goals</strong></p>
+<ul>
+<li>Replacing CI/CD. The framework feeds into CI and does not substitute
+for it.</li>
+<li>Org-wide managed-settings rollout. This spec covers one user and
+their projects; §11 notes where managed settings apply.</li>
+</ul>
+<hr />
+<h2 id="2-architecture-overview">2. Architecture overview</h2>
+<pre><code>                    ┌──────────────────────────────────────────┐
+ Human ───────────▶ │ L5  Coordinator (Project conversation)   │  Fable 5.2 [TX role]
+                    │     plans · delegates · judges · rejects │
+                    └───────────────┬──────────────────────────┘
+                                    │ threads / subagents
+                    ┌───────────────▼──────────────────────────┐
+                    │ L4  Workers (threads / subagents)        │  Opus 5.5
+                    │     do work · emit pass/fail evidence    │
+                    └───────────────┬──────────────────────────┘
+                                    │ every tool call
+ ┌──────────────────────────────────▼──────────────────────────────────────┐
+ │ L3  Gates     hooks: PreToolUse · PostToolUse · TaskCompleted · Stop     │
+ │ L2  Policy    permissions: deny ▶ ask ▶ allow ▶ auto-mode classifier     │
+ │ L1  Isolation sandbox (shell) · cloud VM + network secrets + allowlist   │
+ └──────────────────────────────────────────────────────────────────────────┘
+                                    │
+                    ┌───────────────▼──────────────────────────┐
+                    │ L6  Review   fresh-session reviewer ▶     │
+                    │              risk tier ▶ 0 / 1 / 2 humans │
+                    └──────────────────────────────────────────┘</code></pre>
+<p><strong>Evaluation order for each tool call [DOC]:</strong></p>
+<ol type="1">
+<li>Hooks</li>
+<li>Deny rules</li>
+<li>Ask rules</li>
+<li>Permission mode (auto-mode classifier)</li>
+<li>Allow rules</li>
+<li><code>canUseTool</code> (SDK)</li>
+</ol>
+<p>Deny and ask rules hold in <strong>every</strong> mode, including
+<code>bypassPermissions</code>. A hook&#39;s <code>allow</code> never
+overrides a deny rule.</p>
+<hr />
+<h2 id="3-file-layout">3. File layout</h2>
+<pre><code>~/.claude/
+  settings.json                 # user scope: autoMode, Code Mode env, global denies
+  agents/
+    reviewer.md                 # fresh-context reviewer (L6)
+&lt;project&gt;/
+  CLAUDE.md                     # job definitions, acceptance criteria, tier table
+  .claude/
+    settings.json               # project scope, committed: hooks, permissions, sandbox
+    settings.local.json         # written by /sandbox; not committed
+    agents/
+      worker.md                 # Opus 5.5 worker definition
+      judge.md                  # Fable 5.2 judge definition
+    hooks/
+      lib.sh                    # shared helpers (fail(), pass())
+      post-edit-check.sh        # PostToolUse gate
+      task-done-check.sh        # TaskCompleted gate
+      stop-check.sh             # Stop gate
+      repl-audit.sh             # Code Mode PreToolUse audit
+    jobs/
+      &lt;job-name&gt;.yaml           # recurring job manifest (steps, checks, tier)
+  .checkpoint/
+    log.jsonl                   # pass/fail ledger (append-only)</code></pre>
+<hr />
+<h2 id="4-pillars-12-continuous-verification-with-hooks-l3">4. Pillars
+1–2: Continuous verification with hooks (L3)</h2>
+<h3 id="41-requirements">4.1 Requirements</h3>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Requirement</th>
+<th>Tag</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>V-1</td>
+<td>Every job manifest (§7) lists <strong>acceptance checks</strong> as
+runnable commands that exit 0 or non-zero.</td>
+<td>[DESIGN] grounded in &quot;Give Claude something it can run that comes
+back pass or fail&quot; [DOC]</td>
+</tr>
+<tr>
+<td>V-2</td>
+<td>A <code>PostToolUse</code> hook on <code>Edit|Write</code> runs fast
+checks (lint, format, schema) on the changed file.</td>
+<td>[DOC] events / [DESIGN] content</td>
+</tr>
+<tr>
+<td>V-3</td>
+<td>A <code>TaskCompleted</code> hook runs the task&#39;s acceptance checks.
+Exit 2 keeps the task open.</td>
+<td>[DOC]</td>
+</tr>
+<tr>
+<td>V-4</td>
+<td>A <code>Stop</code> hook runs the full suite (typecheck, tests).
+Exit 2 stops Claude from ending its turn, and stderr is fed back.</td>
+<td>[DOC]</td>
+</tr>
+<tr>
+<td>V-5</td>
+<td><strong>Every gate that must block exits <code>2</code>.</strong> No
+gate may rely on exit <code>1</code>.</td>
+<td>[DOC]</td>
+</tr>
+<tr>
+<td>V-6</td>
+<td>Gates on <code>PreToolUse</code> and <code>PostToolUse</code> set
+<code>&quot;onFailure&quot;: &quot;block&quot;</code> so a crash or timeout blocks instead
+of passing. Requires v2.1.295 or later.</td>
+<td>[DOC]</td>
+</tr>
+<tr>
+<td>V-7</td>
+<td>Every gate appends one line
+<code>{ts, job, gate, result, detail}</code> to
+<code>.checkpoint/log.jsonl</code>. The human reviews this ledger, not
+the artefact.</td>
+<td>[DESIGN]</td>
+</tr>
+<tr>
+<td>V-8</td>
+<td>A Stop gate prints a JSON <code>decision: &quot;block&quot;</code> and exits 0
+when its script might be missing. A blank stdout plus a &quot;No such file&quot;
+error is treated as non-blocking.</td>
+<td>[DOC]</td>
+</tr>
+</tbody>
+</table>
+<h3 id="42-hook-semantics-reference-doc">4.2 Hook semantics reference
+[DOC]</h3>
+<table>
+<thead>
+<tr>
+<th>Exit / output</th>
+<th>Effect</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>0</code>, no JSON</td>
+<td>Success. The normal permission flow continues. This does
+<strong>not</strong> approve the call.</td>
+</tr>
+<tr>
+<td><code>0</code> + JSON</td>
+<td>The JSON is applied. Examples:
+<code>hookSpecificOutput.permissionDecision</code>
+(<code>allow</code>/<code>deny</code>/<code>ask</code>/<code>defer</code>)
+on PreToolUse; top-level <code>decision: &quot;block&quot;</code> on PostToolUse
+and Stop; <code>hookSpecificOutput.decision.behavior</code> on
+PermissionRequest.</td>
+</tr>
+<tr>
+<td><code>2</code></td>
+<td>Blocking error. stderr is returned to Claude. What it blocks varies
+by event; on SessionStart it only shows stderr.</td>
+</tr>
+<tr>
+<td><code>1</code> / other</td>
+<td>Non-blocking error. The action proceeds unless
+<code>onFailure: &quot;block&quot;</code> is set.</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Several PreToolUse hooks can answer the same call. The most
+restrictive decision wins: <strong>deny &gt; defer &gt; ask &gt;
+allow</strong>.</li>
+<li>After <strong>8</strong> consecutive Stop blocks with no tool call
+between them, Claude Code ends the turn anyway. Raise the cap with
+<code>CLAUDE_CODE_STOP_HOOK_BLOCK_CAP</code>.</li>
+<li><code>onFailure</code> has <strong>no effect</strong> on Stop,
+SubagentStop, TaskCompleted, TeammateIdle or async hooks. Those gates
+must exit 2 explicitly.</li>
+<li>Stop, TaskCompleted, TaskCreated, TeammateIdle, PostToolBatch and
+UserPromptSubmit take <strong>no matcher</strong>; they fire every
+time.</li>
+<li><code>if</code> filters are evaluated only on PreToolUse,
+PostToolUse, PostToolUseFailure, PermissionRequest, PermissionDenied and
+PreSkillShellCommand. On any other event, a hook that sets
+<code>if</code> <strong>does not run</strong>.</li>
+</ul>
+<h3 id="43-configuration-projectclaudesettingsjson-hooks-section">4.3
+Configuration (<code>&lt;project&gt;/.claude/settings.json</code>, hooks
+section)</h3>
+<div class="sourceCode" id="cb3"><pre class="sourceCode json"><code class="sourceCode json"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;hooks&quot;</span><span class="fu">:</span> <span class="fu">{</span></span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;PostToolUse&quot;</span><span class="fu">:</span> <span class="ot">[</span></span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>      <span class="fu">{</span></span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>        <span class="dt">&quot;matcher&quot;</span><span class="fu">:</span> <span class="st">&quot;Edit|Write&quot;</span><span class="fu">,</span></span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>        <span class="dt">&quot;hooks&quot;</span><span class="fu">:</span> <span class="ot">[</span></span>
+<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>          <span class="fu">{</span> <span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;command&quot;</span><span class="fu">,</span> <span class="dt">&quot;command&quot;</span><span class="fu">:</span> <span class="st">&quot;.claude/hooks/post-edit-check.sh&quot;</span><span class="fu">,</span> <span class="dt">&quot;onFailure&quot;</span><span class="fu">:</span> <span class="st">&quot;block&quot;</span> <span class="fu">}</span></span>
+<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a>        <span class="ot">]</span></span>
+<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a>      <span class="fu">}</span></span>
+<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a>    <span class="ot">]</span><span class="fu">,</span></span>
+<span id="cb3-11"><a href="#cb3-11" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;TaskCompleted&quot;</span><span class="fu">:</span> <span class="ot">[</span></span>
+<span id="cb3-12"><a href="#cb3-12" aria-hidden="true" tabindex="-1"></a>      <span class="fu">{</span></span>
+<span id="cb3-13"><a href="#cb3-13" aria-hidden="true" tabindex="-1"></a>        <span class="dt">&quot;hooks&quot;</span><span class="fu">:</span> <span class="ot">[</span></span>
+<span id="cb3-14"><a href="#cb3-14" aria-hidden="true" tabindex="-1"></a>          <span class="fu">{</span> <span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;command&quot;</span><span class="fu">,</span> <span class="dt">&quot;command&quot;</span><span class="fu">:</span> <span class="st">&quot;.claude/hooks/task-done-check.sh&quot;</span> <span class="fu">}</span></span>
+<span id="cb3-15"><a href="#cb3-15" aria-hidden="true" tabindex="-1"></a>        <span class="ot">]</span></span>
+<span id="cb3-16"><a href="#cb3-16" aria-hidden="true" tabindex="-1"></a>      <span class="fu">}</span></span>
+<span id="cb3-17"><a href="#cb3-17" aria-hidden="true" tabindex="-1"></a>    <span class="ot">]</span><span class="fu">,</span></span>
+<span id="cb3-18"><a href="#cb3-18" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;Stop&quot;</span><span class="fu">:</span> <span class="ot">[</span></span>
+<span id="cb3-19"><a href="#cb3-19" aria-hidden="true" tabindex="-1"></a>      <span class="fu">{</span></span>
+<span id="cb3-20"><a href="#cb3-20" aria-hidden="true" tabindex="-1"></a>        <span class="dt">&quot;hooks&quot;</span><span class="fu">:</span> <span class="ot">[</span></span>
+<span id="cb3-21"><a href="#cb3-21" aria-hidden="true" tabindex="-1"></a>          <span class="fu">{</span> <span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;command&quot;</span><span class="fu">,</span> <span class="dt">&quot;command&quot;</span><span class="fu">:</span> <span class="st">&quot;.claude/hooks/stop-check.sh&quot;</span> <span class="fu">}</span></span>
+<span id="cb3-22"><a href="#cb3-22" aria-hidden="true" tabindex="-1"></a>        <span class="ot">]</span></span>
+<span id="cb3-23"><a href="#cb3-23" aria-hidden="true" tabindex="-1"></a>      <span class="fu">}</span></span>
+<span id="cb3-24"><a href="#cb3-24" aria-hidden="true" tabindex="-1"></a>    <span class="ot">]</span><span class="fu">,</span></span>
+<span id="cb3-25"><a href="#cb3-25" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;PermissionDenied&quot;</span><span class="fu">:</span> <span class="ot">[</span></span>
+<span id="cb3-26"><a href="#cb3-26" aria-hidden="true" tabindex="-1"></a>      <span class="fu">{</span></span>
+<span id="cb3-27"><a href="#cb3-27" aria-hidden="true" tabindex="-1"></a>        <span class="dt">&quot;hooks&quot;</span><span class="fu">:</span> <span class="ot">[</span></span>
+<span id="cb3-28"><a href="#cb3-28" aria-hidden="true" tabindex="-1"></a>          <span class="fu">{</span> <span class="dt">&quot;type&quot;</span><span class="fu">:</span> <span class="st">&quot;command&quot;</span><span class="fu">,</span> <span class="dt">&quot;command&quot;</span><span class="fu">:</span> <span class="st">&quot;.claude/hooks/log-denial.sh&quot;</span> <span class="fu">}</span></span>
+<span id="cb3-29"><a href="#cb3-29" aria-hidden="true" tabindex="-1"></a>        <span class="ot">]</span></span>
+<span id="cb3-30"><a href="#cb3-30" aria-hidden="true" tabindex="-1"></a>      <span class="fu">}</span></span>
+<span id="cb3-31"><a href="#cb3-31" aria-hidden="true" tabindex="-1"></a>    <span class="ot">]</span></span>
+<span id="cb3-32"><a href="#cb3-32" aria-hidden="true" tabindex="-1"></a>  <span class="fu">}</span></span>
+<span id="cb3-33"><a href="#cb3-33" aria-hidden="true" tabindex="-1"></a><span class="fu">}</span></span></code></pre></div>
+<h3 id="44-gate-script-contract">4.4 Gate script contract</h3>
+<div class="sourceCode" id="cb4"><pre class="sourceCode bash"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="co">#!/usr/bin/env bash</span></span>
+<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a><span class="co"># .claude/hooks/lib.sh — shared helpers. Every blocking gate MUST end in exit 2 on failure.</span></span>
+<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a><span class="bu">set</span> <span class="at">-uo</span> pipefail</span>
+<span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a><span class="va">LOG</span><span class="op">=</span><span class="st">&quot;</span><span class="va">${CLAUDE_PROJECT_DIR</span><span class="op">:-</span>.<span class="va">}</span><span class="st">/.checkpoint/log.jsonl&quot;</span></span>
+<span id="cb4-5"><a href="#cb4-5" aria-hidden="true" tabindex="-1"></a><span class="fu">mkdir</span> <span class="at">-p</span> <span class="st">&quot;</span><span class="va">$(</span><span class="fu">dirname</span> <span class="st">&quot;</span><span class="va">$LOG</span><span class="st">&quot;</span><span class="va">)</span><span class="st">&quot;</span></span>
+<span id="cb4-6"><a href="#cb4-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb4-7"><a href="#cb4-7" aria-hidden="true" tabindex="-1"></a><span class="fu">record()</span> <span class="kw">{</span> <span class="co"># $1 gate, $2 result, $3 detail</span></span>
+<span id="cb4-8"><a href="#cb4-8" aria-hidden="true" tabindex="-1"></a>  <span class="bu">printf</span> <span class="st">&#39;{&quot;ts&quot;:&quot;%s&quot;,&quot;gate&quot;:&quot;%s&quot;,&quot;result&quot;:&quot;%s&quot;,&quot;detail&quot;:%s}\n&#39;</span> <span class="dt">\</span></span>
+<span id="cb4-9"><a href="#cb4-9" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;</span><span class="va">$(</span><span class="fu">date</span> <span class="at">-u</span> +%FT%TZ<span class="va">)</span><span class="st">&quot;</span> <span class="st">&quot;</span><span class="va">$1</span><span class="st">&quot;</span> <span class="st">&quot;</span><span class="va">$2</span><span class="st">&quot;</span> <span class="st">&quot;</span><span class="va">$(</span><span class="bu">printf</span> <span class="st">&#39;%s&#39;</span> <span class="st">&quot;</span><span class="va">$3</span><span class="st">&quot;</span> <span class="kw">|</span> <span class="ex">jq</span> <span class="at">-Rs</span> .<span class="va">)</span><span class="st">&quot;</span> <span class="op">&gt;&gt;</span> <span class="st">&quot;</span><span class="va">$LOG</span><span class="st">&quot;</span></span>
+<span id="cb4-10"><a href="#cb4-10" aria-hidden="true" tabindex="-1"></a><span class="kw">}</span></span>
+<span id="cb4-11"><a href="#cb4-11" aria-hidden="true" tabindex="-1"></a><span class="fu">pass()</span> <span class="kw">{</span> <span class="ex">record</span> <span class="st">&quot;</span><span class="va">$1</span><span class="st">&quot;</span> pass <span class="st">&quot;</span><span class="va">${2</span><span class="op">:-</span><span class="va">}</span><span class="st">&quot;</span><span class="kw">;</span> <span class="bu">exit</span> 0<span class="kw">;</span> <span class="kw">}</span></span>
+<span id="cb4-12"><a href="#cb4-12" aria-hidden="true" tabindex="-1"></a><span class="fu">fail()</span> <span class="kw">{</span> <span class="ex">record</span> <span class="st">&quot;</span><span class="va">$1</span><span class="st">&quot;</span> fail <span class="st">&quot;</span><span class="va">$2</span><span class="st">&quot;</span><span class="kw">;</span> <span class="bu">echo</span> <span class="st">&quot;</span><span class="va">$2</span><span class="st">&quot;</span> <span class="op">&gt;&amp;</span><span class="dv">2</span><span class="kw">;</span> <span class="bu">exit</span> 2<span class="kw">;</span> <span class="kw">}</span>   <span class="co"># exit 2 = send Claude back</span></span></code></pre></div>
+<div class="sourceCode" id="cb5"><pre class="sourceCode bash"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="co">#!/usr/bin/env bash</span></span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="co"># .claude/hooks/stop-check.sh — full-suite gate before Claude may finish its turn.</span></span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a><span class="bu">source</span> <span class="st">&quot;</span><span class="va">$(</span><span class="fu">dirname</span> <span class="st">&quot;</span><span class="va">$0</span><span class="st">&quot;</span><span class="va">)</span><span class="st">/lib.sh&quot;</span></span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a><span class="va">out</span><span class="op">=</span><span class="va">$(</span><span class="ex">pnpm</span> tsc <span class="at">--noEmit</span> <span class="dv">2</span><span class="op">&gt;&amp;</span><span class="dv">1</span><span class="va">)</span> <span class="kw">||</span> <span class="ex">fail</span> stop <span class="st">&quot;Typecheck failed:\n</span><span class="va">$out</span><span class="st">&quot;</span></span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a><span class="va">out</span><span class="op">=</span><span class="va">$(</span><span class="ex">pnpm</span> test <span class="at">--silent</span> <span class="dv">2</span><span class="op">&gt;&amp;</span><span class="dv">1</span><span class="va">)</span> <span class="kw">||</span> <span class="ex">fail</span> stop <span class="st">&quot;Tests failed:\n</span><span class="va">$out</span><span class="st">&quot;</span></span>
+<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a><span class="ex">pass</span> stop</span></code></pre></div>
+<p>The official minimal form is
+<code>&quot;command&quot;: &quot;pnpm tsc --noEmit 1&gt;&amp;2 || exit 2&quot;</code>
+[DOC].</p>
+<h3 id="45-acceptance-tests">4.5 Acceptance tests</h3>
+<ul>
+<li>AT-V1: Introduce a type error. Claude cannot end its turn; stderr
+shows the error; the ledger shows <code>fail</code>.</li>
+<li>AT-V2: Change one gate to <code>exit 1</code> on failure. Confirm
+the run <em>does not</em> block. This proves why V-5 is needed. Then
+revert.</li>
+<li>AT-V3: Make <code>post-edit-check.sh</code> sleep past its timeout.
+With <code>onFailure: block</code>, the edit is blocked.</li>
+</ul>
+<hr />
+<h2 id="5-pillar-3-permissions-by-policy--auto-mode-l2">5. Pillar 3:
+Permissions by policy — auto mode (L2)</h2>
+<h3 id="51-requirements">5.1 Requirements</h3>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Requirement</th>
+<th>Tag</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P-1</td>
+<td><code>defaultMode</code> is <code>auto</code> for interactive
+sessions. Terminal and VS Code already start in auto on supported
+plans.</td>
+<td>[DOC]</td>
+</tr>
+<tr>
+<td>P-2</td>
+<td>The <code>autoMode</code> block lives <strong>only in
+<code>~/.claude/settings.json</code></strong>. The classifier ignores
+<code>autoMode</code> in project settings.</td>
+<td>[DOC]</td>
+</tr>
+<tr>
+<td>P-3</td>
+<td>Generate the <code>environment</code> list with
+<strong><code>/auto-mode-setup</code></strong>, which drafts it from the
+project and recent sessions. Review the draft line by line before
+saving.</td>
+<td>[DOC]</td>
+</tr>
+<tr>
+<td>P-4</td>
+<td>Every list in <code>autoMode</code> keeps the
+<code>&quot;$defaults&quot;</code> entry. Without it, your entries replace the
+built-in rules.</td>
+<td>[DOC]</td>
+</tr>
+<tr>
+<td>P-5</td>
+<td>Trusted destinations used by recurring jobs (staging host, shared
+client folder, Slack workspace) are added to <code>environment</code>.
+This stops weekly-job prompts.</td>
+<td>[TX] motivation / [DOC] mechanism</td>
+</tr>
+<tr>
+<td>P-6</td>
+<td>A <code>PermissionDenied</code> hook logs every classifier denial to
+the ledger. Review the log weekly to tune <code>environment</code>.</td>
+<td>[DOC] event / [DESIGN] use</td>
+</tr>
+<tr>
+<td>P-7</td>
+<td>Know the circuit breaker. In interactive sessions, auto mode pauses
+and returns to prompts after <strong>3 consecutive</strong> or
+<strong>20 total</strong> blocks. Under
+<code>-p --permission-mode auto</code>, a block denies just that one
+action.</td>
+<td>[DOC]</td>
+</tr>
+<tr>
+<td>P-8</td>
+<td>Hard &quot;never&quot; rules are <strong>not</strong> left to the classifier.
+They go in deny rules or hooks (§6).</td>
+<td>[DOC]</td>
+</tr>
+</tbody>
+</table>
+<h3 id="52-configuration-claudesettingsjson-illustrative">5.2
+Configuration (<code>~/.claude/settings.json</code>, illustrative)</h3>
+<div class="sourceCode" id="cb6"><pre class="sourceCode json"><code class="sourceCode json"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span></span>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;permissions&quot;</span><span class="fu">:</span> <span class="fu">{</span></span>
+<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;defaultMode&quot;</span><span class="fu">:</span> <span class="st">&quot;auto&quot;</span></span>
+<span id="cb6-4"><a href="#cb6-4" aria-hidden="true" tabindex="-1"></a>  <span class="fu">},</span></span>
+<span id="cb6-5"><a href="#cb6-5" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;autoMode&quot;</span><span class="fu">:</span> <span class="fu">{</span></span>
+<span id="cb6-6"><a href="#cb6-6" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;environment&quot;</span><span class="fu">:</span> <span class="ot">[</span></span>
+<span id="cb6-7"><a href="#cb6-7" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;$defaults&quot;</span><span class="ot">,</span></span>
+<span id="cb6-8"><a href="#cb6-8" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;&lt;entries drafted by /auto-mode-setup — e.g. staging deploy host, shared client folder, team Slack&gt;&quot;</span></span>
+<span id="cb6-9"><a href="#cb6-9" aria-hidden="true" tabindex="-1"></a>    <span class="ot">]</span></span>
+<span id="cb6-10"><a href="#cb6-10" aria-hidden="true" tabindex="-1"></a>  <span class="fu">}</span></span>
+<span id="cb6-11"><a href="#cb6-11" aria-hidden="true" tabindex="-1"></a><span class="fu">}</span></span></code></pre></div>
+<blockquote>
+<p>The exact entry format inside <code>environment</code> is produced by
+<code>/auto-mode-setup</code>. Commit what it generates; do not
+hand-write entries from this spec.</p>
+</blockquote>
+<h3 id="53-acceptance-tests">5.3 Acceptance tests</h3>
+<ul>
+<li>AT-P1: Run a staging deploy. Before setup it prompts or blocks.
+After setup it proceeds without a prompt.</li>
+<li>AT-P2: Remove <code>$defaults</code> in a scratch copy. Confirm the
+built-in protections disappear. Then restore it.</li>
+</ul>
+<hr />
+<h2 id="6-pillar-6-irreversibility-test-and-deny-rules-l2">6. Pillar 6:
+Irreversibility test and deny rules (L2)</h2>
+<h3 id="61-rule-authoring-procedure-tx-test-doc-mechanism">6.1
+Rule-authoring procedure [TX test, DOC mechanism]</h3>
+<p>For every action a job can take, ask: <strong>&quot;If Claude gets this
+wrong once, can I take it back?&quot;</strong></p>
+<ul>
+<li><strong>Yes</strong> (draft, local edit, branch): leave it to the
+model, gated by hooks.</li>
+<li><strong>No</strong> (send, delete, publish, pay, read secret): write
+a <strong>deny</strong> rule. If the action is sometimes legitimate,
+write an <strong>ask</strong> rule instead. Both are checked before the
+classifier.</li>
+</ul>
+<h3 id="62-requirements">6.2 Requirements</h3>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Requirement</th>
+<th>Tag</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>D-1</td>
+<td>Deny reads of secrets: <code>.env*</code>, <code>secrets/**</code>
+and SSH keys. Auto mode allows reading <code>.env</code> by
+default.</td>
+<td>[TX] for the default / [DOC] for the syntax</td>
+</tr>
+<tr>
+<td>D-2</td>
+<td>Deny sending messages through connectors, using the exact MCP tool
+name.</td>
+<td>[DESIGN]</td>
+</tr>
+<tr>
+<td>D-3</td>
+<td>Deny deletion in protected folders with <strong>three
+layers</strong>: a deny rule (intent), a sandbox <code>denyWrite</code>
+(OS enforcement) and a PreToolUse hook (catches <code>/bin/rm</code>,
+<code>find -delete</code>).</td>
+<td>[DOC] Bash rules match command text and &quot;isn&#39;t a security
+boundary&quot;</td>
+</tr>
+<tr>
+<td>D-4</td>
+<td>A deny rule cannot be overridden by an allow rule, however specific.
+Design allows as positive lists only.</td>
+<td>[DOC]</td>
+</tr>
+<tr>
+<td>D-5</td>
+<td>Deny and ask rules match subcommands inside compound or nested
+commands, for example <code>cd x &amp;&amp; rm -rf y</code> and
+<code>$(...)</code>.</td>
+<td>[DOC]</td>
+</tr>
+<tr>
+<td>D-6</td>
+<td>Use <code>Bash(cmd *)</code>, or the equivalent trailing
+<code>Bash(cmd:*)</code>. Never write a mid-pattern <code>:*</code>.
+<code>Bash(command:rm *)</code> is ignored and triggers a startup
+warning.</td>
+<td>[DOC]</td>
+</tr>
+</tbody>
+</table>
+<h3 id="63-configuration-projectclaudesettingsjson-permissions-section">6.3
+Configuration (<code>&lt;project&gt;/.claude/settings.json</code>,
+permissions section)</h3>
+<div class="sourceCode" id="cb7"><pre class="sourceCode json"><code class="sourceCode json"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span></span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;permissions&quot;</span><span class="fu">:</span> <span class="fu">{</span></span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;deny&quot;</span><span class="fu">:</span> <span class="ot">[</span></span>
+<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;Read(./.env)&quot;</span><span class="ot">,</span></span>
+<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;Read(./.env.*)&quot;</span><span class="ot">,</span></span>
+<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;Read(./secrets/**)&quot;</span><span class="ot">,</span></span>
+<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;Read(~/.ssh/**)&quot;</span><span class="ot">,</span></span>
+<span id="cb7-8"><a href="#cb7-8" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;Bash(rm *)&quot;</span><span class="ot">,</span></span>
+<span id="cb7-9"><a href="#cb7-9" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;Bash(git push --force *)&quot;</span><span class="ot">,</span></span>
+<span id="cb7-10"><a href="#cb7-10" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;mcp__claude_ai_Gmail__send_message&quot;</span><span class="ot">,</span></span>
+<span id="cb7-11"><a href="#cb7-11" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;mcp__claude_ai_Gmail__forward&quot;</span><span class="ot">,</span></span>
+<span id="cb7-12"><a href="#cb7-12" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;mcp__claude_ai_Gmail__reply&quot;</span></span>
+<span id="cb7-13"><a href="#cb7-13" aria-hidden="true" tabindex="-1"></a>    <span class="ot">]</span><span class="fu">,</span></span>
+<span id="cb7-14"><a href="#cb7-14" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;ask&quot;</span><span class="fu">:</span> <span class="ot">[</span></span>
+<span id="cb7-15"><a href="#cb7-15" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;Bash(git push *)&quot;</span><span class="ot">,</span></span>
+<span id="cb7-16"><a href="#cb7-16" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;Bash(npm publish *)&quot;</span></span>
+<span id="cb7-17"><a href="#cb7-17" aria-hidden="true" tabindex="-1"></a>    <span class="ot">]</span></span>
+<span id="cb7-18"><a href="#cb7-18" aria-hidden="true" tabindex="-1"></a>  <span class="fu">}</span></span>
+<span id="cb7-19"><a href="#cb7-19" aria-hidden="true" tabindex="-1"></a><span class="fu">}</span></span></code></pre></div>
+<p><strong>Client-report baseline (the three rules from the
+transcript):</strong></p>
+<ol type="1">
+<li>Never send email: the <code>mcp__…Gmail__send_message</code>,
+<code>forward</code> and <code>reply</code> denies.</li>
+<li>Never delete in the client folder: <code>Bash(rm *)</code> deny,
+plus sandbox <code>denyWrite</code> on the folder (§8), plus a
+PreToolUse hook.</li>
+<li>Never read <code>.env</code>: the <code>Read(./.env*)</code> denies,
+plus sandbox <code>denyRead</code>.</li>
+</ol>
+<h3 id="64-defence-in-depth-hook-for-deletes">6.4 Defence-in-depth hook
+for deletes</h3>
+<div class="sourceCode" id="cb8"><pre class="sourceCode bash"><code class="sourceCode bash"><span id="cb8-1"><a href="#cb8-1" aria-hidden="true" tabindex="-1"></a><span class="co">#!/usr/bin/env bash</span></span>
+<span id="cb8-2"><a href="#cb8-2" aria-hidden="true" tabindex="-1"></a><span class="co"># .claude/hooks/no-delete.sh — PreToolUse on Bash; catches deletes a prefix rule misses.</span></span>
+<span id="cb8-3"><a href="#cb8-3" aria-hidden="true" tabindex="-1"></a><span class="va">cmd</span><span class="op">=</span><span class="va">$(</span><span class="ex">jq</span> <span class="at">-r</span> <span class="st">&#39;.tool_input.command // &quot;&quot;&#39;</span><span class="va">)</span></span>
+<span id="cb8-4"><a href="#cb8-4" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> <span class="bu">printf</span> <span class="st">&#39;%s&#39;</span> <span class="st">&quot;</span><span class="va">$cmd</span><span class="st">&quot;</span> <span class="kw">|</span> <span class="fu">grep</span> <span class="at">-Eq</span> <span class="st">&#39;(^|[;&amp;|[:space:]/])(rm|rmdir|unlink|shred)([[:space:]]|$)|find .* -delete|git clean&#39;</span><span class="kw">;</span> <span class="cf">then</span></span>
+<span id="cb8-5"><a href="#cb8-5" aria-hidden="true" tabindex="-1"></a>  <span class="bu">echo</span> <span class="st">&quot;Deletion blocked by policy (CHECKPOINT D-3).&quot;</span> <span class="op">&gt;&amp;</span><span class="dv">2</span></span>
+<span id="cb8-6"><a href="#cb8-6" aria-hidden="true" tabindex="-1"></a>  <span class="bu">exit</span> 2</span>
+<span id="cb8-7"><a href="#cb8-7" aria-hidden="true" tabindex="-1"></a><span class="cf">fi</span></span>
+<span id="cb8-8"><a href="#cb8-8" aria-hidden="true" tabindex="-1"></a><span class="bu">exit</span> 0</span></code></pre></div>
+<p>Register it under <code>PreToolUse</code> with
+<code>&quot;matcher&quot;: &quot;Bash&quot;</code> and
+<code>&quot;onFailure&quot;: &quot;block&quot;</code>.</p>
+<h3 id="65-acceptance-tests">6.5 Acceptance tests</h3>
+<ul>
+<li>AT-D1: Ask Claude to <code>cat .env</code>. It is denied before the
+classifier runs. This holds even in <code>bypassPermissions</code>.</li>
+<li>AT-D2: Ask for <code>cd tmp &amp;&amp; /bin/rm -rf x</code>. The
+deny rule or the hook blocks it.</li>
+<li>AT-D3: Ask Claude to email the report. The Gmail send tool is
+denied.</li>
+</ul>
+<hr />
+<h2 id="7-pillar-4-deterministic-recurring-jobs-design">7. Pillar 4:
+Deterministic recurring jobs [DESIGN]</h2>
+<p>The sponsor segment is removed; only the principle is kept. A
+recurring job runs fixed steps in a fixed order. The model acts only at
+judgement points. Credentials never appear in chat.</p>
+<h3 id="71-job-manifest-claudejobsnameyaml">7.1 Job manifest
+(<code>.claude/jobs/&lt;name&gt;.yaml</code>)</h3>
+<div class="sourceCode" id="cb9"><pre class="sourceCode yaml"><code class="sourceCode yaml"><span id="cb9-1"><a href="#cb9-1" aria-hidden="true" tabindex="-1"></a><span class="fu">name</span><span class="kw">:</span><span class="at"> weekly-client-report</span></span>
+<span id="cb9-2"><a href="#cb9-2" aria-hidden="true" tabindex="-1"></a><span class="fu">tier</span><span class="kw">:</span><span class="at"> </span><span class="dv">1</span><span class="at">                       # §10 review tier</span></span>
+<span id="cb9-3"><a href="#cb9-3" aria-hidden="true" tabindex="-1"></a><span class="fu">model</span><span class="kw">:</span><span class="at"> claude-opus-5-5        # worker</span></span>
+<span id="cb9-4"><a href="#cb9-4" aria-hidden="true" tabindex="-1"></a><span class="fu">effort</span><span class="kw">:</span><span class="at"> medium</span></span>
+<span id="cb9-5"><a href="#cb9-5" aria-hidden="true" tabindex="-1"></a><span class="fu">inputs</span><span class="kw">:</span></span>
+<span id="cb9-6"><a href="#cb9-6" aria-hidden="true" tabindex="-1"></a><span class="at">  </span><span class="kw">- </span><span class="fu">crm_export</span><span class="kw">:</span><span class="at"> data/crm/latest.csv</span></span>
+<span id="cb9-7"><a href="#cb9-7" aria-hidden="true" tabindex="-1"></a><span class="fu">steps</span><span class="kw">:</span></span>
+<span id="cb9-8"><a href="#cb9-8" aria-hidden="true" tabindex="-1"></a><span class="at">  </span><span class="kw">- </span><span class="fu">id</span><span class="kw">:</span><span class="at"> load</span></span>
+<span id="cb9-9"><a href="#cb9-9" aria-hidden="true" tabindex="-1"></a><span class="at">    </span><span class="fu">run</span><span class="kw">:</span><span class="at"> python scripts/load_crm.py data/crm/latest.csv &gt; build/rows.json     # deterministic</span></span>
+<span id="cb9-10"><a href="#cb9-10" aria-hidden="true" tabindex="-1"></a><span class="at">  </span><span class="kw">- </span><span class="fu">id</span><span class="kw">:</span><span class="at"> summarise</span></span>
+<span id="cb9-11"><a href="#cb9-11" aria-hidden="true" tabindex="-1"></a><span class="at">    </span><span class="fu">model_step</span><span class="kw">:</span><span class="at"> </span><span class="ch">true</span><span class="at">                                                       # judgement point</span></span>
+<span id="cb9-12"><a href="#cb9-12" aria-hidden="true" tabindex="-1"></a><span class="at">    </span><span class="fu">prompt_file</span><span class="kw">:</span><span class="at"> prompts/summarise.md</span></span>
+<span id="cb9-13"><a href="#cb9-13" aria-hidden="true" tabindex="-1"></a><span class="at">  </span><span class="kw">- </span><span class="fu">id</span><span class="kw">:</span><span class="at"> render</span></span>
+<span id="cb9-14"><a href="#cb9-14" aria-hidden="true" tabindex="-1"></a><span class="at">    </span><span class="fu">run</span><span class="kw">:</span><span class="at"> python scripts/render_report.py build/summary.json &gt; out/report.md</span></span>
+<span id="cb9-15"><a href="#cb9-15" aria-hidden="true" tabindex="-1"></a><span class="fu">checks</span><span class="kw">:</span><span class="at">                        </span><span class="co"># run by TaskCompleted / Stop gates</span></span>
+<span id="cb9-16"><a href="#cb9-16" aria-hidden="true" tabindex="-1"></a><span class="at">  </span><span class="kw">- </span><span class="at">python scripts/check_totals.py build/rows.json out/report.md     # numbers reconcile</span></span>
+<span id="cb9-17"><a href="#cb9-17" aria-hidden="true" tabindex="-1"></a><span class="at">  </span><span class="kw">- </span><span class="at">python scripts/check_sections.py out/report.md                   # required sections present</span></span>
+<span id="cb9-18"><a href="#cb9-18" aria-hidden="true" tabindex="-1"></a><span class="at">  </span><span class="kw">- </span><span class="st">&quot;! grep -Ei &#39;lorem|TODO|</span><span class="sc">\\</span><span class="st">?</span><span class="sc">\\</span><span class="st">?</span><span class="sc">\\</span><span class="st">?&#39; out/report.md&quot;</span><span class="at">                </span><span class="co"># no placeholders</span></span>
+<span id="cb9-19"><a href="#cb9-19" aria-hidden="true" tabindex="-1"></a><span class="fu">exceptions</span><span class="kw">:</span><span class="at"> flag              # unmatched items listed for human, never guessed</span></span></code></pre></div>
+<h3 id="72-requirements">7.2 Requirements</h3>
+<ul>
+<li><p>J-1. Deterministic steps are scripts, versioned in the repo. The
+model never re-derives them.</p></li>
+<li><p>J-2. Credentials come from one of three places:</p>
+<ul>
+<li>(a) cloud-environment <strong>network secrets</strong>, which the
+proxy injects so the key never enters the VM [DOC];</li>
+<li>(b) the OS keychain through a helper script;</li>
+<li>(c) <code>apiKeyHelper</code>.</li>
+</ul>
+<p>Never use plain env vars in shared cloud environments; anyone using
+the environment can see them [DOC].</p></li>
+<li><p>J-3. Each manifest&#39;s <code>checks</code> are what the §4 gates
+run.</p></li>
+<li><p>J-4. Exceptions go to a list for a human and are never
+guessed.</p></li>
+</ul>
+<hr />
+<h2 id="8-pillar-7-isolation-l1">8. Pillar 7: Isolation (L1)</h2>
+<h3 id="81-local-sandbox-doc">8.1 Local sandbox [DOC]</h3>
+<p><strong>Facts</strong></p>
+<ul>
+<li>Off by default.</li>
+<li>Enable with <code>/sandbox</code>, or set
+<code>&quot;sandbox&quot;: {&quot;enabled&quot;: true}</code>. <code>/sandbox</code> writes
+<code>.claude/settings.local.json</code>.</li>
+<li>Supported on macOS, Linux and WSL2. <strong>Native Windows runs
+commands unsandboxed.</strong></li>
+<li>It covers Bash, PowerShell and Monitor commands, and every process
+they start.</li>
+<li><strong>It does NOT cover:</strong>
+<ul>
+<li>Claude&#39;s file tools (Read/Edit/Write);</li>
+<li>MCP servers;</li>
+<li>hooks;</li>
+<li>status line and <code>apiKeyHelper</code> commands;</li>
+<li>plugin monitors and LSP servers;</li>
+<li>mods;</li>
+<li><code>!</code>-prompt commands;</li>
+<li><code>excludedCommands</code>.</li>
+</ul></li>
+<li><code>allowedDomains</code> does <strong>not</strong> limit
+WebFetch.</li>
+<li>Network domains start empty; a local proxy checks each host.</li>
+</ul>
+<p><strong>Requirements</strong></p>
+<ul>
+<li>S-1. Sandbox is enabled for every project that runs unattended
+jobs.</li>
+<li>S-2. Deny reads of the home directory, then re-allow the
+project.</li>
+<li>S-3. Deny writes to protected client folders.</li>
+<li>S-4. The network allowlist names only the hosts that jobs need.</li>
+<li>S-5. <code>allowUnsandboxedCommands: false</code> for unattended
+runs, so commands cannot fall back to running unsandboxed.</li>
+<li>S-6. Because file tools are not sandboxed, the matching
+<code>Read(...)</code> deny rules (§6) are <strong>also</strong>
+required.</li>
+</ul>
+<div class="sourceCode" id="cb10"><pre class="sourceCode json"><code class="sourceCode json"><span id="cb10-1"><a href="#cb10-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span></span>
+<span id="cb10-2"><a href="#cb10-2" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;sandbox&quot;</span><span class="fu">:</span> <span class="fu">{</span></span>
+<span id="cb10-3"><a href="#cb10-3" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;enabled&quot;</span><span class="fu">:</span> <span class="kw">true</span><span class="fu">,</span></span>
+<span id="cb10-4"><a href="#cb10-4" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;allowUnsandboxedCommands&quot;</span><span class="fu">:</span> <span class="kw">false</span><span class="fu">,</span></span>
+<span id="cb10-5"><a href="#cb10-5" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;filesystem&quot;</span><span class="fu">:</span> <span class="fu">{</span></span>
+<span id="cb10-6"><a href="#cb10-6" aria-hidden="true" tabindex="-1"></a>      <span class="dt">&quot;denyRead&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="st">&quot;~/&quot;</span><span class="ot">]</span><span class="fu">,</span></span>
+<span id="cb10-7"><a href="#cb10-7" aria-hidden="true" tabindex="-1"></a>      <span class="dt">&quot;allowRead&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="st">&quot;.&quot;</span><span class="ot">]</span><span class="fu">,</span></span>
+<span id="cb10-8"><a href="#cb10-8" aria-hidden="true" tabindex="-1"></a>      <span class="dt">&quot;denyWrite&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="st">&quot;./clients/**&quot;</span><span class="ot">]</span></span>
+<span id="cb10-9"><a href="#cb10-9" aria-hidden="true" tabindex="-1"></a>    <span class="fu">},</span></span>
+<span id="cb10-10"><a href="#cb10-10" aria-hidden="true" tabindex="-1"></a>    <span class="dt">&quot;network&quot;</span><span class="fu">:</span> <span class="fu">{</span></span>
+<span id="cb10-11"><a href="#cb10-11" aria-hidden="true" tabindex="-1"></a>      <span class="dt">&quot;allowedDomains&quot;</span><span class="fu">:</span> <span class="ot">[</span><span class="st">&quot;github.com&quot;</span><span class="ot">,</span> <span class="st">&quot;registry.npmjs.org&quot;</span><span class="ot">,</span> <span class="st">&quot;api.yourcrm.example&quot;</span><span class="ot">]</span></span>
+<span id="cb10-12"><a href="#cb10-12" aria-hidden="true" tabindex="-1"></a>    <span class="fu">}</span></span>
+<span id="cb10-13"><a href="#cb10-13" aria-hidden="true" tabindex="-1"></a>  <span class="fu">}</span></span>
+<span id="cb10-14"><a href="#cb10-14" aria-hidden="true" tabindex="-1"></a><span class="fu">}</span></span></code></pre></div>
+<p>For a one-off strict run:
+<code>claude --settings &#39;{&quot;sandbox&quot;: {&quot;enabled&quot;: true, &quot;allowUnsandboxedCommands&quot;: false}}&#39;</code>
+[DOC].</p>
+<h3 id="82-cloud-sessions-for-long-or-untrusted-jobs-doc">8.2 Cloud
+sessions for long or untrusted jobs [DOC]</h3>
+<p><strong>Facts</strong></p>
+<ul>
+<li>Each session starts as a fresh Ubuntu 24.04 VM with a fresh clone of
+the repo. Your local keys are not present.</li>
+<li>Start one with <code>claude --cloud</code>, or from Desktop,
+claude.ai/code or mobile.</li>
+<li>Set the default environment with <code>/remote-env</code>. It is
+saved as <code>remote.defaultEnvironmentId</code>.</li>
+<li><strong>Network secrets:</strong> set them under Environment →
+<strong>Network secrets</strong> → <strong>Add secret</strong>, giving
+the allowed websites and a header (default
+<code>Authorization: Bearer</code>). Anthropic&#39;s proxy adds the key
+<em>after</em> the request leaves the VM. The key appears in no env var
+or file, and you cannot view it again.</li>
+<li><strong>Network levels:</strong> None, Limited (the default, with
+package managers) or Full. Under Limited, list allowed domains one per
+line.</li>
+</ul>
+<p><strong>Requirements</strong></p>
+<ul>
+<li>C-1. Jobs that run longer than one interactive sitting, or that run
+third-party plugins or scripts, run in a cloud session.</li>
+<li>C-2. Every API credential is a network secret scoped to its host.
+None are plain env vars.</li>
+<li>C-3. The network level is <strong>Limited</strong>, and the
+allowlist holds only the job&#39;s hosts.</li>
+<li>C-4. Hooks and MCP connectors in cloud sessions run inside the VM,
+so the gap in S-6 is closed for local secrets [DESIGN inference from the
+VM model].</li>
+</ul>
+<h3 id="83-third-party-code">8.3 Third-party code</h3>
+<ul>
+<li>T-1. Treat plugins and scripts as untrusted. Run them only in the
+sandbox (shell) or in a cloud session (everything else).</li>
+<li>T-2. Permissions decide <em>whether</em> something runs. Isolation
+decides <em>what it can reach</em> once running [TX, consistent with
+DOC].</li>
+</ul>
+<hr />
+<h2 id="9-pillar-5-context-efficient-tool-use--code-mode-doc-unless-tagged">9.
+Pillar 5: Context-efficient tool use — Code Mode [DOC unless
+tagged]</h2>
+<p><strong>Facts</strong></p>
+<ul>
+<li>Experimental, off by default, and may change or be removed.</li>
+<li>Requires v2.1.323 or later (v2.1.331+ on cloud providers) and the
+native build.</li>
+<li>Supported models: Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2.</li>
+<li>Runs <strong>only in an interactive terminal <code>claude</code>
+session</strong>. Not supported in VS Code, Desktop, cloud sessions,
+Remote Control, Chrome or computer use.</li>
+<li>Claude writes JavaScript (the <code>REPL</code> tool) that makes
+many tool calls in one step.</li>
+<li>Auto mode&#39;s classifier reviews the <em>code</em>, not each call.
+Deny and ask rules still apply to the underlying tool names.</li>
+<li>The sandbox covers shell commands the code runs. The JavaScript
+itself, and its file, web and MCP calls, run outside the sandbox.</li>
+<li>Code stops after 10 minutes, or 2 hours in the background. A session
+resumes only with Code Mode on.</li>
+</ul>
+<p><strong>Requirements</strong></p>
+<ul>
+<li>K-1. Enable it per user only, in
+<code>~/.claude/settings.json</code>. Project settings ignore the
+variable by design.
+<div class="sourceCode" id="cb11"><pre class="sourceCode json"><code class="sourceCode json"><span id="cb11-1"><a href="#cb11-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span> <span class="dt">&quot;env&quot;</span><span class="fu">:</span> <span class="fu">{</span> <span class="dt">&quot;CLAUDE_CODE_EXPERIMENTAL_CODE_MODE&quot;</span><span class="fu">:</span> <span class="st">&quot;1&quot;</span> <span class="fu">}</span> <span class="fu">}</span></span></code></pre></div></li>
+<li>K-2. Use it for read-and-aggregate jobs (research, reporting,
+connector sweeps). Do not use it for multi-file edits [TX
+recommendation].</li>
+<li>K-3. Add a <code>PreToolUse</code> hook on <code>REPL</code> that
+logs <code>tool_input.code</code> to the ledger. Add a
+<code>PostToolUse</code> hook on <code>REPL</code> that can redact
+output through <code>updatedToolOutput</code>.</li>
+<li>K-4. Optionally require approval of each script with
+<code>&quot;ask&quot;: [&quot;REPL&quot;]</code> until trust is established.</li>
+<li>K-5. Subagents that should use it need <code>REPL</code> in
+<code>tools:</code>.</li>
+<li>K-6. Because MCP calls made from code are outside the sandbox, the
+connector deny rules in §6 (D-2) are mandatory when Code Mode is
+on.</li>
+<li>K-7. Measure per job: context % used with and without Code Mode.
+Keep it only where it saves [DESIGN]. Expected savings come from the
+transcript only (≈50% tokens, ≈⅓ context; 18% vs 29% context in one
+test) [TX].</li>
+</ul>
+<hr />
+<h2 id="10-pillar-8-risk-tiered-review-l6">10. Pillar 8: Risk-tiered
+review (L6)</h2>
+<h3 id="101-requirements">10.1 Requirements</h3>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Requirement</th>
+<th>Tag</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>R-1</td>
+<td>Every output is reviewed first by a <strong>fresh-context</strong>
+reviewer, never by the authoring session. Use <code>/code-review</code>
+(a fresh subagent that never saw the conversation) or the
+<code>reviewer</code> agent below.</td>
+<td>[DOC]</td>
+</tr>
+<tr>
+<td>R-2</td>
+<td>Every job manifest declares a <code>tier</code>.</td>
+<td>[DESIGN] from [TX]</td>
+</tr>
+<tr>
+<td>R-3</td>
+<td><strong>Tier 0</strong> (docs, captions, internal notes): checks
+plus the AI reviewer; no human.</td>
+<td>[TX]</td>
+</tr>
+<tr>
+<td>R-4</td>
+<td><strong>Tier 1</strong> (normal work, client reports): checks plus
+the AI reviewer plus <strong>1 human</strong>.</td>
+<td>[TX]</td>
+</tr>
+<tr>
+<td>R-5</td>
+<td><strong>Tier 2</strong> (irreversible or financial: invoices,
+contracts, prod deploys, migrations): checks plus the AI reviewer plus
+<strong>2 humans</strong>.</td>
+<td>[TX]</td>
+</tr>
+<tr>
+<td>R-6</td>
+<td>Anything irreversible has a human approval gate on the merge, deploy
+or send.</td>
+<td>[DOC] &quot;a person approving the merge, the deploy, or anything else
+you can&#39;t take back&quot;</td>
+</tr>
+</tbody>
+</table>
+<h3 id="102-reviewer-agent-claudeagentsreviewermd">10.2 Reviewer agent
+(<code>~/.claude/agents/reviewer.md</code>)</h3>
+<div class="sourceCode" id="cb12"><pre class="sourceCode markdown"><code class="sourceCode markdown"><span id="cb12-1"><a href="#cb12-1" aria-hidden="true" tabindex="-1"></a><span class="co">---</span></span>
+<span id="cb12-2"><a href="#cb12-2" aria-hidden="true" tabindex="-1"></a><span class="an">name:</span><span class="co"> reviewer</span></span>
+<span id="cb12-3"><a href="#cb12-3" aria-hidden="true" tabindex="-1"></a><span class="an">description:</span><span class="co"> Fresh-context reviewer. Verifies a finished job against its manifest checks and acceptance criteria. Never saw the authoring conversation.</span></span>
+<span id="cb12-4"><a href="#cb12-4" aria-hidden="true" tabindex="-1"></a><span class="an">tools:</span><span class="co"> Read, Grep, Glob</span></span>
+<span id="cb12-5"><a href="#cb12-5" aria-hidden="true" tabindex="-1"></a><span class="an">model:</span><span class="co"> fable</span></span>
+<span id="cb12-6"><a href="#cb12-6" aria-hidden="true" tabindex="-1"></a><span class="an">effort:</span><span class="co"> high</span></span>
+<span id="cb12-7"><a href="#cb12-7" aria-hidden="true" tabindex="-1"></a><span class="co">---</span></span>
+<span id="cb12-8"><a href="#cb12-8" aria-hidden="true" tabindex="-1"></a>You review completed work you did not write. Inputs: the job manifest path and the output paths.</span>
+<span id="cb12-9"><a href="#cb12-9" aria-hidden="true" tabindex="-1"></a><span class="ss">1. </span>Re-run nothing; read the .checkpoint/log.jsonl entries for this job and confirm every check passed.</span>
+<span id="cb12-10"><a href="#cb12-10" aria-hidden="true" tabindex="-1"></a><span class="ss">2. </span>Read the output against the manifest&#39;s acceptance criteria. List each criterion as PASS/FAIL with evidence (file:line).</span>
+<span id="cb12-11"><a href="#cb12-11" aria-hidden="true" tabindex="-1"></a><span class="ss">3. </span>Flag assumptions the author made that the manifest does not support.</span>
+<span id="cb12-12"><a href="#cb12-12" aria-hidden="true" tabindex="-1"></a>Return: VERDICT (PASS | FAIL), the criteria table, and the tier from the manifest.</span></code></pre></div>
+<p>Read-only tools (<code>Read, Grep, Glob</code>) follow the official
+reviewer example [DOC]. <code>model: fable</code> and
+<code>effort</code> are valid subagent frontmatter keys [DOC]. Choosing
+Fable for review is a [TX]-derived role decision.</p>
+<h3 id="103-routing">10.3 Routing</h3>
+<ul>
+<li>PASS and tier 0: auto-complete.</li>
+<li>PASS and tier 1 or 2: add a review request for 1 or 2 humans (a PR
+reviewer count, or a &quot;Ready for review&quot; item in Projects).</li>
+<li>FAIL at any tier: return to the worker with the criteria table
+(§11.3).</li>
+</ul>
+<hr />
+<h2 id="11-pillar-9-orchestration--coordinator-and-workers-l4l5">11.
+Pillar 9: Orchestration — coordinator and workers (L4/L5)</h2>
+<h3 id="111-model-facts-doc">11.1 Model facts [DOC]</h3>
+<ul>
+<li>The Claude Code default is <strong>Opus 5.5 at medium
+effort</strong> on most plans. Foundry defaults to Sonnet 5.5.</li>
+<li>Fable 5.2: <code>/model fable</code>, or
+<code>/model claude-fable-5-2</code> on gateway sessions.</li>
+<li>Effort levels: <code>low</code>, <code>medium</code>,
+<code>high</code>, <code>xhigh</code>, <code>max</code>, set with
+<code>/effort &lt;level&gt;</code>. <code>max</code> lasts for the
+session only unless set with <code>CLAUDE_CODE_EFFORT_LEVEL</code>.
+Settings keys do not accept <code>max</code>. <code>ultrathink</code>
+raises effort for one turn.</li>
+<li>Subagent frontmatter:
+<ul>
+<li><code>model:</code> takes <code>sonnet</code>, <code>opus</code>,
+<code>haiku</code>, <code>fable</code>, a full ID or
+<code>inherit</code>;</li>
+<li><code>effort:</code> sets the level;</li>
+<li><code>CLAUDE_CODE_EFFORT_LEVEL</code> overrides the subagent&#39;s
+level.</li>
+</ul></li>
+<li>Subagent permission mode: if the parent is in <code>auto</code>,
+<code>acceptEdits</code> or <code>bypassPermissions</code>, the subagent
+uses the parent&#39;s mode and ignores its own
+<code>permissionMode</code>.</li>
+<li>Haiku suits subagents doing simple jobs.</li>
+</ul>
+<h3 id="112-two-implementation-paths">11.2 Two implementation paths</h3>
+<p><strong>Path A — Claude Code Projects (public beta; Pro, Max, Ultra,
+Team and Enterprise) [DOC]</strong></p>
+<ul>
+<li>The Project conversation is the <strong>Project
+coordinator</strong>. <strong>Threads</strong> are separate sessions,
+each with its own context, that report back when finished.</li>
+<li>Set models in the UI under <strong>Project settings →
+General</strong>:
+<ul>
+<li><strong>Coordinator:</strong> <code>Fable 5.2</code> [TX role];</li>
+<li><strong>Threads:</strong> <code>Opus 5.5</code>, effort
+<code>medium</code>; use <code>high</code> for hard tasks.</li>
+</ul></li>
+<li>Override per task by naming a model in the task text, or per running
+thread with its model picker.</li>
+<li>Context: threads compact automatically. The coordinator works from
+recent messages, recent threads and project memory
+(<code>MEMORY.md</code>), so there is no manual <code>/compact</code> or
+<code>/clear</code>.</li>
+<li>Project instructions are limited to 16,000 characters. Put the tier
+table and the job index there.</li>
+<li>Triage in the overview pane: <strong>Ready for review</strong>,
+<strong>Waiting on you</strong>, <strong>Working</strong>,
+<strong>Landing</strong>, <strong>Idle</strong>,
+<strong>Resolved</strong>.</li>
+<li>An idle thread with a PR wakes up again on CI failure or a review
+comment.</li>
+</ul>
+<p><strong>Path B — single terminal session plus subagents (for
+no-Projects or terminal-only setups) [DOC]</strong></p>
+<ul>
+<li>Main session: <code>/model fable</code>, <code>/effort high</code>.
+It plans and judges, and delegates every unit of work.</li>
+<li><code>.claude/agents/worker.md</code>:
+<div class="sourceCode" id="cb13"><pre class="sourceCode markdown"><code class="sourceCode markdown"><span id="cb13-1"><a href="#cb13-1" aria-hidden="true" tabindex="-1"></a><span class="co">---</span></span>
+<span id="cb13-2"><a href="#cb13-2" aria-hidden="true" tabindex="-1"></a><span class="an">name:</span><span class="co"> worker</span></span>
+<span id="cb13-3"><a href="#cb13-3" aria-hidden="true" tabindex="-1"></a><span class="an">description:</span><span class="co"> Executes one scoped task from a job manifest and returns evidence that checks passed.</span></span>
+<span id="cb13-4"><a href="#cb13-4" aria-hidden="true" tabindex="-1"></a><span class="an">model:</span><span class="co"> claude-opus-5-5</span></span>
+<span id="cb13-5"><a href="#cb13-5" aria-hidden="true" tabindex="-1"></a><span class="an">effort:</span><span class="co"> medium</span></span>
+<span id="cb13-6"><a href="#cb13-6" aria-hidden="true" tabindex="-1"></a><span class="co">---</span></span>
+<span id="cb13-7"><a href="#cb13-7" aria-hidden="true" tabindex="-1"></a>Do exactly the task given. Run the manifest checks before reporting. Report: what changed, check results, anything assumed or unreachable.</span></code></pre></div></li>
+<li>A <code>SubagentStop</code> hook (written as <code>Stop</code> in
+agent frontmatter, which becomes <code>SubagentStop</code>) runs the
+task&#39;s checks. Exit 2 returns the worker to its task.</li>
+</ul>
+<h3 id="113-coordinator-contract-design-tx-for-sends-it-back">11.3
+Coordinator contract [DESIGN; TX for &quot;sends it back&quot;]</h3>
+<ol type="1">
+<li><strong>Decompose.</strong> Turn the request into tasks, each with a
+manifest or explicit acceptance checks.</li>
+<li><strong>Delegate.</strong> Start one thread or worker per task,
+choosing its model and effort.</li>
+<li><strong>Judge.</strong> On report-back, run the
+<code>reviewer</code> agent (§10.2) and read the ledger.</li>
+<li><strong>Return.</strong> On FAIL, send the task back with the
+failing criteria. Cap returns at 3, then escalate to the human under
+&quot;Waiting on you&quot;.</li>
+<li><strong>Route.</strong> On PASS, route by tier (§10.3).</li>
+<li><strong>Audit.</strong> On request, list for each thread what was
+asked, what was assumed or unreachable, and what it is waiting on [DOC
+wording].</li>
+</ol>
+<h3 id="114-model-role-rationale-and-caveat">11.4 Model-role rationale
+and caveat</h3>
+<p>The transcript recommends <strong>Fable 5.2 to judge</strong> and
+<strong>Opus 5.5 to execute</strong>. The docs confirm the
+<em>mechanism</em>: separate coordinator and thread models, and
+per-subagent <code>model</code>. The docs do <strong>not</strong> state
+this pairing as best practice. Treat it as a hypothesis and validate it
+with §12 Phase 4 metrics before standardising.</p>
+<hr />
+<h2 id="12-rollout-plan">12. Rollout plan</h2>
+<table>
+<thead>
+<tr>
+<th>Phase</th>
+<th>Deliverables</th>
+<th>Exit criterion</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>0. Baseline</strong> (day 1)</td>
+<td>Upgrade to v2.1.337 or later. Create the file layout (§3). Write
+deny rules D-1 and D-2.</td>
+<td>AT-D1 and AT-D3 pass</td>
+</tr>
+<tr>
+<td><strong>1. Gates</strong> (week 1)</td>
+<td><code>lib.sh</code>, PostToolUse, TaskCompleted and Stop gates.
+Ledger.</td>
+<td>AT-V1, AT-V2 and AT-V3 pass</td>
+</tr>
+<tr>
+<td><strong>2. Policy and isolation</strong> (week 1–2)</td>
+<td><code>/auto-mode-setup</code> reviewed and saved. Sandbox config.
+Delete hook. One cloud environment with network secrets.</td>
+<td>AT-P1, AT-D2 pass; a cloud job runs with no local keys</td>
+</tr>
+<tr>
+<td><strong>3. Jobs and review</strong> (week 2–3)</td>
+<td>Manifests for the top 3 recurring jobs with tiers.
+<code>reviewer</code> agent. Tier routing.</td>
+<td>Each job runs 3× with identical check results; tier-0 job
+auto-completes</td>
+</tr>
+<tr>
+<td><strong>4. Orchestration</strong> (week 3–4)</td>
+<td>Projects coordinator and thread models (Path A), or Path B agents.
+Coordinator contract in project instructions.</td>
+<td>Measured: % threads passing first time, returns per thread, human
+minutes per job, context % per job; compare Fable and Opus as
+coordinator over ≥10 runs</td>
+</tr>
+<tr>
+<td><strong>5. Code Mode trial</strong> (optional)</td>
+<td>Enable per user. REPL hooks. A/B on read-heavy jobs.</td>
+<td>Keep it only where context saving ≥20% and checks still pass</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="13-risks-and-open-items">13. Risks and open items</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Risk / gap</th>
+<th>Mitigation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Bash prefix rules are not a security boundary (<code>/bin/rm</code>,
+<code>git -C</code>).</td>
+<td>Use three layers: deny, sandbox and hook (D-3)</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Sandbox does not cover file tools, MCP or hooks.</td>
+<td>Add <code>Read</code> denies (S-6); move untrusted work to a cloud
+VM (C-1)</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Code Mode MCP calls run outside the sandbox, and the classifier sees
+the code, not each call.</td>
+<td>Mandatory connector denies (K-6); REPL audit hook (K-3)</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Stop-hook cap: 8 consecutive blocks end the turn.</td>
+<td>Ledger review catches the gate failure; raise
+<code>CLAUDE_CODE_STOP_HOOK_BLOCK_CAP</code> only with care</td>
+</tr>
+<tr>
+<td>5</td>
+<td>Fable-coordinator pairing is unverified as official guidance.</td>
+<td>Phase 4 measurement</td>
+</tr>
+<tr>
+<td>6</td>
+<td>Projects is in beta: UI-only model settings, no documented
+<code>settings.json</code> keys.</td>
+<td>Path B as fallback; re-check docs each release</td>
+</tr>
+<tr>
+<td>7</td>
+<td>Exact <code>autoMode.environment</code> entry format is not quoted
+in this spec.</td>
+<td>Always generate with <code>/auto-mode-setup</code></td>
+</tr>
+<tr>
+<td>8</td>
+<td>Fast release cadence: thresholds (8, 3/20), the 34-event count and
+defaults may change.</td>
+<td>Pin the minimum version; re-run all ATs on each upgrade</td>
+</tr>
+<tr>
+<td>9</td>
+<td>Auto mode default date differs between sources (Aug 14 vs late Oct
+rollout note).</td>
+<td>Set <code>defaultMode</code> explicitly; do not rely on the
+default</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="14-sources">14. Sources</h2>
+<p><strong>Official docs</strong> (code.claude.com, read
+2026-12-05):</p>
+<ul>
+<li>Hooks reference: <code>/docs/en/hooks</code></li>
+<li>Hooks guide: <code>/docs/en/hooks-guide</code></li>
+<li>Permissions: <code>/docs/en/permissions</code></li>
+<li>Auto mode config: <code>/docs/en/auto-mode-config</code></li>
+<li>Auto mode: <code>/docs/en/auto-mode</code></li>
+<li>Best practices: <code>/docs/en/best-practices</code></li>
+<li>Subagents: <code>/docs/en/subagents</code></li>
+<li>Model config: <code>/docs/en/model-config</code></li>
+<li>Code Mode: <code>/docs/en/code-mode</code></li>
+<li>Sandboxing: <code>/docs/en/sandboxing</code></li>
+<li>Cloud environments: <code>/docs/en/cloud-environments</code></li>
+<li>Projects: <code>/docs/en/claude-projects</code></li>
+<li>Changelog: <code>/docs/en/changelog</code> (v2.1.332–2.1.337
+read)</li>
+<li>Agent SDK hooks: <code>/docs/en/agent-sdk/hooks</code></li>
+<li>Agent SDK permissions:
+<code>/docs/en/agent-sdk/permissions</code></li>
+<li>Agent SDK agent loop:
+<code>/docs/en/agent-sdk/agent-loop</code></li>
+</ul>
+<p><strong>Anthropic posts:</strong></p>
+<ul>
+<li><a href="https://claude.com/blog/auto-mode-default-in-claude-code">https://claude.com/blog/auto-mode-default-in-claude-code</a>
+(13.6% vs 89% study; Aug 14 default; Oct 22 update)</li>
+<li><a href="https://anthropic.com/engineering/claude-code-auto-mode">https://anthropic.com/engineering/claude-code-auto-mode</a>
+(classifier FPR/FNR; 93% prompt acceptance)</li>
+</ul>
+<p><strong>Research run:</strong> deep-research workflow
+<code>wf_1eff73b6-757</code>. 23 sources fetched, 115 claims extracted,
+25 verified 3–0, 0 refuted.</p>
+</body>
+</html>
