@@ -198,6 +198,13 @@ pub struct State {
     /// session runs `lmc`, the ledger gets a `session` row: what ran in the session before is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The files that were changed or new, and not committed, when the feature began.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<String>,
+    /// How often `lmc next` has sent the reviewer of a task (or of FINAL) with no verdict recorded
+    /// since. A reviewer that runs in the background, or ends without its JSON object, leaves none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub review_sent: BTreeMap<String, u32>,
     /// The open, unanswered decision while `lmc next` runs: if the state machine asks the same
     /// kind again, it keeps this id, so a repeated `lmc next` re-issues the same question.
     #[serde(skip)]
@@ -319,6 +326,16 @@ impl Ctx {
             .filter(|l| !l.trim().is_empty())
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect()
+    }
+
+    /// The rows of the feature `slug`, oldest first: its own rows from its latest `init` on. Task
+    /// ids, FINAL and decision ids repeat in every feature of a repository, and a spec can be
+    /// planned twice, so nothing that decides or reports for one feature reads the whole ledger.
+    pub fn ledger_of(&self, slug: &str) -> Vec<Value> {
+        let mut led = self.ledger();
+        led.retain(|r| r["job"] == slug);
+        let start = led.iter().rposition(|r| r["gate"] == "init").unwrap_or(0);
+        led.split_off(start)
     }
 
     /// Append one row `{ts, job, gate, result, detail, seq, ...extra}` and return its seq.
@@ -537,11 +554,48 @@ pub fn clip_words(text: &str, max: usize) -> String {
     format!("{kept}…")
 }
 
+/// The ASCII letters a lowercase Latin letter with an accent stands for in a slug: `ü` is `u`.
+fn fold(c: char) -> Option<&'static str> {
+    Some(match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
+        'æ' => "ae",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'ď' | 'đ' | 'ð' => "d",
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'ĥ' | 'ħ' => "h",
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'ĵ' => "j",
+        'ķ' => "k",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+        'ñ' | 'ń' | 'ņ' | 'ň' => "n",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'œ' => "oe",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' => "s",
+        'ß' => "ss",
+        'ţ' | 'ť' | 'ŧ' => "t",
+        'þ' => "th",
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'ŵ' => "w",
+        'ý' | 'ÿ' | 'ŷ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
+        _ => return None,
+    })
+}
+
 /// A slug of at most `max` characters, cut at a word boundary when one fits.
 pub fn slugify(text: &str, max: usize) -> String {
     let mut s = String::new();
-    for word in text
+    // An accent is dropped, not the letter under it, whether the letter is one character (`ü`) or
+    // a letter and a combining mark, as macOS writes a file name.
+    let folded: String = text
         .to_lowercase()
+        .chars()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .map(|c| fold(c).map_or(c.to_string(), String::from))
+        .collect();
+    for word in folded
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
     {

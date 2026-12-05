@@ -206,7 +206,7 @@ fn note_session(ctx: &Ctx, ev: &Value, root: &str) {
         return;
     }
     let tasks = crate::flow::in_flight(ctx, &st);
-    let open = open_question(&st, &ctx.ledger());
+    let open = open_question(&st, &ctx.ledger_of(&st.slug));
     let what = unfinished(&tasks, &open);
     let detail = if what.is_empty() {
         "another Claude Code session runs lmc".to_string()
@@ -239,7 +239,7 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
         return 0;
     }
     let tasks = crate::flow::in_flight(ctx, &st);
-    let open = open_question(&st, &ctx.ledger());
+    let open = open_question(&st, &ctx.ledger_of(&st.slug));
     let what = unfinished(&tasks, &open);
     if !what.is_empty() {
         let tasks = Some(tasks).filter(|t| !t.is_empty());
@@ -671,7 +671,7 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
         return Ok(block("end your final message with `TASK: <id>` (or `BLOCKED: <id> <reason>` if you cannot finish)"));
     };
     let start = st.tasks[&id].start;
-    let led = ctx.ledger();
+    let led = ctx.ledger_of(&st.slug);
     let passing = last(&led, "task-check", &id, start).is_some_and(|r| r["result"] == "pass");
     if !passing {
         return Ok(block(&format!(

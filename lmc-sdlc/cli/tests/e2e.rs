@@ -4192,3 +4192,408 @@ fn agents_run_in_the_foreground_and_stop_says_to_wait_for_one() {
     assert!(run.contains("Then do the loop"), "{run}");
     assert!(!run.contains("then builds it. Stop."), "{run}");
 }
+
+// ---------------------------------------------------------------- live run v2-L08
+
+/// A tier 1 plan of one task for the feature `slug`: the task writes `file`.
+fn plan_at(r: &Repo, slug: &str, file: &str) {
+    let plan = json!({
+        "title": "one file", "tier": 1,
+        "requirements": [{"id": "R1", "text": "the file is there"}],
+        "tasks": [{"id": "T1", "title": "write it", "req": ["R1"], "files": [file], "check": format!("test -f {file}")}],
+        "checks": [format!("test -f {file}")], "questions": []
+    });
+    fs::write(
+        r.root.join("lmc").join(slug).join("plan.json"),
+        plan.to_string(),
+    )
+    .unwrap();
+}
+
+/// Build the approved plan of `plan_at` up to its sign-off question. With `returned`, the first
+/// review of T1 fails, so the task comes back once.
+fn build_to_signoff(r: &Repo, file: &str, returned: bool) -> Value {
+    let next = || r.lmc(&["next", "--stage", "build"]);
+    r.write(file, "x\n");
+    next();
+    r.lmc(&["task", "check", "T1"]);
+    next();
+    if returned {
+        r.review("T1", "FAIL", &[]);
+        next();
+        r.lmc(&["task", "check", "T1"]);
+        next();
+    }
+    r.review("T1", "PASS", &[]);
+    next();
+    r.lmc(&["verify"]);
+    next();
+    r.review("FINAL", "PASS", &[]);
+    next()
+}
+
+/// The first feature of a repository, from `spec.md` to done: approved with `approve-1`, T1
+/// returned once, signed by Dana O'Neill with `signoff-2`.
+fn first_feature_done(r: &Repo) {
+    r.lmc(&["init", "spec.md"]);
+    plan_at(r, SLUG, "greet.sh");
+    let v = r.to_ready();
+    assert!(question(&v).contains("[lmc approve-1]"), "{v}");
+    r.answer(&v, "Approve");
+    let v = build_to_signoff(r, "greet.sh", true);
+    assert!(question(&v).contains("[lmc signoff-2]"), "{v}");
+    r.answer(&v, "Dana O'Neill");
+    assert_eq!(r.lmc(&["status"])["phase"], "done");
+}
+
+/// The second spec of the repository, planned up to its approval question.
+fn second_feature_ready(r: &Repo) -> Value {
+    r.write("truncate spec.md", "# Truncate\n\nCut text.\n");
+    let v = r.lmc(&["init", "truncate spec.md"]);
+    assert_eq!(v["slug"], "truncate-spec", "{v}");
+    plan_at(r, "truncate-spec", "cut.sh");
+    r.to_ready()
+}
+
+/// The approval and the sign-off of the second feature, each left open while `lmc next` runs
+/// again and while the hook sees an unrelated AskUserQuestion event, then answered. `approve` and
+/// `signoff` are the decision ids the two questions must carry.
+fn second_feature_waits_for_its_own_answers(r: &Repo, approve: &str, signoff: &str) {
+    let job = |gate: &str| {
+        ledger(r)
+            .into_iter()
+            .filter(|l| l["job"] == "truncate-spec" && l["gate"] == gate)
+            .count()
+    };
+    let unrelated = || {
+        r.hook(
+            "post-ask",
+            json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [{"question": "Lunch?"}]},
+                   "tool_response": {"answers": {"Lunch?": "Yes"}}}),
+        )
+    };
+    let v = second_feature_ready(r);
+    let q = question(&v);
+    assert!(q.contains(&format!("[lmc {approve}]")), "{q}");
+    for _ in 0..2 {
+        let again = r.lmc(&["next", "--stage", "plan"]);
+        assert_eq!(kinds(&again), ["ask"], "{again}");
+        assert_eq!(question(&again), q);
+    }
+    unrelated();
+    assert_eq!(r.lmc(&["status"])["phase"], "ready");
+    assert_eq!(job("approve"), 0, "nobody approved the second plan");
+    assert!(!r.root.join("cut.sh").exists());
+
+    r.answer(&v, "Approve");
+    assert_eq!(r.lmc(&["status"])["phase"], "building");
+    let v = build_to_signoff(r, "cut.sh", false);
+    let q = question(&v);
+    assert!(q.contains(&format!("[lmc {signoff}]")), "{q}");
+    for _ in 0..2 {
+        let again = r.lmc(&["next", "--stage", "build"]);
+        assert_eq!(question(&again), q);
+    }
+    unrelated();
+    let st = r.lmc(&["status"]);
+    assert_eq!(st["phase"], "signoff", "{st}");
+    assert_eq!(
+        st["signoffs"],
+        json!([]),
+        "nobody signed the second feature"
+    );
+    assert_eq!(job("signoff"), 0);
+
+    r.answer(&v, "Sam Lee");
+    let st = r.lmc(&["status"]);
+    assert_eq!(st["phase"], "done", "{st}");
+    assert_eq!(st["signoffs"], json!(["Sam Lee"]));
+}
+
+/// I8-01: decision ids count on from one feature to the next, so the second feature's approval
+/// is not `approve-1` again, and it stays open until the human answers it.
+#[test]
+fn a_second_feature_waits_for_its_own_approval_and_sign_off() {
+    let r = Repo::new();
+    first_feature_done(&r);
+    second_feature_waits_for_its_own_answers(&r, "approve-3", "signoff-4");
+}
+
+/// I8-01: where the ids do repeat (the state file of the earlier feature is gone, so the count
+/// starts again), the answers of the earlier feature are still not taken: a decision reads only
+/// the ledger rows of its own feature.
+#[test]
+fn an_earlier_answer_with_the_same_decision_id_is_never_taken() {
+    let r = Repo::new();
+    first_feature_done(&r);
+    fs::remove_file(r.root.join(".checkpoint/state.json")).unwrap();
+    second_feature_waits_for_its_own_answers(&r, "approve-1", "signoff-2");
+
+    // The same spec planned a second time has the slug and the ids of the first time.
+    fs::remove_file(r.root.join(".checkpoint/state.json")).unwrap();
+    r.lmc(&["init", "spec.md"]);
+    plan_at(&r, SLUG, "greet.sh");
+    let v = r.to_ready();
+    assert!(question(&v).contains("[lmc approve-1]"), "{v}");
+    let again = r.lmc(&["next", "--stage", "plan"]);
+    assert_eq!(kinds(&again), ["ask"], "{again}");
+    assert_eq!(r.lmc(&["status"])["phase"], "ready");
+
+    // The interrupt row of I5-02 reads the same rows: the question is open, whatever an earlier
+    // feature answered under that id.
+    lmc_call_from(&r, "s1");
+    r.hook("prompt", json!({"session_id": "s1", "prompt": "hello"}));
+    let led = ledger(&r);
+    let cut = rows(&led, "interrupt");
+    assert_eq!(cut.len(), 1, "{cut:?}");
+    assert_eq!(cut[0]["open"], "approve-1", "{cut:?}");
+}
+
+/// I8-05: the report, the status and the sign-off brief of the second feature count its own
+/// reviews and returns, and the files the first feature left uncommitted are named apart.
+#[test]
+fn the_report_of_a_second_feature_covers_that_feature_only() {
+    let r = Repo::new();
+    first_feature_done(&r);
+    let v = second_feature_ready(&r);
+    r.answer(&v, "Approve");
+    let v = build_to_signoff(&r, "cut.sh", false);
+    let brief = fs::read_to_string(r.root.join("lmc/truncate-spec/signoff.md")).unwrap();
+    assert!(!brief.contains("returned"), "{brief}");
+    let st = r.lmc(&["status"]);
+    assert!(
+        st["tasks"]["T1"]["returns"].as_u64().unwrap_or(0) == 0,
+        "{st}"
+    );
+    r.answer(&v, "Sam Lee");
+    let v = r.lmc(&["next", "--stage", "build"]);
+    let report = &action(&v, "done")["report"];
+    assert_eq!(
+        report["reviews"],
+        json!([{"task": "T1", "result": "pass"}, {"task": "FINAL", "result": "pass"}]),
+        "{report}"
+    );
+    assert_eq!(report["tasks"][0]["returns"], 0, "{report}");
+    assert_eq!(report["files"], json!(["cut.sh"]), "{report}");
+    assert_eq!(
+        report["earlier_files"],
+        json!(["greet.sh", "spec.md"]),
+        "{report}"
+    );
+    assert!(report.get("other_files").is_none(), "{report}");
+    assert_eq!(
+        report["commit"],
+        "Nothing is committed: lmc never commits. 1 file is changed or new and 2 files are from before this \
+         feature began (`earlier_files`: not its work); review and commit them yourself."
+    );
+    assert!(plugin_file("commands/run.md").contains("`earlier_files`"));
+}
+
+/// I8-02: two reviews in a row that leave no verdict (a reviewer that ran in the background hands
+/// its verdict back another way) pause the loop with the reason, where `lmc next` sent the same
+/// review again without end. I5-05 asks for the foreground run; this is what happens when the
+/// verdict is lost all the same.
+#[test]
+fn two_reviews_with_no_verdict_pause_the_loop() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    for round in 0..2 {
+        let v = r.lmc(&["next"]);
+        let a = action(&v, "agent");
+        assert_eq!(a["agent"], "lmc-sdlc:reviewer", "round {round}: {v}");
+        // The background reviewer handed its verdict back through another tool: the hook's
+        // event carries no verdict, and nothing is recorded.
+        let h = r.hook(
+            "subagent-stop",
+            json!({"agent_type": "lmc-sdlc:reviewer", "last_assistant_message": ""}),
+        );
+        assert_eq!(h["decision"], "block", "{h}");
+    }
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["wait_human"], "{v}");
+    assert!(v.get("after").is_none(), "{v}");
+    let pause = action(&v, "wait_human");
+    let message = pause["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("Paused: 2 reviews of T1 ended and lmc recorded no verdict."),
+        "{message}"
+    );
+    assert!(message.contains("in the foreground"), "{message}");
+    assert_eq!(pause["commands"], json!([".checkpoint/lmc resume"]));
+    let led = ledger(&r);
+    let lost = rows(&led, "review-lost");
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert_eq!(lost[0]["task"], "T1");
+    assert_eq!(
+        r.hook("stop", json!({})),
+        json!({}),
+        "a pause lets the turn end"
+    );
+    assert_eq!(kinds(&r.lmc(&["next"])), ["wait_human"]);
+
+    // The human says continue: the review is sent again, and a recorded verdict moves the build on.
+    let v = r.lmc(&["resume"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:reviewer", "{v}");
+    r.review("T1", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    assert!(prompt(&v).starts_with("Task T2 "), "{v}");
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["status"], "passed");
+}
+
+/// I8-03: a spec given while another feature is being built is refused, and the turn may end
+/// there: the Stop hook does not send a /lmc-sdlc:plan turn into the other feature's build.
+#[test]
+fn a_refused_second_spec_ends_the_turn() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(r.hook("stop", json!({}))["decision"], "block");
+    r.write("other.md", "# Other\n");
+    let v = r.lmc(&["init", "other.md"]);
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(
+        r.hook("stop", json!({})),
+        json!({}),
+        "the refused turn ends"
+    );
+    let st = r.lmc(&["status"]);
+    assert_eq!(st["slug"], SLUG, "{st}");
+    assert_eq!(st["phase"], "building");
+    assert_eq!(st["tasks"]["T1"]["status"], "in_progress", "{st}");
+    // /lmc-sdlc:run goes on with the build, and the Stop hook holds that turn as before.
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(r.hook("stop", json!({}))["decision"], "block");
+    assert!(plugin_file("commands/plan.md")
+        .contains("A refused `init` means another feature is active: do not plan, build or finish anything in this turn."));
+}
+
+/// I8-04: both commands report a finished feature in full and end the turn at `done`.
+#[test]
+fn both_commands_report_done_in_full_and_end_the_turn() {
+    for f in ["commands/plan.md", "commands/run.md"] {
+        let text = plugin_file(f);
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("| `done` |"))
+            .unwrap_or_else(|| panic!("no done row in {f}"));
+        for want in [
+            "Report `report`: tasks, returns",
+            "`commit` verbatim",
+            "Then end your turn: start nothing else, and never run `lmc init` in the turn that reached `done`.",
+        ] {
+            assert!(row.contains(want), "{f}: {want}");
+        }
+    }
+}
+
+/// I8-07: a replan that adds a rule for the whole change, and changes no task, keeps the passed
+/// task: a global rule is tested by the final checks and the FINAL review, not by a task.
+#[test]
+fn a_new_global_rule_keeps_a_passed_task() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    let c = r.lmc(&["replan"]);
+    r.answer(&c, "Replan");
+    r.lmc(&["change", "run the final check the way the README says"]);
+    r.lmc(&["next"]);
+    r.plan(json!({
+        "requirements": [{"id": "R1", "text": "greet prints hello"}, {"id": "R2", "text": "greet exits 0"},
+                         {"id": "R3", "text": "the final check runs as the README says",
+                          "spec": "Change request C1", "global": true}],
+        "checks": ["sh ./greet.sh"]}));
+    let v = r.to_ready();
+    let q = question(&v);
+    assert!(
+        q.contains("Against the plan you approved before: added R3. T1 stays passed."),
+        "{q}"
+    );
+    r.answer(&v, "Approve");
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["status"], "passed");
+    let led = ledger(&r);
+    assert!(
+        !rows(&led, "task-reset").iter().any(|l| l["task"] == "T1"),
+        "{led:?}"
+    );
+    assert!(agent_file("planner.md")
+        .contains("A change that names only the final checks changes `checks` and nothing else."));
+}
+
+/// I8-08: an accent is dropped from the slug and its letter kept, in both forms a file name
+/// can have (one character, or a letter and a combining mark).
+#[test]
+fn an_accented_file_name_keeps_its_letters_in_the_slug() {
+    for (name, slug) in [
+        ("überblick spec.md", "uberblick-spec"),
+        ("u\u{308}berblick spec.md", "uberblick-spec"),
+        ("Straße café.md", "strasse-cafe"),
+    ] {
+        let r = Repo::new();
+        r.write(name, "# Overview\n\nSay what there is.\n");
+        let v = r.lmc(&["init", name]);
+        assert_eq!(v["slug"], slug, "{name}: {v}");
+        assert!(r.root.join("lmc").join(slug).join("spec.md").exists());
+    }
+}
+
+/// I8-09: the refusal of a second spec names the feature by its title and says what the human
+/// can do in Claude Code; it names no internal command and no raw phase.
+#[test]
+fn the_refusal_of_a_second_spec_says_what_the_human_can_do() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.write("other.md", "# Other\n");
+    let v = r.lmc(&["init", "other.md"]);
+    assert_eq!(
+        v["reason"],
+        "Add greeting is still being planned, and one feature is active at a time. Finish it with /lmc-sdlc:plan, \
+         or tell Claude to abandon it.",
+        "{v}"
+    );
+    r.plan(json!({}));
+    let ready = r.to_ready();
+    r.answer(&ready, "Approve");
+    let v = r.lmc(&["init", "other.md"]);
+    assert_eq!(
+        v["reason"],
+        "Add greeting is still being built, and one feature is active at a time. Finish it with /lmc-sdlc:run, \
+         or tell Claude to abandon it.",
+        "{v}"
+    );
+    assert_eq!(v["abandon"], ".checkpoint/lmc abandon", "{v}");
+    // The human says abandon: the command asks them, and the next spec is accepted after it.
+    let c = r.lmc(&["abandon"]);
+    r.answer(&c, "Abandon");
+    assert_eq!(r.lmc(&["init", "other.md"])["ok"], true);
+}
+
+/// I8-14: a failed final check prints the end of its output, not forty lines of it; the ledger
+/// keeps more for the question the human is asked.
+#[test]
+fn a_failed_final_check_prints_only_the_end_of_its_output() {
+    let r = Repo::new();
+    r.approved(json!({"tasks": one_task(), "checks": ["seq 1 30; false"]}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    let v = r.lmc(&["verify"]);
+    assert_eq!(v["ok"], false, "{v}");
+    let tail = v["final_failures"][0]["tail"].as_str().unwrap();
+    assert_eq!(tail.lines().count(), 8, "{tail}");
+    assert!(tail.ends_with("30"), "{tail}");
+    let led = ledger(&r);
+    let row = rows(&led, "verify")[0];
+    assert_eq!(row["detail"].as_str().unwrap().lines().count(), 20, "{row}");
+}

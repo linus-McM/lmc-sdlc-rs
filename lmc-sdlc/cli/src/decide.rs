@@ -54,7 +54,7 @@ pub fn ask(
 /// The human's answer to the pending decision, once the hook has recorded it. Clears it.
 pub fn take(ctx: &Ctx, st: &mut State) -> Option<(String, String)> {
     let p = st.pending.clone()?;
-    let led = ctx.ledger();
+    let led = ctx.ledger_of(&st.slug);
     let row = led
         .iter()
         .rev()

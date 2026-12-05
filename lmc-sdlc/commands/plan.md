@@ -21,9 +21,9 @@ Run `.checkpoint/lmc next --stage plan`. It prints one JSON verdict. Do every en
 | `ask` | Show `intro` verbatim if present. Call `AskUserQuestion` with `questions` exactly as given, and never pass `answers`. A hook records every answer from the human's reply: record nothing yourself, and never reword a question, because an answer counts only for the exact text. |
 | `wait_human` | Show `message` verbatim, then end your turn. When the human replies, run the matching entry of `commands` (`change` with their words, or `resume`). That command prints a verdict too: do its `actions` in order, then do what its `after` says. |
 | `handoff` | Show `message` verbatim and end your turn. Do not start the build: the human runs `command`. |
-| `done` | Report that the feature is already done. |
+| `done` | Report `report`: tasks, returns, `replans` and `changes` when present (how often the plan was changed after approval, and by which changes), reviews, every entry of `findings` (what the reviews left open), sign-offs, every entry of `files` (what changed or is new), of `deleted` (what the change removed) and of `other_files` when present (changed or new files no task lists, such as what a check wrote), of `earlier_files` when present (files that were already uncommitted when this feature began: not its work), `commit` verbatim (nothing is committed for the human), the ledger and the diagram path. Then end your turn: start nothing else, and never run `lmc init` in the turn that reached `done`. |
 
-When `ok` is false, show `reason` and stop.
+When `ok` is false, show `reason` and end your turn. A refused `init` means another feature is active: do not plan, build or finish anything in this turn. Only when the human then says to abandon that feature, run the refusal's `abandon` command; it asks them to confirm.
 
 Rules:
 - Never edit under `.checkpoint/`.

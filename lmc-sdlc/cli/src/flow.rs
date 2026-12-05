@@ -306,19 +306,20 @@ fn changes(st: &State) -> Vec<(&str, &str)> {
     out.into_iter().map(|(_, k, t)| (k, t)).collect()
 }
 
-/// What a task asks for, as one hash: the requirements it cites and the rules that limit the whole
-/// change, each with its text, and the task's files, order, check, notes and who does it. The
-/// title is a label and not part of it.
+/// What a task asks for, as one hash: the requirements it cites, each with its text, and the
+/// task's files, order, check, notes and who does it. The title is a label and not part of it.
 fn task_print(plan: &Plan, t: &plan::Task) -> String {
     let sorted = |v: &[String]| {
         let mut v = v.to_vec();
         v.sort();
         v
     };
+    // A rule that limits the whole change is no part of it: no task cites it, the final checks
+    // and the FINAL review test it, and a new one does not send every passed task back.
     let texts: Vec<(&str, &str)> = plan
         .requirements
         .iter()
-        .filter(|r| r.global || t.req.contains(&r.id))
+        .filter(|r| t.req.contains(&r.id))
         .map(|r| (r.id.as_str(), r.text.as_str()))
         .collect();
     sha_str(
@@ -496,14 +497,32 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
         Ok(t) => t,
         Err(_) => return fail(format!("spec not found: {}", spec.display())),
     };
+    let mut decision_seq = 0;
     if ctx.has_state() {
-        let st = ctx.state()?;
+        let mut st = ctx.state()?;
         if st.phase != "done" {
-            return fail(format!(
-                "feature {} is active in phase {}; finish it, or the human runs `lmc abandon`",
-                st.slug, st.phase
-            ));
+            // The human asked for another spec, not for this build: the turn ends at the refusal,
+            // as after a handoff, and the Stop hook does not send it into the active feature.
+            let (doing, with) = if is_pre(&st) {
+                ("being planned", "/lmc-sdlc:plan")
+            } else {
+                ("being built", "/lmc-sdlc:run")
+            };
+            if !is_pre(&st) && !st.handoff {
+                st.handoff = true;
+                ctx.save(&st)?;
+            }
+            return fail_with(
+                format!(
+                    "{} is still {doing}, and one feature is active at a time. Finish it with {with}, or tell \
+                     Claude to abandon it.",
+                    st.title
+                ),
+                json!({"abandon": format!("{CLI} abandon")}),
+            );
         }
+        // Decision ids go on counting: no question of this feature has the id of an earlier one.
+        decision_seq = st.decision_seq;
     }
     let title = text
         .lines()
@@ -536,14 +555,18 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
     let work = ctx.root.join(WORK).join(&slug);
     io("create work dir", fs::create_dir_all(&work))?;
     io("copy spec", fs::write(work.join("spec.md"), &text))?;
-    let st = State {
+    let mut st = State {
         version: 2,
         slug: slug.clone(),
         title: title.clone(),
         phase: "planning".into(),
         spec: spec.display().to_string(),
+        decision_seq,
         ..State::default()
     };
+    // What was uncommitted before this feature began is not its work: the final report names
+    // such a file apart.
+    st.earlier = changed_files(ctx, &st);
     ctx.save(&st)?;
     let exe = io("locate lmc", std::env::current_exe())?;
     // Point the shim at the launcher next to the binary, so it rebuilds after a source change.
@@ -1084,7 +1107,7 @@ fn task_json(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Value {
         .iter()
         .filter(|r| t.req.contains(&r.id))
         .collect();
-    let led = ctx.ledger();
+    let led = ctx.ledger_of(&st.slug);
     let failure = failures(&led, id).last().map(|r| r["detail"].clone());
     // The latest check row of this attempt, so a reviewer does not read the ledger for it.
     let start = st.tasks.get(id).and_then(|s| s.start);
@@ -1258,7 +1281,7 @@ fn row_brief(r: &Value) -> Value {
 /// What a FINAL reviewer reads in place of plan.md and the ledger: every requirement, every task
 /// with its state, the changed files, and the latest verify row.
 fn final_json(ctx: &Ctx, st: &State, plan: &Plan, files: &[String]) -> Value {
-    let led = ctx.ledger();
+    let led = ctx.ledger_of(&st.slug);
     let tasks: Vec<Value> = plan
         .tasks
         .iter()
@@ -1397,7 +1420,7 @@ fn reviewer_action(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Res<Value> {
     } else {
         let t = plan.task(id).cloned().unwrap_or_default();
         let mut body = task_json(ctx, st, plan, id);
-        let earlier = earlier_findings(&ctx.ledger(), id);
+        let earlier = earlier_findings(&ctx.ledger_of(&st.slug), id);
         if !earlier.is_empty() {
             body["earlier_findings"] = json!(earlier);
         }
@@ -1419,6 +1442,37 @@ fn reviewer_action(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Res<Value> {
         task = ctx.rel(&path)
     );
     Ok(agent("reviewer", &format!("review {id}"), p))
+}
+
+/// How often `lmc next` sends the reviewer of one task with no verdict in between.
+const REVIEW_TRIES: u32 = 2;
+
+/// The reviewer of `id`, or a pause once `REVIEW_TRIES` reviewers in a row left no verdict: the
+/// loop says what is missing and does not send the same review without end.
+fn review_or_pause(ctx: &Ctx, st: &mut State, plan: &Plan, id: &str) -> Res<Value> {
+    let sent = st.review_sent.get(id).copied().unwrap_or(0);
+    if sent < REVIEW_TRIES {
+        st.review_sent.insert(id.to_string(), sent + 1);
+        return reviewer_action(ctx, st, plan, id);
+    }
+    st.review_sent.remove(id);
+    st.held = true;
+    let detail = format!("{sent} reviews of {id} ended and lmc recorded no verdict");
+    ctx.record(
+        &st.slug,
+        "review-lost",
+        "fail",
+        &detail,
+        json!({"task": id}),
+    );
+    Ok(wait_human(
+        format!(
+            "Paused: {detail}. A verdict is recorded only when the reviewer runs in the foreground \
+             (`run_in_background` false) and ends with its JSON object as its final message. Say continue to \
+             review {id} again."
+        ),
+        vec![format!("{CLI} resume")],
+    ))
 }
 
 fn next_build(ctx: &Ctx, st: &mut State) -> Res<Value> {
@@ -1558,7 +1612,7 @@ fn signoff_ask(ctx: &Ctx, st: &mut State) -> Res<Value> {
     };
     let file = ctx.work(st).join("signoff.md");
     let (intro, question) = if st.briefed {
-        let open = open_findings(&ctx.ledger(), st).len();
+        let open = open_findings(&ctx.ledger_of(&st.slug), st).len();
         let refused = st
             .refused
             .as_deref()
@@ -1730,7 +1784,7 @@ fn record_irreversible(ctx: &Ctx, st: &State, led: &[Value], id: &str, human: bo
 }
 
 fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
-    let led = ctx.ledger();
+    let led = ctx.ledger_of(&st.slug);
     let mut actions = vec![];
     for id in count(st, "in_progress") {
         let s = st.tasks[&id].clone();
@@ -1740,12 +1794,14 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
         if let Some(chk) = chk {
             match last(&led, "review", &id, chk["seq"].as_u64()) {
                 Some(rev) if rev["result"] == "pass" => {
+                    st.review_sent.remove(&id);
                     st.tasks.get_mut(&id).unwrap().status = "passed".into();
                     ctx.record(&st.slug, "task-done", "pass", "", json!({"task": id}));
                     record_irreversible(ctx, st, &led, &id, human, chk);
                     drop_patches(ctx, st, Some(&id));
                 }
                 Some(rev) => {
+                    st.review_sent.remove(&id);
                     let detail = rev["detail"].as_str().unwrap_or("").to_string();
                     bounce(ctx, st, &id, &detail);
                     drop_patches(ctx, st, Some(&id));
@@ -1764,7 +1820,7 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                             NO_REPORT,
                             json!({"task": id, "by": "lmc"}),
                         );
-                        actions.push(reviewer_action(ctx, st, plan, &id)?);
+                        actions.push(review_or_pause(ctx, st, plan, &id)?);
                     } else {
                         actions.push(run(
                             format!("{CLI} task check {id}"),
@@ -1772,7 +1828,7 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                         ));
                     }
                 }
-                None => actions.push(reviewer_action(ctx, st, plan, &id)?),
+                None => actions.push(review_or_pause(ctx, st, plan, &id)?),
             }
         } else if human {
             match latest {
@@ -1823,7 +1879,7 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
     }
     // The rows this call wrote count from here on: a task returned just now is a retry, and the
     // question about a stuck task quotes the review that made it stuck, not the one before.
-    let led = ctx.ledger();
+    let led = ctx.ledger_of(&st.slug);
     for id in ready_batch(plan, st) {
         // After a human Retry the counter is 0 and the attempt is still a retry.
         let retry = st.tasks[&id].returns > 0 || !failures(&led, &id).is_empty();
@@ -1993,10 +2049,12 @@ fn write_diagram_quiet(ctx: &Ctx, st: &State, plan: &Plan) {
 }
 
 fn next_final(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
-    let led = ctx.ledger();
+    let led = ctx.ledger_of(&st.slug);
     let Some(rev) = last(&led, "review", "FINAL", st.verify_seq) else {
-        return Ok(verdict(st, vec![reviewer_action(ctx, st, plan, "FINAL")?]));
+        let a = review_or_pause(ctx, st, plan, "FINAL")?;
+        return Ok(verdict(st, vec![a]));
     };
+    st.review_sent.remove("FINAL");
     // The review is recorded: nothing reads its diff again.
     drop_patches(ctx, st, Some("FINAL"));
     if rev["result"] == "pass" {
@@ -2103,7 +2161,7 @@ const FINDINGS_SHOWN: usize = 6;
 /// question prints the first `FINDINGS_SHOWN`; for the rest it says how many each task has and
 /// that `full` (signoff.md) holds them, so the human knows what to read before signing.
 fn signoff_brief(ctx: &Ctx, st: &State, shown: Option<usize>, full: &str) -> String {
-    let led = ctx.ledger();
+    let led = ctx.ledger_of(&st.slug);
     let mut s = format!(
         "{}: {} of {} passed",
         st.title,
@@ -2230,7 +2288,7 @@ fn replan_history(led: &[Value]) -> (usize, Vec<&str>) {
 }
 
 fn report(ctx: &Ctx, st: &State) -> Value {
-    let led = ctx.ledger();
+    let led = ctx.ledger_of(&st.slug);
     let (replans, changed) = replan_history(&led);
     let reviews: Vec<Value> = led
         .iter()
@@ -2239,13 +2297,17 @@ fn report(ctx: &Ctx, st: &State) -> Value {
         .collect();
     // lmc commits nothing: the report names what is left in the working tree for the human. A
     // deleted file is named as deleted, not as "changed or new".
-    let all = changed_files(ctx, st);
-    let deleted = deleted_files(ctx, &all);
-    // A file no task lists is not the planned work: a check wrote it (bytecode, a cache), or it
-    // was there before. It is named apart, so the list of the work is the work.
     let planned: BTreeSet<String> = load_plan(ctx, st)
         .map(|p| p.tasks.into_iter().flat_map(|t| t.files).collect())
         .unwrap_or_default();
+    // A file that was uncommitted when the feature began, and that no task lists, is not this
+    // feature's: an earlier feature left it, or the human did.
+    let (earlier, all): (Vec<String>, Vec<String>) = changed_files(ctx, st)
+        .into_iter()
+        .partition(|f| st.earlier.contains(f) && !planned.contains(f));
+    let deleted = deleted_files(ctx, &all);
+    // A file no task lists is not the planned work: a check wrote it (bytecode, a cache), or it
+    // was there before. It is named apart, so the list of the work is the work.
     let (files, other): (Vec<String>, Vec<String>) = all
         .iter()
         .filter(|f| !deleted.contains(f))
@@ -2260,7 +2322,7 @@ fn report(ctx: &Ctx, st: &State) -> Value {
     };
     let commit = if ctx.git(&["rev-parse", "--git-dir"]).is_none() {
         "This folder is not a git repository; nothing was committed.".to_string()
-    } else if all.is_empty() {
+    } else if all.is_empty() && earlier.is_empty() {
         "The working tree has no uncommitted change.".to_string()
     } else {
         let mut parts = vec![];
@@ -2276,8 +2338,14 @@ fn report(ctx: &Ctx, st: &State) -> Value {
                 "in no task's list (`other_files`: for example what a check wrote)",
             ));
         }
-        let list = match parts.as_slice() {
-            [a, b, c] => format!("{a}, {b} and {c}"),
+        if !earlier.is_empty() {
+            parts.push(are(
+                earlier.len(),
+                "from before this feature began (`earlier_files`: not its work)",
+            ));
+        }
+        let list = match parts.split_last() {
+            Some((last, rest)) if rest.len() > 1 => format!("{} and {last}", rest.join(", ")),
             _ => parts.join(" and "),
         };
         format!("Nothing is committed: lmc never commits. {list}; review and commit them yourself.")
@@ -2294,6 +2362,9 @@ fn report(ctx: &Ctx, st: &State) -> Value {
     });
     if !other.is_empty() {
         v["other_files"] = json!(other);
+    }
+    if !earlier.is_empty() {
+        v["earlier_files"] = json!(earlier);
     }
     if replans > 0 {
         v["replans"] = json!(replans);
@@ -3172,7 +3243,9 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
         let (code, out) = run_shell(&ctx.root, c, 1800);
         results.push(json!({"check": fid, "exit": code}));
         if code != 0 {
-            final_fail.push(json!({"check": fid, "command": c, "tail": tail(&out, 40)}));
+            // The end of the output only: the coordinator acts on none of it, and the ledger row
+            // below keeps more for the question the human is asked.
+            final_fail.push(json!({"check": fid, "command": c, "tail": tail(&out, 8)}));
             ctx.record(
                 &st.slug,
                 "verify",
@@ -3252,7 +3325,7 @@ pub fn cmd_status(ctx: &Ctx, _args: &[String]) -> Res<Value> {
         });
     // `returns` is what the ledger counts over the whole feature, as in the sign-off brief and
     // the final report.
-    let led = ctx.ledger();
+    let led = ctx.ledger_of(&st.slug);
     let mut tasks = json!(st.tasks);
     for id in st.tasks.keys() {
         let total = returns_total(&led, id);
