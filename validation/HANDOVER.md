@@ -38,9 +38,21 @@ copies under `validation/` are there so the harness and the fix history survive 
 
 ## State right now
 
-The workflow is **running in the background**: run id `wf_1fc265d4-b6f`, task id `w1s720vjv`.
-At the time of writing it is on "record L8". Remaining order: record L8, refactor L8, then L5, L9,
-L10 (each: run, record, refactor if not clean).
+Updated 2026-12-06 08:00 AEDT by a second session (cwd `/Users/linus`), which now owns the loop.
+
+The first workflow (`wf_1fc265d4-b6f`, task `w1s720vjv`, in background job `f69fde03`) is **stopped**
+and must not be resumed. A `/clear` in that session at 07:06 interrupted its "record L8" step, so the
+script skipped the L8 record and the L8 refactor. L8 was then recorded and fixed by hand, outside the
+workflow, and merged before L9.
+
+L9 and L10 run in a **new workflow run**: run id `wf_a9c9257a-ceb`, task id `wuq9eqlxi`, started
+from the second session. Script: `validation/validate-loop.workflow.js` with two edits (name
+`lmc-sdlc-validate-loop-v3`, the `Claude-Session:` line). Args: `stamp: "v3"`, `order: [9, 10]`,
+`startLevel: 9`, `priorNestedUsd: 42.48`, `maxFails: 3`, the same harness, runs, worktree, plugin and
+fix-log paths as before, and `prior` holding L1 to L8 as not clean. Run directories are named
+`v3-L09-...` and `v3-L10-...`. Journal:
+`/Users/linus/.claude/projects/-Users-linus/f35d9376-4d4c-4fbd-b328-16717f38664a/subagents/workflows/wf_a9c9257a-ceb/journal.jsonl`.
+Resume works from that session only.
 
 | Level | Scenario | Run dir | Result | Commit |
 |---|---|---|---|---|
@@ -48,31 +60,28 @@ L10 (each: run, record, refactor if not clean).
 | L2 | tier1-dependent-tasks-ambiguity | `v1-L02-...` | done, 16 fixed, 1 part deferred | `37a026d` |
 | L3 | change-request-not-yet-parallel | `v1-L03-...` | done, 20 fixed | `59688f5` |
 | L4 | tier2-irreversible-two-signoffs | `v1-L04-...` | done, 17 fixed | `f0ef0a1` |
-| L5 | interruption-and-resume | none yet | **never run** (see below) | |
 | L6 | replan-mid-build | `v2-L06-...` | done, 14 fixed | `bd9e4b9` |
 | L7 | review-failure-and-escalation | `v2-L07-...` | done, 6 fixed, 1 deferred | `44ae802` |
-| L8 | hostile-inputs-second-feature | `v2-L08-...` | run done; record in progress | |
-| L9 | tamper-and-abandon | | pending | |
-| L10 | capstone | | pending | |
+| L8 | hostile-inputs-second-feature | `v2-L08-...` | done, 2 blockers and 2 majors found; 9 fixed (2 in part), 4 deferred | `39ee10d` |
+| L5 | interruption-and-resume | `v2-L05-...` | done, 6 fixed, 1 deferred | `ceb1485` |
+| L9 | tamper-and-abandon | `v3-L09-...` | running | |
+| L10 | capstone | `v3-L10-...` | pending | |
 
-No run has been clean yet, so the plugin is **not validated**. Every run so far reached `done` with
-a correct deliverable and used the real pop-up for at least one decision. 88 issues are fixed (listed
-by id and title in the fixed-issue log). Each refactor commit reported `cargo test`, clippy with
-`-D warnings`, `claude plugin validate` and the binary rebuild as passing.
+No run has been clean yet, so the plugin is **not validated**. L9 and L10 are iterations 9 and 10 of
+the ten allowed; validation needs both to be clean. 103 issues are fixed (listed by id and title in
+the fixed-issue log). At `39ee10d` in this worktree: `cargo test` 103 passed, clippy with
+`-D warnings` clean, `scripts/lmc-bin` rebuilt, `claude plugin validate` passed.
 
-L8 found a critical fault that is not fixed yet: decision ids such as `approve-1` restart for each
-feature and `decide::take` reads the whole ledger without filtering by job, so the second feature in
-a repository was auto-approved with the first feature's "Approve". The refactor step after the L8
-record should fix it; check that it did.
+The L8 fix was made on branch `lmc-l8-fix` (worktree `.claude/worktrees/lmc-l8-fix`), rebased onto
+the L5 fix and fast-forwarded into this branch. The L8 issue list is in
+`runs/v2-L08-hostile-inputs-second-feature/issues.md` and `issues.json`.
 
-`v1-L06-replan-mid-build` is an aborted partial run. Ignore it.
+Not verified live yet, to watch in L9 and L10: that the interactive terminal honours
+`run_in_background: false` for the plugin's agents (I5-05, I8-02), and that a second feature waits
+for its own approval (I8-01).
 
-### Why L5 has not run
-
-Twice the L5 runner agent did not run the scenario: the owner's mid-run question about context was
-relayed to it and it investigated that instead. The script now queues L5 again after L8 with a note
-telling the agent the message has been handled. If it is skipped a third time, run L5 by hand with the
-harness or drop the `model: 'opus'` override for that call.
+Ignore these run directories: `v1-L06-replan-mid-build` (aborted) and `v2-L09-tamper-and-abandon`
+(an empty seed repository left when the first workflow was stopped).
 
 ## Deferred: needs the owner's decision
 
@@ -81,6 +90,15 @@ harness or drop the `model: 'opus'` override for that call.
 - **I7-04, no baseline check.** A plan can approve a check that already fails before the build. A fix
   needs either a new plan field (a baseline command that must pass, shown at approval) or a planner
   that may run tests. Both change what approval authorises.
+
+- **I5-09, assumption questions.** 6 of 10 planner questions were "The planner assumed ... Is that
+  right?" confirmations. Whether to ask fewer is a product decision.
+- **I8-02 (part), background agents.** A subagent that runs in the background hands back through
+  `SubagentHandback`; the SubagentStop hook records nothing for it. The plugin now asks for
+  foreground runs and pauses after two reviews with no verdict. Recording a handback needs a
+  captured hook payload from the real terminal first.
+- **I8-06.** The same as I7-04.
+- **I8-10.** Decision pop-ups show the internal tag (`[lmc approve-1]`); the hook matches on it.
 
 ## How to continue
 
