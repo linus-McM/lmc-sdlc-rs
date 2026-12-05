@@ -155,17 +155,50 @@ impl Rule {
             return false;
         };
         let prefix = |p: &str, seg: &str| seg == p || seg.starts_with(&format!("{p} "));
-        segments.iter().any(|seg| match spec.strip_suffix(":*") {
+        let matches = |spec: &str, seg: &str| match spec.strip_suffix(":*") {
             Some(p) => seg.starts_with(p.trim_end()),
             None if spec.contains('*') => {
                 glob(spec).is_match(seg)
                     || spec
                         .strip_suffix(" *")
-                        .is_some_and(|p| !p.contains('*') && *seg == p)
+                        .is_some_and(|p| !p.contains('*') && seg == p)
             }
             None => prefix(spec, seg),
-        })
+        };
+        // The same command spelled another way is the same command: `sh x.sh`, `bash x.sh`,
+        // `./x.sh` and `/abs/path/x.sh` all run `x.sh`, and `python -m m` runs `python3 -m m`.
+        let (body, tail) = spec.strip_suffix(":*").map_or((spec, ""), |b| (b, ":*"));
+        let body = spoken(body, "");
+        let first = body.split(' ').next().unwrap_or("");
+        let head = format!("{body}{tail}");
+        segments
+            .iter()
+            .any(|seg| matches(spec, seg) || matches(&head, &spoken(seg, first)))
     }
+}
+
+/// Programs that run the command after them: a rule names the command, not how it was started.
+const RUNNERS: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "ksh", "exec", "command", "nohup", "python", "python3", "node",
+    "perl", "ruby",
+];
+
+/// `cmd` in one spelling: single spaces, no leading runner, no leading `./`, and a path whose
+/// tail is the rule's own command (`first`) written as the rule writes it.
+fn spoken(cmd: &str, first: &str) -> String {
+    let mut w: Vec<&str> = cmd.split_whitespace().collect();
+    while w.len() > 1 && RUNNERS.contains(&w[0].rsplit('/').next().unwrap_or(w[0])) {
+        w.remove(0);
+    }
+    if let Some(f) = w.first_mut() {
+        while let Some(rest) = f.strip_prefix("./") {
+            *f = rest;
+        }
+        if !first.is_empty() && f.contains('/') && f.ends_with(&format!("/{first}")) {
+            *f = first;
+        }
+    }
+    w.join(" ")
 }
 
 /// `pattern` with `*` as "anything", anchored at both ends.
@@ -473,8 +506,13 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
                 e.push(format!("{}: cites unknown requirement {r}", t.id));
             }
         }
-        if t.files.is_empty() {
-            e.push(format!("{}: files is empty", t.id));
+        // A step the human does outside the repo (a rollout, a prune of a server path) touches
+        // no repo file: only a worker's task must name the files it writes.
+        if t.files.is_empty() && !t.by_human() {
+            e.push(format!(
+                "{}: files is empty (a step the human does outside the repo takes \"by\": \"human\" and may leave files empty)",
+                t.id
+            ));
         }
         if t.by.as_deref().is_some_and(|b| b != "human") {
             e.push(format!(

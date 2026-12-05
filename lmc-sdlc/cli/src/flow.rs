@@ -877,7 +877,20 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
                 ctx.rel(&plan_md)
             ),
             (true, false) => "Paused. Say what to change, or say continue.".to_string(),
-            (false, _) => "Paused. Say continue, replan or abandon.".to_string(),
+            // After approval the pause names where the plan is too: the sign-off file once
+            // the sign-off has been asked, plan.md before it.
+            (false, _) => {
+                let signoff = ctx.work(&st).join("signoff.md");
+                let (what, file) = if signoff.exists() {
+                    ("The sign-off summary", signoff)
+                } else {
+                    ("The plan", plan_md)
+                };
+                format!(
+                    "Paused. {what} is in {}. Say continue, replan or abandon.",
+                    ctx.rel(&file)
+                )
+            }
         };
         ctx.save(&st)?;
         return Ok(verdict(&st, vec![wait_human(message, commands)]));
@@ -1043,8 +1056,10 @@ fn planner_round(
         return Ok(verdict(
             st,
             vec![wait_human(
-                format!("The planner failed {PLANNER_CAP} rounds in a row:\n- {}\nEdit the spec or answer differently, then run `{}`.", detail.join("\n- "), next_cmd(st)),
-                vec![],
+                // The human reads this: plain words, no internal command. What they say is
+                // recorded with `lmc change`, which starts a fresh planner round.
+                format!("The planner could not finish the plan in {PLANNER_CAP} rounds:\n- {}\nTell me what to change in the plan.", detail.join("\n- ")),
+                vec![format!("{CLI} change '<what>'")],
             )],
         ));
     }
@@ -1838,7 +1853,12 @@ fn manual_ask(ctx: &Ctx, st: &mut State, plan: &Plan, led: &[Value], ids: &[Stri
             if t.files.len() > FILES {
                 files += &format!(" +{} more", t.files.len() - FILES);
             }
-            let mut l = format!("- {} {} (files: {files}", t.id, plain(&t.title, 120));
+            let files = if t.files.is_empty() {
+                "no repo file".to_string()
+            } else {
+                format!("files: {files}")
+            };
+            let mut l = format!("- {} {} ({files}", t.id, plain(&t.title, 120));
             if let Some(a) = st.rules.iter().find(|a| a.task.as_deref() == Some(&t.id)) {
                 l += &format!("; irreversible, rule `{}`", plain(&a.rule, 120));
             }
@@ -2551,6 +2571,10 @@ fn record_plan_answers(ctx: &Ctx, st: &mut State, ev: &Value) -> (bool, Option<S
         );
         changed = true;
     }
+    if changed {
+        // New answers start the planner's rounds again.
+        st.planner_rounds = 0;
+    }
     if !unread.is_empty() {
         ctx.record(
             &st.slug,
@@ -2621,6 +2645,8 @@ fn add_change(ctx: &Ctx, st: &mut State, text: &str) -> String {
     st.revise = true;
     st.held = false;
     st.phase = "planning".into();
+    // New words from the human start the planner's rounds again.
+    st.planner_rounds = 0;
     // The questions this change raises are counted from 1.
     st.round_base = answered_questions(st);
     st.round_after = Some("change".into());
@@ -2700,6 +2726,7 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
         let text = clip_words(text, 120).replace('"', "'");
         // A change that moves tasks (a split, a merge) need cite no requirement: the tasks it
         // changed show it was applied.
+        // Removed, added and changed tasks are named apart: a removed task is not "changed".
         let moved: Vec<String> = st
             .answers
             .get(id)
@@ -2707,20 +2734,24 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
             .map(|was| {
                 let now = baseline_of(plan).tasks;
                 let ids: BTreeSet<&String> = was.keys().chain(now.keys()).collect();
-                by_number(
-                    ids.into_iter()
-                        .filter(|k| was.get(*k) != now.get(*k))
-                        .map(|k| k.as_str())
-                        .collect(),
-                )
-                .into_iter()
-                .map(str::to_string)
-                .collect()
+                let pick = |f: &dyn Fn(&String) -> bool| -> Vec<&str> {
+                    by_number(ids.iter().filter(|k| f(k)).map(|k| k.as_str()).collect())
+                };
+                let changed = pick(&|k| {
+                    was.contains_key(k) && now.contains_key(k) && was.get(k) != now.get(k)
+                });
+                let removed = pick(&|k| !now.contains_key(k));
+                let added = pick(&|k| !was.contains_key(k));
+                [("changed", changed), ("removed", removed), ("added", added)]
+                    .into_iter()
+                    .filter(|(_, ids)| !ids.is_empty())
+                    .map(|(verb, ids)| format!("{verb} {}", id_list(&ids)))
+                    .collect()
             })
             .unwrap_or_default();
         s += &if cited.is_empty() && !moved.is_empty() {
             let moved: Vec<&str> = moved.iter().map(String::as_str).collect();
-            format!(" Your change {id} ('{text}') changed {}.", id_list(&moved))
+            format!(" Your change {id} ('{text}') {}.", moved.join(", "))
         } else if cited.is_empty() {
             format!(" Your change {id} ('{text}'): no requirement cites it; check plan.md before you approve.")
         } else {
@@ -2758,6 +2789,9 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
         } else {
             ""
         };
+        if t.files.is_empty() {
+            files = "no repo file".into();
+        }
         s += &format!(" {} {}{whose}: {files}", t.id, t.title);
         if t.check.chars().count() <= BRIEF_CHECK_MAX && !t.check.contains('\n') {
             s += &format!("; check `{}`", t.check);

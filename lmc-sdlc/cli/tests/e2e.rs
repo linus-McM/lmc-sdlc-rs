@@ -2313,14 +2313,14 @@ fn a_pause_says_where_the_plan_is_and_resume_is_in_the_ledger() {
     let rows = ledger(&r).iter().filter(|l| l["gate"] == "resume").count();
     assert_eq!(rows, 1);
 
-    // After approval the pause names the build's choices.
+    // After approval the pause names the build's choices, and (I10-08) where the plan is.
     let r = Repo::new();
     let v = to_signoff(&r);
     r.answer(&v, "Not yet");
     let v = r.lmc(&["next"]);
     assert_eq!(
         action(&v, "wait_human")["message"],
-        "Paused. Say continue, replan or abandon."
+        "Paused. The sign-off summary is in lmc/add-greeting/signoff.md. Say continue, replan or abandon."
     );
 }
 
@@ -2737,6 +2737,11 @@ fn an_irreversible_rule_is_validated_installed_enforced_and_removed() {
         "sh migrate.sh",
         "sh migrate.sh --apply",
         "cd . && sh migrate.sh --apply 2>&1 | tail -3",
+        // I10-06: other spellings of the same command.
+        "bash migrate.sh",
+        "./migrate.sh --apply",
+        "/repo/./migrate.sh",
+        "sh  ./migrate.sh",
     ] {
         let h = pre("Bash", cmd);
         assert_eq!(deny_of(&h), "deny", "{cmd}: {h}");
@@ -2746,7 +2751,12 @@ fn an_irreversible_rule_is_validated_installed_enforced_and_removed() {
         assert!(why.contains("migrate the database"), "{why}");
         assert!(why.contains("A human does this step"), "{why}");
     }
-    for cmd in ["ls -la", "sh greet.sh", ".checkpoint/lmc task check T2"] {
+    for cmd in [
+        "ls -la",
+        "sh greet.sh",
+        ".checkpoint/lmc task check T2",
+        "cat migrate.sh",
+    ] {
         assert_eq!(pre("Bash", cmd), json!({}), "{cmd}");
     }
     let h = pre("mcp__claude_ai_Gmail__send_message", "");
@@ -2762,7 +2772,7 @@ fn an_irreversible_rule_is_validated_installed_enforced_and_removed() {
     assert_eq!(installed[0]["task"], "T2");
     assert_eq!(installed[0]["settings"], ".claude/settings.json");
     let denied: Vec<&&Value> = rule.iter().filter(|l| l["result"] == "fail").collect();
-    assert_eq!(denied.len(), 3, "{rule:?}");
+    assert_eq!(denied.len(), 7, "{rule:?}");
     assert_eq!(denied[1]["detail"], "sh migrate.sh --apply");
     assert_eq!(denied[1]["rule"], "deny Bash(sh migrate.sh:*)");
     assert_eq!(rule.iter().filter(|l| l["result"] == "ask").count(), 1);
@@ -4761,8 +4771,110 @@ fn a_change_that_splits_a_task_shows_the_tasks_it_changed() {
     let q = question(&v);
     // I9-07: a split cites no requirement, and the question shows it was applied.
     assert!(
-        q.contains("Your change C1 ('split T1 into two tasks') changed T2 and T3."),
+        q.contains("Your change C1 ('split T1 into two tasks') changed T2, added T3."),
         "{q}"
     );
     assert!(!q.contains("no requirement cites it"), "{q}");
+}
+
+#[test]
+fn a_change_that_removes_a_task_says_removed() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({}));
+    let v = r.to_ready();
+    r.answer(&v, "merge the two tasks into one");
+    r.lmc(&["next"]);
+    r.plan(json!({"tasks": [
+        {"id": "T1", "title": "write greet", "req": ["R1", "R2"], "files": ["greet.sh"],
+         "check": "sh greet.sh | grep -q hello"}
+    ]}));
+    let v = r.to_ready();
+    let q = question(&v);
+    // I10-07: a removed task is named as removed, not as changed.
+    assert!(
+        q.contains("Your change C1 ('merge the two tasks into one') changed T1, removed T2."),
+        "{q}"
+    );
+}
+
+#[test]
+fn a_change_after_the_planner_cap_sends_the_planner_again() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({"tasks": [{"id": "T1", "title": "x", "req": ["R9"], "files": ["a"], "check": "make"}]}));
+    for _ in 0..3 {
+        action(&r.lmc(&["next"]), "agent");
+    }
+    let v = r.lmc(&["next"]);
+    let w = action(&v, "wait_human");
+    let msg = w["message"].as_str().unwrap();
+    // I10-03: plain words for the human, no internal command, no answers never asked for.
+    assert!(msg.contains("Tell me what to change in the plan."), "{msg}");
+    assert!(!msg.contains("lmc next"), "{msg}");
+    assert!(!msg.contains("answer differently"), "{msg}");
+    assert!(!msg.contains("Edit the spec"), "{msg}");
+    assert_eq!(w["commands"][0], ".checkpoint/lmc change '<what>'", "{w}");
+    // I10-02: the human's change starts a fresh planner round.
+    r.lmc(&["change", "cite R1 instead"]);
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:planner", "{v}");
+}
+
+#[test]
+fn new_answers_after_the_planner_cap_send_the_planner_again() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let q1 = json!({"id": "Q1", "text": "Which shell?", "options": ["sh", "bash"]});
+    r.plan(json!({"questions": [q1]}));
+    let v = r.to_ready();
+    r.answer_all(&v, |_| "sh".to_string());
+    // The planner never settles Q1: three revise rounds, then the cap.
+    for _ in 0..3 {
+        action(&r.to_ready(), "agent");
+    }
+    action(&r.lmc(&["next"]), "wait_human");
+    r.plan(json!({"questions": [q1,
+        {"id": "Q2", "text": "Which greeting?", "options": ["hello", "hi"]}]}));
+    let v = r.to_ready();
+    r.answer_all(&v, |_| "hello".to_string());
+    // I10-02: new answers start a fresh planner round.
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:planner", "{v}");
+}
+
+/// I10-01: a step the human does outside the repo touches no repo file. It is planned as theirs
+/// with no files; a worker's task still needs files.
+#[test]
+fn a_human_step_outside_the_repo_needs_no_files() {
+    let r = Repo::new();
+    let mut plan = irreversible_plan();
+    plan["tasks"][1]["files"] = json!([]);
+    plan["tasks"][1]["check"] = json!("test -f greet.sh");
+    r.approved(plan);
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    assert!(
+        q.contains("\n- T2 run the migration (no repo file; irreversible, rule `deny Bash(sh migrate.sh:*)`)."),
+        "{q}"
+    );
+    r.answer(&v, "Done");
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["task", "check", "T2"])["ok"], true);
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:reviewer", "{v}");
+
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(
+        json!({"tasks": [{"id": "T1", "title": "x", "req": ["R1"], "files": [], "check": "true"}]}),
+    );
+    let v = r.lmc(&["next"]);
+    let p = action(&v, "agent")["prompt"].as_str().unwrap().to_string();
+    assert!(p.contains("T1: files is empty"), "{p}");
 }
