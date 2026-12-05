@@ -1,0 +1,4 @@
+#!/bin/sh
+# stub: the test harness never opens an app on the desktop
+echo "open $*" >> "${LMC_T_RUN:-/tmp}/open.log"
+exit 0

@@ -1,0 +1,93 @@
+# Plugin issues fixed so far (one line each: issue id | title). Appended by each refactor step.
+- I1-01 | A human "Approve" given in the real pop-up was dropped with no ledger row and no feedback
+- I1-02 | Any `lmc next` while a decision is open cancels it; `resume` plus "continue the loop" invites exactly that
+- I1-03 | A refused /lmc-sdlc:run before approval changes state and puts the plan on hold
+- I1-04 | The plan summary was never shown before the approval question (3 of 3 asks)
+- I1-05 | The "Approve" option promises a build that approval does not start
+- I1-06 | A spec rule dropped by the planner is invisible to every gate; both reviews passed work they said breaks the spec
+- I1-09 | The FINAL review patch tells the reviewer that bin/ and tests/ are absent
+- I1-10 | The draw.io skill step costs most of the plan-stage context and its drawing is thrown away at the first build step
+- I1-11 | Coordinator context grows about 17k tokens per task and every step is a full-context request
+- I1-12 | The feature slug is long and cut mid-word
+- I1-14 | /lmc-sdlc:run status echoes raw fields
+- I1-15 | Wording slips in generated messages
+- I1-16 | README still says the AskUserQuestion hook path is not verified live
+- I1-17 | Version numbers disagree
+- I1-18 | 03-lmc-sdlc-spec.md describes a different system from the plugin
+- I2-01 | The model, not a hook, records the answers to plan questions
+- I2-02 | Three questions offered to drop a spec rule
+- I2-03 | The sign-off question shows nothing about what is signed
+- I2-04 | Status mid-plan does not say what it waits on
+- I2-05 | The intro says 'all' for 4 of 12 questions
+- I2-06 | Option labels are cut at 40 characters inside a word
+- I2-07 | Generated questions have opaque headers and bare options
+- I2-08 | Assumption questions end with a double period
+- I2-09 | Sign-off intro says '1 more sign-off(s) from distinct people'
+- I2-10 | The Bash gate refuses `2>&1` and shows a cut command
+- I2-11 | Plugin files stay untracked in the project and weaken a spec rule
+- I2-12 | The approval plan is sent twice
+- I2-13 | Workers start with about 12k more tokens than other agents
+- I2-14 | Agent replies ignore the size rule and land in the coordinator
+- I2-15 | Reviewers read the same content two or three times
+- I2-16 | A typed answer that chose nothing became a requirement
+- I3-01 | Code written through Bash passes both edit gates (pre-approval and plan-sync)
+- I3-03 | Sign-off question cuts a finding mid-sentence and ends it with "…."
+- I3-04 | plan.md task table is broken: `|` in check commands splits every row
+- I3-05 | Task `notes` are approved but never shown to the human
+- I3-06 | Approval question after a change request does not say what changed
+- I3-07 | Approval question is one 1,360-character paragraph; its 80-character check clips look the same
+- I3-08 | Planner questions still have headers "Q1"/"Q2" and option descriptions that repeat the label
+- I3-10 | Question numbering runs on after a change request: "Questions 8 to 11 of 11"
+- I3-12 | `lmc resume` leaves no ledger row
+- I3-13 | Bash gate refuses `lmc` called by absolute path and does not say the path is the reason
+- I3-14 | What a worker assumed, or changed in its tests, reaches nobody who can act on it
+- I3-15 | Planner rule "cited by every task it limits" multiplies the plan
+- I3-16 | Planner lists the whole repository and rereads the spec in every round
+- I3-17 | Reviewer replies are the largest plugin item in the coordinator's context and have no size limit
+- I3-18 | Every planner revision prompt resends all earlier answers
+- I3-19 | `lmc verify` prints every final check command in full
+- I3-20 | The feature has two names
+- I3-21 | A change request is never written into the pinned spec, and the reviewer has no rule for it
+- I3-22 | Final report does not say which files changed or that nothing is committed
+- I3-23 | Pause message speaks of Claude in the third person and does not say where the plan is
+- I4-01 | A Deny or Ask rule for an irreversible action is never installed or enforced
+- I4-02 | No task a human performs: Deny on a required action runs as worker dispatch, BLOCKED, 'Stuck tasks', Retry
+- I4-03 | The 'Stuck tasks' pop-up does not say what is stuck; the reasons are only in `intro`, which the coordinator did not show
+- I4-04 | A refused same-name sign-off gives no feedback
+- I4-05 | 'Two distinct humans' is two different strings
+- I4-06 | lmc keeps full copies of the irreversibly deleted records, hides them from every check, and FINAL passed the no-copy rul
+- I4-07 | The ledger does not record that the irreversible actions ran, by whom, or under which rule
+- I4-08 | The sign-off question is a 1,731-character paragraph, and two of its five 'findings not fixed' are not about the work
+- I4-09 | FINAL findings cite absolute paths
+- I4-10 | Each sign-off round re-sends the whole brief three times; four rounds cost about 10,500 tokens of coordinator context
+- I4-11 | Question count changes its total: 'Questions 5 to 8 of 8', then 'Question 9 of 9'
+- I4-12 | The planner's one-line count never matches what lmc asks
+- I4-14 | Worker reply-size gate tripped on 2 of the 4 workers that wrote code
+- I4-15 | Stuck intro says 'after 0 return(s)', and 'Reset the stuck tasks' returns' means nothing for a blocked task
+- I4-16 | The done report calls three deleted files 'changed or new'
+- I4-17 | No ledger row marks completion
+- I4-18 | The handoff message names the slug and a raw phase
+- I6-01 | Replan plus re-approval resets every task to pending, including an unchanged passed task; no ledger row, no warning in the pop-up
+- I6-02 | The 'Stuck tasks' question shows the finding of the round before the one that made the task stuck
+- I6-03 | The stuck question shows one finding of two and cuts it mid-sentence at 200 characters
+- I6-04 | `last_failure` is the latest failed review in the whole ledger: a fresh attempt after a pass and a replan is handed a stale failure
+- I6-05 | Reviewer fails a task whose requirements all pass, each round on a new edge case no requirement names; T1 hit the return cap
+- I6-06 | After Replan the `after` hint of `lmc replan` and `lmc change` still names the build stage, which refuses with exit 1; the 'Say what to change' pause is never shown
+- I6-07 | No instruction for a plain-words request to change the plan during the build
+- I6-08 | Return counts are wiped by Retry and by re-approval; status, sign-off brief and done report understate the run
+- I6-09 | A task interrupted before the replan stays in_progress through planning; its task-start row is never closed
+- I6-10 | Approval question after a change quotes the opening words of the change and does not say a requirement was removed
+- I6-11 | Answers that a change supersedes stay in force and reach every worker and reviewer
+- I6-12 | Planner assumptions about implementation details are put to the human: 18 questions in 5 pop-ups for a 5-rule spec
+- I6-13 | Plan requirement ids reuse the spec's own ids with other meanings
+- I6-15 | A plan.json that does not parse leaves no ledger row
+- I7-01 | A replan rebuilt passed task T1, and the rebuilt worker deleted T2's uncommitted work
+- I7-02 | Retry cannot clear a block that waits for a human decision; the only exit was a full replan
+- I7-03 | A typed answer to the stuck question is recorded, then treated as a pause; the coordinator guesses what to do with it
+- I7-05 | The approval question shows T1's check and silently none for T2, the faulty one
+- I7-06 | The done report lists bytecode files as changed or new; the R29 final check was widened to let them pass
+- I7-07 | Plan requirement ids run R14..R32 beside the spec's R1..R13
+
+# Deferred (needs the owner)
+- I2-03 (part: signer identity) |  | Needs a product decision. Any typed text is accepted as a signer's name, and tier 2 "distinct" is string inequality. lmc has no identity source to check against. The rest of I2-03 (what the sign-off question shows) is fixed.
+- I7-04 | No check is run at baseline, so a plan can approve a check that already fails | Needs a product decision. The suggested fix runs commands the planner wrote before the human has approved the plan; approval is what authorises them today. lmc also cannot tell a check that is red because the feature is not built yet (every test-first check) from one that is red because of a test that already fails, and it has no notion of a "full-suite" command. A clean fix needs a new plan field (a baseline command that must pass before the build, shown at approval) or a planner that may run tests: both are for the owner to choose.
