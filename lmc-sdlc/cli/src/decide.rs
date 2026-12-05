@@ -87,10 +87,12 @@ pub fn record_answer(ctx: &Ctx, st: &State, ev: &Value) -> Option<String> {
         };
         if let Some(p) = pending.filter(|p| p.id == id) {
             found = true;
+            // A pause is not an approval: its row must not read as one.
+            let result = if text == "Not yet" { "hold" } else { "pass" };
             ctx.record(
                 &st.slug,
                 "human",
-                "pass",
+                result,
                 &text,
                 json!({"decision": p.id, "kind": p.kind}),
             );

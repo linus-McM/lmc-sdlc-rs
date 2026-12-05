@@ -1019,6 +1019,16 @@ fn next_is_idempotent_while_a_decision_is_open() {
     assert_eq!(r.lmc(&["status"])["phase"], "planning");
     let asked = ledger(&r).iter().filter(|l| l["gate"] == "human").count();
     assert_eq!(asked, 3, "Not yet, Approve, Replan: one row per answer");
+    // I11-04: a pause is a `hold` row, never read as an approval; the others pass.
+    let results: Vec<String> = ledger(&r)
+        .iter()
+        .filter(|l| l["gate"] == "human")
+        .map(|l| format!("{} {}", l["detail"], l["result"]))
+        .collect();
+    assert_eq!(
+        results,
+        [r#""Not yet" "hold""#, r#""Approve" "pass""#, r#""Replan" "pass""#]
+    );
 }
 
 /// I1-03: /lmc-sdlc:run before approval refuses and leaves the state as it was.
@@ -5025,6 +5035,32 @@ fn a_hook_never_builds() {
     }
     p.run(&[lmc, "--version"], &p.project);
     assert!(p.calls().contains("cargo"), "a session start builds");
+}
+
+/// I11-01: with no `lmc-bin`, a project whose feature is done (or abandoned, which also ends in
+/// phase done) has no active feature, so every hook leaves it alone; an active one still fails
+/// closed.
+#[test]
+fn a_missing_binary_leaves_a_finished_feature_alone() {
+    let p = Plugin::new();
+    p.bin(false);
+    let lmc = p.root.join("scripts/lmc");
+    let lmc = lmc.to_str().unwrap();
+    let state = p.project.join(".checkpoint/state.json");
+    p.feature(true);
+    for (phase, abandoned) in [("done", false), ("done", true)] {
+        let body = json!({"phase": phase, "held": false, "abandoned": abandoned});
+        fs::write(&state, serde_json::to_string_pretty(&body).unwrap() + "\n").unwrap();
+        for h in HOOKS {
+            let r = p.run(&[lmc, "hook", h], &p.project);
+            assert_eq!(r, (0, String::new(), String::new()), "{h} {phase} {abandoned}");
+        }
+    }
+    let body = json!({"phase": "build", "held": false, "abandoned": false});
+    fs::write(&state, serde_json::to_string_pretty(&body).unwrap() + "\n").unwrap();
+    let (code, _, err) = p.run(&[lmc, "hook", "pre-tool"], &p.project);
+    assert_eq!(code, 2, "{err}");
+    assert!(!p.calls().contains("cargo"), "a hook started a build");
 }
 
 /// H-01/H-02: every hook command in the real hooks.json, run as Claude Code runs it (`sh -c`,
