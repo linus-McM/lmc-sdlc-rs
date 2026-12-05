@@ -68,6 +68,24 @@ pub struct Answer {
     pub text: String,
     #[serde(default)]
     pub question: String,
+    /// The ledger row that recorded it. Answers are read oldest first: where two disagree, the
+    /// later one (a change the human asked for, above all) is the decision in force.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seq: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// The plan as the human last approved it, kept through a replan: the next approval question says
+/// what changed against it, and a passed task the new plan leaves as it was stays passed.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Baseline {
+    /// Requirement id → its text.
+    pub reqs: BTreeMap<String, String>,
+    /// Task id → a hash of what the task asks for (see `flow::task_print`).
+    pub tasks: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -161,6 +179,13 @@ pub struct State {
     /// question says so.
     #[serde(default)]
     pub refused: Option<String>,
+    /// The plan at the last approval. `None` until the first approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Baseline>,
+    /// The human withdrew the approval during the build: the next build-stage `lmc next` goes to
+    /// the plan stage instead of refusing, so their own decision does not end in an error.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replanned: bool,
     /// The open, unanswered decision while `lmc next` runs: if the state machine asks the same
     /// kind again, it keeps this id, so a repeated `lmc next` re-issues the same question.
     #[serde(skip)]

@@ -882,8 +882,11 @@ pub fn render_md(p: &Plan, title: &str, answers: &BTreeMap<String, Answer>) -> S
     }
     if !answers.is_empty() {
         l.extend(["## Answers".into(), String::new()]);
+        // Oldest first: where two answers disagree, the later one is the decision in force.
+        let mut order: Vec<(&String, &Answer)> = answers.iter().collect();
+        order.sort_by_key(|(_, a)| a.seq);
         l.extend(
-            answers
+            order
                 .iter()
                 .map(|(k, a)| format!("- **{k}** {} → {}", a.question, a.text)),
         );

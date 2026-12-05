@@ -10,7 +10,7 @@ use crate::diagram;
 use crate::plan::{self, Plan, Question};
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -303,6 +303,178 @@ fn changes(st: &State) -> Vec<(&str, &str)> {
     out.into_iter().map(|(_, k, t)| (k, t)).collect()
 }
 
+/// What a task asks for, as one hash: the requirements it cites and the rules that limit the whole
+/// change, each with its text, and the task's files, order, check, notes and who does it. The
+/// title is a label and not part of it.
+fn task_print(plan: &Plan, t: &plan::Task) -> String {
+    let sorted = |v: &[String]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v
+    };
+    let texts: Vec<(&str, &str)> = plan
+        .requirements
+        .iter()
+        .filter(|r| r.global || t.req.contains(&r.id))
+        .map(|r| (r.id.as_str(), r.text.as_str()))
+        .collect();
+    sha_str(
+        &json!({"req": sorted(&t.req), "files": sorted(&t.files), "depends_on": sorted(&t.depends_on),
+                "check": t.check, "notes": t.notes, "by": t.by, "texts": texts})
+        .to_string(),
+    )
+}
+
+fn baseline_of(plan: &Plan) -> Baseline {
+    Baseline {
+        reqs: plan
+            .requirements
+            .iter()
+            .map(|r| (r.id.clone(), r.text.clone()))
+            .collect(),
+        tasks: plan
+            .tasks
+            .iter()
+            .map(|t| (t.id.clone(), task_print(plan, t)))
+            .collect(),
+    }
+}
+
+/// The passed tasks a new approval keeps: the plan asks of each exactly what the approved plan
+/// asked, and every task it builds on is kept too. A later task that edits the same files does
+/// not undo a pass, as in any build: `lmc verify` runs every task check again, and the FINAL
+/// review reads the whole change.
+fn kept_tasks(st: &State, plan: &Plan) -> BTreeSet<String> {
+    let mut kept = BTreeSet::new();
+    let Some(base) = &st.baseline else {
+        return kept;
+    };
+    loop {
+        let before = kept.len();
+        for t in &plan.tasks {
+            if !kept.contains(&t.id)
+                && st.tasks.get(&t.id).is_some_and(|s| s.status == "passed")
+                && base.tasks.get(&t.id) == Some(&task_print(plan, t))
+                && t.depends_on.iter().all(|d| kept.contains(d))
+            {
+                kept.insert(t.id.clone());
+            }
+        }
+        if kept.len() == before {
+            return kept;
+        }
+    }
+}
+
+/// Ids in the order a human counts them: `R2` before `R10`.
+fn by_number(mut ids: Vec<&str>) -> Vec<&str> {
+    ids.sort_by_key(|id| {
+        let digits = id.trim_start_matches(|c: char| !c.is_ascii_digit());
+        (digits.parse::<u64>().unwrap_or(u64::MAX), id.to_string())
+    });
+    ids
+}
+
+/// What the plan changes against the one the human approved before they replanned: the
+/// requirements and tasks that went, came or changed, and what happens to the passed tasks. Empty
+/// before the first approval.
+fn replan_note(st: &State, plan: &Plan) -> String {
+    const REMOVED: usize = 3;
+    let Some(base) = &st.baseline else {
+        return String::new();
+    };
+    let new = baseline_of(plan);
+    /// The keys that went, came and changed their value.
+    type Ids<'a> = Vec<&'a str>;
+    fn diff<'a>(
+        old: &'a BTreeMap<String, String>,
+        now: &'a BTreeMap<String, String>,
+    ) -> (Ids<'a>, Ids<'a>, Ids<'a>) {
+        let ids = |m: &'a BTreeMap<String, String>, keep: &dyn Fn(&String, &String) -> bool| {
+            by_number(
+                m.iter()
+                    .filter(|(k, v)| keep(k, v))
+                    .map(|(k, _)| k.as_str())
+                    .collect(),
+            )
+        };
+        (
+            ids(old, &|k, _| !now.contains_key(k)),
+            ids(now, &|k, _| !old.contains_key(k)),
+            ids(now, &|k, v| old.get(k).is_some_and(|o| o != v)),
+        )
+    }
+    let (r_gone, r_new, r_changed) = diff(&base.reqs, &new.reqs);
+    let (t_gone, t_new, t_changed) = diff(&base.tasks, &new.tasks);
+    let mut parts = vec![];
+    if !r_gone.is_empty() {
+        // A removed requirement is in no plan file any more: its words are said here.
+        let mut said: Vec<String> = r_gone
+            .iter()
+            .take(REMOVED)
+            .map(|id| format!("{id} ('{}')", plain(&base.reqs[*id], 70)))
+            .collect();
+        if r_gone.len() > REMOVED {
+            said.push(format!("{} more", r_gone.len() - REMOVED));
+        }
+        parts.push(format!("removed {}", said.join(", ")));
+    }
+    for (what, ids) in [
+        ("added", &r_new),
+        ("changed", &r_changed),
+        ("removed task", &t_gone),
+        ("new task", &t_new),
+        ("changed task", &t_changed),
+    ] {
+        if !ids.is_empty() {
+            let s = if what.ends_with("task") && ids.len() > 1 {
+                "s"
+            } else {
+                ""
+            };
+            parts.push(format!("{what}{s} {}", id_list(ids)));
+        }
+    }
+    let mut s = if parts.is_empty() {
+        " The plan is as you approved it before.".to_string()
+    } else {
+        format!(
+            " Against the plan you approved before: {}.",
+            parts.join("; ")
+        )
+    };
+    let kept = kept_tasks(st, plan);
+    let passed: Vec<&str> = st
+        .tasks
+        .iter()
+        .filter(|(_, t)| t.status == "passed")
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let stay = by_number(
+        passed
+            .iter()
+            .copied()
+            .filter(|id| kept.contains(*id))
+            .collect(),
+    );
+    let again = by_number(
+        passed
+            .iter()
+            .copied()
+            .filter(|id| !kept.contains(*id) && new.tasks.contains_key(*id))
+            .collect(),
+    );
+    if !stay.is_empty() {
+        let verb = if stay.len() == 1 { "stays" } else { "stay" };
+        s += &format!(" {} {verb} passed.", id_list(&stay));
+    }
+    if !again.is_empty() {
+        let verb = if again.len() == 1 { "is" } else { "are" };
+        s += &format!(" {} passed before and {verb} built again.", id_list(&again));
+    }
+    s
+}
+
 // ------------------------------------------------------------------ init / settings
 
 pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
@@ -479,6 +651,9 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
         [] => {}
         [flag, stage] if flag == "--stage" && (stage == "plan" || stage == "build") => {
             st.stage = Some(stage.clone());
+            if stage == "plan" {
+                st.replanned = false;
+            }
         }
         _ => return fail("usage: lmc next [--stage plan|build]"),
     }
@@ -510,6 +685,13 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
             st.handoff = st.phase != "done";
             ctx.save(&st)?;
             return Ok(verdict(&st, vec![handoff(&st)]));
+        }
+        // The human withdrew the approval in this build: the loop that asked them goes on in the
+        // plan stage, where the pause says how to change the plan. Only once: a later
+        // /lmc-sdlc:run before approval is refused as always.
+        Some("build") if is_pre(&st) && st.replanned => {
+            st.replanned = false;
+            st.stage = Some("plan".into());
         }
         Some("build") if is_pre(&st) => {
             // A refusal changes nothing: the stage, an open question and the pause flag stay as
@@ -576,6 +758,11 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
         Ok(x) => x,
         Err(errs) => {
             let missing = !plan_path(ctx, st).exists();
+            if !missing {
+                // A plan that does not parse is a failed plan-check, like one that does not validate.
+                let text = fs::read_to_string(plan_path(ctx, st)).unwrap_or_default();
+                record_check(ctx, st, &text, &errs, 0, 0);
+            }
             return planner_round(
                 ctx,
                 st,
@@ -863,11 +1050,7 @@ fn task_json(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Value {
         .filter(|r| t.req.contains(&r.id))
         .collect();
     let led = ctx.ledger();
-    let failure = led
-        .iter()
-        .rev()
-        .find(|r| r["gate"] == "task-done" && r["task"] == id && r["result"] == "fail")
-        .map(|r| r["detail"].clone());
+    let failure = failures(&led, id).last().map(|r| r["detail"].clone());
     // The latest check row of this attempt, so a reviewer does not read the ledger for it.
     let start = st.tasks.get(id).and_then(|s| s.start);
     let check = last(&led, "task-check", id, start).map(row_brief);
@@ -881,10 +1064,73 @@ fn task_json(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Value {
         .iter()
         .filter_map(|d| worker_report(&led, d, None).map(|r| json!({"task": d, "report": r})))
         .collect();
-    json!({"task": t, "status": st.tasks.get(id), "requirements": reqs, "constraints": constraints,
+    json!({"task": t, "tier": plan.tier(), "status": st.tasks.get(id), "requirements": reqs, "constraints": constraints,
            "answers": st.answers, "check": check, "report": worker_report(&led, id, start),
            "depends_on_reports": depends_on, "last_failure": failure,
            "spec": format!("{WORK}/{}/spec.md", st.slug), "cli": CLI})
+}
+
+/// The times `id` came back in its current run of attempts, oldest first: the failed `task-done`
+/// rows since the task last passed, since the last approval and since a replan reset it. A
+/// failure from before any of these is about work that was accepted or about another plan. A
+/// human Retry starts no new run: the next attempt is still a retry of what failed.
+fn failures<'a>(led: &'a [Value], id: &str) -> Vec<&'a Value> {
+    let base = led
+        .iter()
+        .rev()
+        .find(|r| {
+            r["gate"] == "approve"
+                || (r["task"] == id
+                    && ((r["gate"] == "task-done" && r["result"] == "pass")
+                        || (r["gate"] == "task-reset" && r["detail"] != "human retry")))
+        })
+        .and_then(|r| r["seq"].as_u64());
+    led.iter()
+        .filter(|r| {
+            r["gate"] == "task-done"
+                && r["result"] == "fail"
+                && r["task"] == id
+                && base.map_or(true, |b| r["seq"].as_u64().unwrap_or(0) > b)
+        })
+        .collect()
+}
+
+/// How often `id` came back over the whole feature, as the ledger has it. The state's counter is
+/// the one the return cap reads: a human Retry and a new approval start it again.
+fn returns_total(led: &[Value], id: &str) -> usize {
+    led.iter()
+        .filter(|r| r["gate"] == "task-done" && r["result"] == "fail" && r["task"] == id)
+        .count()
+}
+
+/// What the earlier reviews of this run of attempts returned, for the next reviewer: it judges
+/// first whether each was fixed, and does not start from nothing in every round.
+fn earlier_findings(led: &[Value], id: &str) -> Vec<Value> {
+    let mut out = vec![];
+    for (i, row) in failures(led, id).iter().enumerate() {
+        let Ok(v) = serde_json::from_str::<Value>(row["detail"].as_str().unwrap_or("")) else {
+            continue;
+        };
+        let failed = |c: &&Value| {
+            !c["result"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case("PASS"))
+        };
+        for c in v["criteria"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(failed)
+        {
+            out.push(json!({"round": i + 1, "req": c["req"], "evidence": c["evidence"]}));
+        }
+        for f in v["findings"].as_array().into_iter().flatten() {
+            if f["severity"] != "nit" {
+                out.push(json!({"round": i + 1, "problem": f["problem"], "path": f["path"], "line": f["line"]}));
+            }
+        }
+    }
+    out
 }
 
 /// The final message of the worker that finished `task`, as the SubagentStop hook recorded it.
@@ -1059,11 +1305,12 @@ fn reviewer_action(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Res<Value> {
         )
     } else {
         let t = plan.task(id).cloned().unwrap_or_default();
-        (
-            t.files.clone(),
-            format!("task {id}"),
-            task_json(ctx, st, plan, id),
-        )
+        let mut body = task_json(ctx, st, plan, id);
+        let earlier = earlier_findings(&ctx.ledger(), id);
+        if !earlier.is_empty() {
+            body["earlier_findings"] = json!(earlier);
+        }
+        (t.files.clone(), format!("task {id}"), body)
     };
     io(
         "write task file",
@@ -1107,33 +1354,88 @@ fn plain(text: &str, max: usize) -> String {
     clip_words(&text.split_whitespace().collect::<Vec<_>>().join(" "), max).replace('"', "'")
 }
 
-/// Why a task came back, in words: the first real finding or the failed requirement of a review
-/// (the ledger keeps a review as JSON), or else the text as it is.
+/// `text` on one line. Longer than `max` characters, it ends at the last whole sentence that
+/// fits; only a text without one is cut at a word.
+fn sentences(text: &str, max: usize) -> String {
+    let t = plain(text, usize::MAX);
+    if t.chars().count() <= max {
+        return t;
+    }
+    let head: String = t.chars().take(max).collect();
+    let end = [". ", "! ", "? "]
+        .iter()
+        .filter_map(|p| head.rfind(p))
+        .max();
+    match end {
+        Some(i) => head[..=i].to_string(),
+        None => clip_words(&t, max),
+    }
+}
+
+/// The longest one finding is shown: a reviewer's `problem` is at most this long.
+const WHY_MAX: usize = 300;
+
+/// Why a task came back, in words: every failed requirement and every finding that failed the
+/// review (the ledger keeps a review as JSON), each whole, or else the text as it is. The human
+/// decides on this text, so it is never one finding of several and never cut inside a sentence.
 fn why_text(detail: &str) -> String {
+    const SHOWN: usize = 4;
     let Ok(v) = serde_json::from_str::<Value>(detail) else {
-        return plain(detail, 200);
+        return sentences(detail, WHY_MAX);
     };
-    let finding = v["findings"]
+    let all: Vec<&Value> = v["findings"].as_array().into_iter().flatten().collect();
+    let mut found: Vec<&str> = all
+        .iter()
+        .filter(|f| f["severity"] != "nit")
+        .filter_map(|f| f["problem"].as_str())
+        .collect();
+    let failed: Vec<&str> = v["criteria"]
         .as_array()
-        .and_then(|f| f.iter().find(|x| x["severity"] != "nit").or(f.first()))
-        .and_then(|f| f["problem"].as_str())
-        .map(String::from);
-    let failed = v["criteria"]
-        .as_array()
-        .and_then(|c| {
-            c.iter().find(|x| {
-                !x["result"]
-                    .as_str()
-                    .is_some_and(|r| r.eq_ignore_ascii_case("PASS"))
-            })
+        .into_iter()
+        .flatten()
+        .filter(|x| {
+            !x["result"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case("PASS"))
         })
-        .map(|c| format!("requirement {} failed", c["req"].as_str().unwrap_or("?")));
-    plain(
-        &finding
-            .or(failed)
-            .unwrap_or_else(|| "the review failed; the ledger has it".into()),
-        200,
-    )
+        .map(|c| c["req"].as_str().unwrap_or("?"))
+        .collect();
+    if found.is_empty() && failed.is_empty() {
+        found.extend(all.first().and_then(|f| f["problem"].as_str()));
+    }
+    let mut parts = vec![];
+    match failed.as_slice() {
+        [] => {}
+        [one] => parts.push(format!("requirement {one} failed")),
+        many => parts.push(format!("requirements {} failed", id_list(many))),
+    }
+    let whole = |p: &str| {
+        let mut p = sentences(p, WHY_MAX);
+        if !p.ends_with(['.', '…', '!', '?']) {
+            p.push('.');
+        }
+        p
+    };
+    match found.as_slice() {
+        [] => {}
+        [one] => parts.push(whole(one)),
+        many => {
+            let mut list: Vec<String> = many
+                .iter()
+                .take(SHOWN)
+                .enumerate()
+                .map(|(i, p)| format!("({}) {}", i + 1, whole(p)))
+                .collect();
+            if many.len() > SHOWN {
+                list.push(format!("And {} more in the ledger.", many.len() - SHOWN));
+            }
+            parts.push(format!("{} findings: {}", many.len(), list.join(" ")));
+        }
+    }
+    if parts.is_empty() {
+        return "the review failed; the ledger has it".into();
+    }
+    parts.join("; ")
 }
 
 /// The sign-off question. The first one carries what is signed, as the approval question carries
@@ -1378,8 +1680,12 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
             actions.push(worker_action(st, plan, &id, None));
         }
     }
+    // The rows this call wrote count from here on: a task returned just now is a retry, and the
+    // question about a stuck task quotes the review that made it stuck, not the one before.
+    let led = ctx.ledger();
     for id in ready_batch(plan, st) {
-        let retry = st.tasks[&id].returns > 0;
+        // After a human Retry the counter is 0 and the attempt is still a retry.
+        let retry = st.tasks[&id].returns > 0 || !failures(&led, &id).is_empty();
         let seq = ctx.record(&st.slug, "task-start", "pass", "", json!({"task": id}));
         let s = st.tasks.get_mut(&id).unwrap();
         s.status = "in_progress".into();
@@ -1424,7 +1730,11 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
             let what = if s.status == "blocked" {
                 "is blocked".to_string()
             } else {
-                format!("was returned {}", n(s.returns as usize, "time"))
+                // Every return the ledger has: a Retry starts the cap's counter again, not this.
+                format!(
+                    "was returned {}",
+                    n(returns_total(&led, id).max(s.returns as usize), "time")
+                )
             };
             if why.is_empty() {
                 format!("- {id} {what}.")
@@ -1610,16 +1920,30 @@ fn signoff_brief(ctx: &Ctx, st: &State) -> String {
         count(st, "passed").len(),
         n(st.tasks.len(), "task")
     );
+    // Counted from the ledger: the state's counter starts again at a Retry and at a new approval.
     let returned: Vec<String> = st
         .tasks
-        .iter()
-        .filter(|(_, t)| t.returns > 0)
-        .map(|(id, t)| format!("{id} returned {}", n(t.returns as usize, "time")))
+        .keys()
+        .map(|id| (id, returns_total(&led, id)))
+        .filter(|(_, count)| *count > 0)
+        .map(|(id, count)| format!("{id} returned {}", n(count, "time")))
         .collect();
     if !returned.is_empty() {
         s += &format!(" ({})", returned.join(", "));
     }
     s.push('.');
+    let (replans, changed) = replan_history(&led);
+    if replans > 0 {
+        s += &format!(
+            " The plan was changed {} after its first approval{}.",
+            n(replans, "time"),
+            match changed.as_slice() {
+                [] => String::new(),
+                [one] => format!(" (your change {one})"),
+                many => format!(" (your changes {})", id_list(many)),
+            }
+        );
+    }
     if let Some(v) = st
         .verify_seq
         .and_then(|seq| led.iter().find(|r| r["seq"].as_u64() == Some(seq)))
@@ -1686,8 +2010,23 @@ fn signoff_brief(ctx: &Ctx, st: &State) -> String {
     s + &format!("\nLedger: {}.", ctx.rel(&ctx.ledger_path()))
 }
 
+/// How often the human withdrew an approval, and the changes they asked for after the first time.
+fn replan_history(led: &[Value]) -> (usize, Vec<&str>) {
+    let rows: Vec<&Value> = led.iter().filter(|r| r["gate"] == "replan").collect();
+    let Some(first) = rows.first().and_then(|r| r["seq"].as_u64()) else {
+        return (0, vec![]);
+    };
+    let changed = led
+        .iter()
+        .filter(|r| r["gate"] == "change" && r["seq"].as_u64().unwrap_or(0) > first)
+        .filter_map(|r| r["question"].as_str())
+        .collect();
+    (rows.len(), changed)
+}
+
 fn report(ctx: &Ctx, st: &State) -> Value {
     let led = ctx.ledger();
+    let (replans, changed) = replan_history(&led);
     let reviews: Vec<Value> = led
         .iter()
         .filter(|r| r["gate"] == "review")
@@ -1726,14 +2065,21 @@ fn report(ctx: &Ctx, st: &State) -> Value {
             parts.join(" and ")
         )
     };
-    json!({
+    let mut v = json!({
         "title": st.title, "abandoned": st.abandoned,
-        "tasks": st.tasks.iter().map(|(k, s)| json!({"id": k, "status": s.status, "returns": s.returns})).collect::<Vec<_>>(),
+        // Returns as the ledger counts them: the state's counter starts again at a Retry and at
+        // a new approval, and would understate the run.
+        "tasks": st.tasks.iter().map(|(k, s)| json!({"id": k, "status": s.status, "returns": returns_total(&led, k)})).collect::<Vec<_>>(),
         "reviews": reviews, "findings": open_findings(&led, st), "signoffs": st.signoffs,
         "files": files, "deleted": deleted, "commit": commit,
         "ledger": ctx.rel(&ctx.ledger_path()),
         "diagram": ctx.rel(&ctx.work(st).join("plan.drawio")),
-    })
+    });
+    if replans > 0 {
+        v["replans"] = json!(replans);
+        v["changes"] = json!(changed);
+    }
+    v
 }
 
 // ------------------------------------------------------------------ plan-phase commands
@@ -1769,19 +2115,20 @@ fn record_plan_answers(ctx: &Ctx, st: &mut State, ev: &Value) -> (bool, Option<S
             .iter()
             .find(|o| o.label == given)
             .map_or(given, |o| o.answer.clone());
-        st.answers.insert(
-            q.id.clone(),
-            Answer {
-                text: text.clone(),
-                question: q.text.clone(),
-            },
-        );
-        ctx.record(
+        let seq = ctx.record(
             &st.slug,
             "human",
             "pass",
             &text,
             json!({"question": q.id, "kind": "answer"}),
+        );
+        st.answers.insert(
+            q.id.clone(),
+            Answer {
+                text: text.clone(),
+                question: q.text.clone(),
+                seq,
+            },
         );
         changed = true;
     }
@@ -1842,11 +2189,13 @@ fn add_change(ctx: &Ctx, st: &mut State, text: &str) -> String {
         "C{}",
         st.answers.keys().filter(|k| k.starts_with('C')).count() + 1
     );
+    let seq = ctx.record(&st.slug, "change", "pass", text, json!({"question": id}));
     st.answers.insert(
         id.clone(),
         Answer {
             text: text.to_string(),
             question: "Change the human asked for before approval".into(),
+            seq,
         },
     );
     st.revise = true;
@@ -1855,7 +2204,6 @@ fn add_change(ctx: &Ctx, st: &mut State, text: &str) -> String {
     // The questions this change raises are counted from 1.
     st.round_base = answered_questions(st);
     st.round_after = Some("change".into());
-    ctx.record(&st.slug, "change", "pass", text, json!({"question": id}));
     id
 }
 
@@ -1944,6 +2292,9 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
             )
         };
     }
+    // After a replan the question says what the new plan removes, adds and builds again: the
+    // requirements that cite a change do not show what the change took away.
+    s += &replan_note(st, plan);
     for t in plan.tasks.iter().take(TASKS) {
         let mut files = t
             .files
@@ -2042,7 +2393,7 @@ pub fn cmd_diagram(ctx: &Ctx, args: &[String]) -> Res<Value> {
 /// A blocking problem: the human picks replan or abandon.
 fn stop_ask(st: &mut State, why: &str) -> Value {
     // The reason is in the question: the human must see it, whatever the session printed first.
-    let mut question = plain(why, 400);
+    let mut question = sentences(why, 1400);
     if !question.ends_with(['.', '…', '!', '?']) {
         question.push('.');
     }
@@ -2118,6 +2469,27 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<()> {
             st.round_after = None;
             st.briefed = false;
             ctx.record(&st.slug, "replan", "pass", "approval withdrawn", json!({}));
+            // Nothing runs while the plan changes: a task the replan interrupted is pending
+            // again, and the ledger closes its task-start row.
+            for (id, t) in st.tasks.iter_mut() {
+                if t.status == "in_progress" {
+                    t.status = "pending".into();
+                    t.start = None;
+                    t.dispatched = false;
+                    ctx.record(
+                        &st.slug,
+                        "task-reset",
+                        "pass",
+                        "the approval was withdrawn while the task ran",
+                        json!({"task": id, "why": "replan"}),
+                    );
+                }
+            }
+            // The loop that asked goes on in the plan stage: see `cmd_next`.
+            if st.stage.as_deref() == Some("build") {
+                st.stage = Some("plan".into());
+                st.replanned = true;
+            }
             release_rules(ctx, st);
         }
         (_, "Abandon") => abandon(ctx, st),
@@ -2319,19 +2691,46 @@ fn approve_plan(ctx: &Ctx, st: &mut State) -> Res<()> {
         tier: plan.tier(),
         head: ctx.head(),
     });
+    // After a replan: a passed task the new plan leaves as it was stays passed. Every other pass
+    // is discarded, and the ledger says so.
+    let kept = kept_tasks(st, &plan);
+    let old = std::mem::take(&mut st.tasks);
+    for (id, was) in &old {
+        if was.status == "passed" && !kept.contains(id) {
+            let why = if plan.task(id).is_none() {
+                "the new plan has no such task"
+            } else if st.baseline.as_ref().and_then(|b| b.tasks.get(id))
+                == plan.task(id).map(|t| task_print(&plan, t)).as_ref()
+            {
+                "a task it builds on changed in the new plan"
+            } else {
+                "the new plan changes the task"
+            };
+            ctx.record(
+                &st.slug,
+                "task-reset",
+                "pass",
+                why,
+                json!({"task": id, "why": "replan"}),
+            );
+        }
+    }
     st.tasks = plan
         .tasks
         .iter()
         .map(|t| {
-            (
-                t.id.clone(),
-                TaskState {
+            let state = match old.get(&t.id) {
+                Some(was) if kept.contains(&t.id) => was.clone(),
+                _ => TaskState {
                     status: "pending".into(),
                     ..Default::default()
                 },
-            )
+            };
+            (t.id.clone(), state)
         })
         .collect();
+    st.baseline = Some(baseline_of(&plan));
+    st.replanned = false;
     st.phase = "building".into();
     st.verify_seq = None;
     st.verify_escalated = false;
@@ -2343,7 +2742,7 @@ fn approve_plan(ctx: &Ctx, st: &mut State) -> Res<()> {
         "approve",
         "pass",
         &format!("tier {}", plan.tier()),
-        json!({"hash": st.approved.as_ref().map(|a| &a.plan)}),
+        json!({"hash": st.approved.as_ref().map(|a| &a.plan), "kept": kept}),
     );
     install_rules(ctx, st, &plan);
     Ok(())
@@ -2372,7 +2771,7 @@ pub fn cmd_resume(ctx: &Ctx, _args: &[String]) -> Res<Value> {
 const CONFIRM: [(&str, &str, &str, &str); 2] = [
     (
         "replan",
-        "Withdraw the approval and change the plan?",
+        "Withdraw the approval and change the plan? A passed task that the new plan leaves as it is stays passed; a task the plan changes is built again.",
         "Replan",
         "Withdraw approval",
     ),
@@ -2599,10 +2998,20 @@ pub fn cmd_status(ctx: &Ctx, _args: &[String]) -> Res<Value> {
             let (errors, open, _) = plan::triage(&p, &st.answers);
             errors.is_empty().then_some((p.tasks.len(), open.len()))
         });
+    // `returns` is what the ledger counts over the whole feature, as in the sign-off brief and
+    // the final report.
+    let led = ctx.ledger();
+    let mut tasks = json!(st.tasks);
+    for id in st.tasks.keys() {
+        let total = returns_total(&led, id);
+        if total > 0 {
+            tasks[id]["returns"] = json!(total);
+        }
+    }
     Ok(
         json!({"ok": true, "active": st.phase != "done", "message": status_message(&st, done, tampered.as_deref(), draft),
               "slug": st.slug, "title": st.title, "phase": st.phase,
-              "tasks": st.tasks, "done": done, "total": st.tasks.len(), "signoffs": st.signoffs,
+              "tasks": tasks, "done": done, "total": st.tasks.len(), "signoffs": st.signoffs,
               "planned_tasks": draft.map(|d| d.0), "open_questions": draft.map(|d| d.1),
               "tampered": tampered, "actionable": actionable(ctx, &st)}),
     )

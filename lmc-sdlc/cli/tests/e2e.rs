@@ -3281,3 +3281,346 @@ fn the_handoff_names_the_feature_by_its_title() {
         "The plan for Add greeting is approved. Run /lmc-sdlc:run to build it until done."
     );
 }
+
+/// A reviewer's FAIL for `task` with these findings.
+fn fail_review(r: &Repo, task: &str, findings: Value) {
+    let msg = json!({"task": task, "verdict": "FAIL", "passed": [], "criteria": [],
+                     "findings": findings, "reopen": []});
+    r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:reviewer", "last_assistant_message": msg.to_string()}),
+    );
+}
+
+/// I6-02, I6-03: the question about a stuck task quotes the review that made it stuck, with
+/// every finding that failed it, each whole. I6-04, I6-08: after the human's Retry the attempt
+/// is still a retry, and the count of returns is the ledger's. I6-05: a reviewer is shown what
+/// the earlier rounds returned.
+#[test]
+fn the_stuck_question_quotes_every_finding_of_the_last_review() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    let long = "save() truncates the file before it serialises, so a name that cannot be encoded leaves an empty \
+                file behind and every stored item is lost, which breaks the rule that a failed write must leave \
+                the list as it was before the command ran.";
+    let second = "A deeply nested file makes load() raise RecursionError instead of the plain error message.";
+    assert!(long.len() > 200 && long.len() <= 300);
+    let rounds = [
+        json!([{"severity": "important", "problem": "first round problem.", "path": "greet.sh", "line": 1}]),
+        json!([{"severity": "important", "problem": "second round problem.", "path": "greet.sh", "line": 1}]),
+        json!([{"severity": "nit", "problem": "The helper name is vague."},
+               {"severity": "important", "problem": long, "path": "greet.sh", "line": 1},
+               {"severity": "important", "problem": second, "path": "greet.sh", "line": 2}]),
+    ];
+    let mut v = json!(null);
+    for (i, findings) in rounds.iter().enumerate() {
+        r.lmc(&["task", "check", "T1"]);
+        r.lmc(&["next"]);
+        let file: Value = serde_json::from_str(&work_file(&r, "review/T1.json")).unwrap();
+        let earlier = file["earlier_findings"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(earlier.len(), i, "round {i}: {file}");
+        if i == 2 {
+            assert_eq!(earlier[0]["round"], 1, "{file}");
+            assert_eq!(earlier[0]["problem"], "first round problem.");
+            assert_eq!(earlier[1]["problem"], "second round problem.");
+        }
+        fail_review(&r, "T1", findings.clone());
+        v = r.lmc(&["next"]);
+    }
+    let q = question(&v);
+    assert!(
+        q.contains(&format!(
+            "- T1 was returned 3 times: 2 findings: (1) {long} (2) {second}\n"
+        )),
+        "{q}"
+    );
+    assert!(!q.contains("second round problem"), "the round before: {q}");
+    assert!(!q.contains('…'), "{q}");
+
+    r.answer(&v, "Retry");
+    let v = r.lmc(&["next"]);
+    assert!(prompt(&v).contains("This is a retry"), "{v}");
+    let shown = r.lmc(&["task", "show", "T1"]);
+    assert!(
+        shown["last_failure"]
+            .as_str()
+            .unwrap()
+            .contains("RecursionError"),
+        "{shown}"
+    );
+    let st = r.lmc(&["status"]);
+    assert_eq!(st["tasks"]["T1"]["returns"], 3, "the ledger's count: {st}");
+}
+
+/// The plan after the change of `a_replan_keeps_…`: R2 is gone, R3 is new, T1 is as it was, T2
+/// asks for something else and T3 is new.
+fn replanned() -> Value {
+    json!({"tier": 1,
+    "requirements": [{"id": "R1", "text": "greet prints hello"},
+                     {"id": "R3", "text": "greet prints goodbye", "spec": "Change request C1"}],
+    "tasks": [
+        {"id": "T1", "title": "write greet", "req": ["R1"], "files": ["greet.sh"], "check": "test -f greet.sh"},
+        {"id": "T2", "title": "say goodbye", "req": ["R3"], "files": ["greet.sh"], "depends_on": ["T1"],
+         "check": "sh greet.sh | grep -q goodbye"},
+        {"id": "T3", "title": "document it", "req": ["R3"], "files": ["README.md"], "depends_on": ["T2"],
+         "check": "test -f README.md"}
+    ]})
+}
+
+/// I6-01, I6-04, I6-06, I6-08, I6-09, I6-10: a replan in the middle of the build. The task that
+/// ran is pending again; the build loop goes on in the plan stage instead of ending in a
+/// refusal; the approval question says what the new plan removed and added; the passed task the
+/// plan left alone stays passed and gets no stale failure; the sign-off brief and the report
+/// count what the ledger has and name the replan.
+#[test]
+fn a_replan_keeps_the_passed_task_the_new_plan_leaves_alone() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({"tier": 1}));
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert!(is_decision(&v), "{v}");
+    r.answer(&v, "Approve");
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next", "--stage", "build"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    fail_review(
+        &r,
+        "T1",
+        json!([{"severity": "important", "problem": "an old failure.", "path": "greet.sh", "line": 1}]),
+    );
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    assert!(prompt(&v).starts_with("Task T2 "), "{v}");
+
+    // The human stops the build and replans while T2 runs.
+    let c = r.lmc(&["replan"]);
+    assert!(
+        question(&c).contains("A passed task that the new plan leaves as it is stays passed"),
+        "{c}"
+    );
+    r.answer(&c, "Replan");
+    let st = r.lmc(&["status"]);
+    assert_eq!(st["phase"], "planning");
+    assert_eq!(st["tasks"]["T2"]["status"], "pending", "{st}");
+    assert!(
+        ledger(&r)
+            .iter()
+            .any(|l| l["gate"] == "task-reset" && l["task"] == "T2" && l["why"] == "replan"),
+        "the interrupted task-start is closed"
+    );
+
+    // The loop that asked calls the build stage, as the replan verdict told it to.
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(v["ok"], true, "{v}");
+    let pause = action(&v, "wait_human");
+    assert!(
+        pause["message"]
+            .as_str()
+            .unwrap()
+            .contains("Say what to change"),
+        "{v}"
+    );
+    assert!(
+        pause["commands"][0]
+            .as_str()
+            .unwrap()
+            .contains("lmc change"),
+        "{v}"
+    );
+    // Only once: /lmc-sdlc:run before approval is refused as before.
+    assert_eq!(r.lmc(&["next", "--stage", "build"])["ok"], false);
+    let ch = r.lmc(&["change", "drop the exit code rule and print goodbye too"]);
+    assert_eq!(
+        ch["after"], "run `.checkpoint/lmc next --stage plan`",
+        "{ch}"
+    );
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:planner", "{v}");
+    r.plan(replanned());
+    let v = r.to_ready();
+    let q = question(&v);
+    assert!(
+        q.contains(
+            "Against the plan you approved before: removed R2 ('greet exits 0'); added R3; new task T3; \
+             changed task T2. T1 stays passed."
+        ),
+        "{q}"
+    );
+    r.answer(&v, "Approve");
+    let st = r.lmc(&["status"]);
+    assert_eq!(st["tasks"]["T1"]["status"], "passed", "{st}");
+    assert_eq!(st["tasks"]["T2"]["status"], "pending", "{st}");
+    let approve = ledger(&r)
+        .into_iter()
+        .rev()
+        .find(|l| l["gate"] == "approve")
+        .unwrap();
+    assert_eq!(approve["kept"], json!(["T1"]), "{approve}");
+    assert!(!ledger(&r)
+        .iter()
+        .any(|l| l["gate"] == "task-reset" && l["task"] == "T1"));
+
+    assert_eq!(kinds(&r.lmc(&["next", "--stage", "plan"])), ["handoff"]);
+    r.write("greet.sh", "echo hello\necho goodbye\n");
+    r.write("README.md", "greet\n");
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(kinds(&v), ["agent"], "T1 is not built again: {v}");
+    assert!(prompt(&v).starts_with("Task T2 "), "{v}");
+    assert!(!prompt(&v).contains("This is a retry"), "{v}");
+    // I6-04: the failure from before T1 passed is not the failure of any attempt now.
+    assert_eq!(r.lmc(&["task", "show", "T1"])["last_failure"], Value::Null);
+
+    for t in ["T2", "T3"] {
+        assert_eq!(r.lmc(&["task", "check", t])["ok"], true);
+        r.lmc(&["next"]);
+        r.review(t, "PASS", &[]);
+        r.lmc(&["next"]);
+    }
+    assert_eq!(r.lmc(&["verify"])["ok"], true);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    assert!(
+        q.contains("3 of 3 tasks passed (T1 returned 1 time)."),
+        "{q}"
+    );
+    assert!(
+        q.contains("The plan was changed 1 time after its first approval (your change C1)."),
+        "{q}"
+    );
+    r.answer(&v, "Dana Okafor");
+    let v = r.lmc(&["next"]);
+    let report = &action(&v, "done")["report"];
+    assert_eq!(
+        report["tasks"][0],
+        json!({"id": "T1", "status": "passed", "returns": 1})
+    );
+    assert_eq!(report["replans"], 1, "{report}");
+    assert_eq!(report["changes"], json!(["C1"]));
+}
+
+/// I6-01: a passed task the new plan changes is built again, the approval question says so, and
+/// the ledger records that the pass was discarded.
+#[test]
+fn a_replan_resets_a_passed_task_the_new_plan_changes() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    let c = r.lmc(&["replan"]);
+    r.answer(&c, "Replan");
+    r.lmc(&["change", "greet must be a file with content"]);
+    r.lmc(&["next"]);
+    r.plan(json!({"tasks": [
+        {"id": "T1", "title": "write greet", "req": ["R1"], "files": ["greet.sh"], "check": "test -s greet.sh"},
+        {"id": "T2", "title": "check output", "req": ["R2"], "files": ["greet.sh"], "depends_on": ["T1"],
+         "check": "sh greet.sh | grep -q hello"}
+    ]}));
+    let v = r.to_ready();
+    let q = question(&v);
+    assert!(
+        q.contains("Against the plan you approved before: changed task T1. T1 passed before and is built again."),
+        "{q}"
+    );
+    r.answer(&v, "Approve");
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["status"], "pending");
+    let reset: Vec<Value> = ledger(&r)
+        .into_iter()
+        .filter(|l| l["gate"] == "task-reset" && l["task"] == "T1")
+        .collect();
+    assert_eq!(reset.len(), 1, "{reset:?}");
+    assert_eq!(reset[0]["detail"], "the new plan changes the task");
+    assert!(prompt(&r.lmc(&["next"])).starts_with("Task T1 "));
+}
+
+/// I6-15: a plan.json that does not parse is a failed plan-check in the ledger.
+#[test]
+fn a_plan_that_does_not_parse_is_a_failed_plan_check() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.write(
+        "lmc/add-greeting/plan.json",
+        "{\"title\": \"Add greeting\", \"tasks\": [",
+    );
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:planner", "{v}");
+    let rows: Vec<Value> = ledger(&r)
+        .into_iter()
+        .filter(|l| l["gate"] == "plan-check")
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["result"], "fail");
+    assert!(!rows[0]["detail"].as_str().unwrap().is_empty());
+}
+
+/// I6-11: answers are in time order, so a change that supersedes an earlier answer comes after
+/// it: in plan.md, and by `seq` in the task file the workers and reviewers read.
+#[test]
+fn answers_are_in_time_order_with_the_change_last() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({"questions": [{"id": "Q1", "text": "Which shell?", "options": ["sh", "bash"]}]}));
+    let v = r.to_ready();
+    r.answer_all(&v, |_| "sh".to_string());
+    r.lmc(&["next"]);
+    r.plan(json!({}));
+    let v = r.to_ready();
+    r.answer(&v, "use bash after all");
+    r.lmc(&["next"]);
+    r.plan(json!({}));
+    let v = r.to_ready();
+    let md = work_file(&r, "plan.md");
+    let (q1, c1) = (md.find("**Q1**").unwrap(), md.find("**C1**").unwrap());
+    assert!(q1 < c1, "{md}");
+    r.answer(&v, "Approve");
+    r.lmc(&["next"]);
+    let task = r.lmc(&["task", "show", "T1"]);
+    let seq = |id: &str| task["answers"][id]["seq"].as_u64().unwrap();
+    assert!(seq("Q1") > 0 && seq("C1") > seq("Q1"), "{task}");
+    for f in ["reviewer.md", "worker.md"] {
+        assert!(
+            agent_file(f).contains("the one with the higher `seq`"),
+            "{f}"
+        );
+    }
+}
+
+/// I6-05, I6-07, I6-12, I6-13: what the prompts say.
+#[test]
+fn the_prompts_set_a_bar_for_findings_questions_and_ids() {
+    let rev = agent_file("reviewer.md");
+    assert!(rev.contains("`earlier_findings`"), "{rev}");
+    assert!(
+        rev.contains("that no requirement, spec rule or answer names"),
+        "{rev}"
+    );
+    let planner = agent_file("planner.md");
+    assert!(
+        planner.contains("only what changes behaviour the human can observe"),
+        "{planner}"
+    );
+    assert!(
+        planner.contains("above the spec's highest number"),
+        "{planner}"
+    );
+    let run = plugin_file("commands/run.md");
+    assert!(
+        run.contains("asks to change the plan during the build"),
+        "{run}"
+    );
+    assert!(run.contains("| `handoff` |"), "{run}");
+}
