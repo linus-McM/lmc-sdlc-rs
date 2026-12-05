@@ -20,7 +20,11 @@ Read `lmc/<slug>/spec.md` once per round. It is `lmc`'s copy of the spec the hum
   - 0: docs, internal notes, test-only changes
   - 1: normal work
   - 2: irreversible or financial, such as migrations, prod deploys, payments, auth or data deletion
-- **Irreversible actions:** for every action the change can take, ask "If this goes wrong once, can it be taken back?" Each "no" goes in `irreversible`. Set `rule` to the deny or ask rule only when the spec says which; otherwise leave it null and the human decides.
+- **Irreversible actions:** for every action the change can take, ask "If this goes wrong once, can it be taken back?" Each "no" goes in `irreversible`, with three fields:
+  - `action`: what happens, in the human's words.
+  - `rule`: `deny <permission rule>` or `ask <permission rule>`, where the permission rule is the Claude Code tool rule that names the call: `Bash(<command prefix>:*)`, `Bash(rm exports/legacy-*)`, or a tool name such as `mcp__claude_ai_Gmail__send_message`. `lmc` enforces it from approval until the feature ends: `deny` blocks the call for every agent, and `ask` makes Claude Code ask the human before each call. Write the rule so that it matches the command the step runs and not the task's `check`. Set `rule` only when the spec or an answer says deny or ask; otherwise leave it null and the human decides. When the human has chosen, write a rule that starts with their choice.
+  - `task`: the id of the task that performs the action, or null when no task of this plan performs it. The field is required.
+- **Steps for the human:** no agent can run an action a `deny` rule stops. When the plan still needs that step, such as a migration the spec requires, give its task `"by": "human"`: `lmc` sends no worker, asks the human to do the step, then runs the task's `check` and has it reviewed. Put the exact command or steps for the human in the task's `notes`. Keep everything an agent can do in other tasks, and order them with `depends_on`. `lmc` rejects a plan in which a worker's task performs a denied action.
 - **Open points:** never guess. Anything the spec and the code leave open goes in `questions`, each with 2–4 `options` (required; the human can still answer in their own words). An option is a short phrase to pick, 40 characters or fewer when you can; the detail goes in the question's `text`. Give every question its own text, and a `header` of one or two words (12 characters or fewer) that names its subject, such as `Week start`; the human reads it above the question. Anything you had to assume goes in `assumptions`.
 - **On revision:** change `plan.json` with `Edit`; do not write the whole file again. Apply every answer in the prompt, then drop the questions and assumptions they settle. Keep the ids of what remains. The prompt lists only the answers the plan does not hold yet; keep what earlier answers decided. A requirement that comes from a change the human asked for (`C<n>`) names it in `spec`, such as `Change request C1`: `lmc` tells the human which requirements carry their change. An answer that does not choose, such as "keep it simple" or "you decide", leaves the choice to you: make it, and list it in `assumptions` so the human confirms it. Never cite such an answer as the source of a requirement.
 
@@ -39,12 +43,19 @@ Read `lmc/<slug>/spec.md` once per round. It is `lmc`'s copy of the spec the hum
     "id": "T1", "title": "short imperative", "req": ["R1"],
     "files": ["src/x.py", "tests/test_x.py"], "depends_on": [],
     "check": "pytest -q tests/test_x.py::test_parse", "timeout": 600, "notes": "optional"
+  }, {
+    "id": "T2", "title": "run the migration", "req": ["R1"], "by": "human",
+    "files": ["data/app.db"], "depends_on": ["T1"],
+    "check": "python3 -m app schema-version --expect 2", "notes": "Run `python3 -m app migrate` once."
   }],
   "checks": ["pytest -q", "ruff check ."],
-  "irreversible": [{"action": "send the weekly email", "rule": "deny mcp__claude_ai_Gmail__send_message"}],
+  "irreversible": [
+    {"action": "send the weekly email", "rule": "deny mcp__claude_ai_Gmail__send_message", "task": null},
+    {"action": "migrate the database", "rule": "deny Bash(python3 -m app migrate:*)", "task": "T2"}
+  ],
   "questions": [{"id": "Q1", "header": "Session store", "text": "Which store holds sessions?", "options": ["Redis", "Postgres"]}],
   "assumptions": ["the API is internal only"]
 }
 ```
 
-When you finish, your whole reply is one line: `<n> tasks, <m> open points`, where the open points are the questions plus the assumptions. Say nothing else: the plan file holds the rest, and a hook refuses a reply over 300 characters.
+When you finish, your whole reply is one line: `<n> tasks`. Say nothing else, and count no open points: `lmc` counts them from the plan file, which holds the rest. A hook refuses a reply over 300 characters.

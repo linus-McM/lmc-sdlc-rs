@@ -145,10 +145,40 @@ pub struct State {
     /// starts at init and at every change the human asks for). The pop-up count starts after it.
     #[serde(default)]
     pub round_base: usize,
+    /// What started the current round of questions: `change` (the human asked for one) or
+    /// `answers` (the planner revised the plan for the answers and raised new points).
+    #[serde(default)]
+    pub round_after: Option<String>,
+    /// The deny and ask rules of the approved plan's irreversible actions. The PreToolUse hook
+    /// enforces them from approval until the feature ends.
+    #[serde(default)]
+    pub rules: Vec<ActiveRule>,
+    /// The human has answered a sign-off question of this review, so they have seen the full
+    /// brief: a later sign-off question points at it instead of carrying it again.
+    #[serde(default)]
+    pub briefed: bool,
+    /// The name of a signer lmc refused because that person had signed already. The next sign-off
+    /// question says so.
+    #[serde(default)]
+    pub refused: Option<String>,
     /// The open, unanswered decision while `lmc next` runs: if the state machine asks the same
     /// kind again, it keeps this id, so a repeated `lmc next` re-issues the same question.
     #[serde(skip)]
     pub reask: Option<Pending>,
+}
+
+/// One irreversible action of the approved plan and the rule the human or the spec set for it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct ActiveRule {
+    /// `deny <Tool(specifier)>` or `ask <Tool(specifier)>`, as plan.json holds it.
+    pub rule: String,
+    pub action: String,
+    /// The task that performs the action, when the plan has one.
+    #[serde(default)]
+    pub task: Option<String>,
+    /// lmc added the rule to `.claude/settings.json` and removes it when the feature ends.
+    #[serde(default)]
+    pub installed: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

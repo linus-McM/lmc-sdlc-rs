@@ -120,44 +120,134 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
         }
         return Ok(0);
     }
+    let root = ctx.root.display().to_string();
     if tool == "Bash" {
-        let cmd = ti["command"].as_str().unwrap_or("");
-        let root = ctx.root.display().to_string();
-        if let Some(r) = bash_refusal(cmd, &root) {
+        if let Some(r) = bash_refusal(ti["command"].as_str().unwrap_or(""), &root) {
             return Ok(deny(&r));
         }
+    }
+    let rule = irreversible_rule(ctx, &st, tool, ti, &root);
+    if let Some((true, out)) = rule {
+        return Ok(emit(out));
+    }
+    // An `ask` rule hands the call to the human; the edit gates below still judge it.
+    let pass = |rule: Option<(bool, Value)>| rule.map_or(0, |(_, out)| emit(out));
+    if tool.starts_with("mcp__") {
+        return Ok(pass(rule)); // a connector call is judged by the rules above only
+    }
+    if tool == "Bash" {
+        let cmd = ti["command"].as_str().unwrap_or("");
         // A shell command names no file, so the edit gates cannot judge it before it runs. They
         // judge it afterwards: the tree as it is now is kept, and `post-bash` compares.
         if edits_are_gated(&st) && !lmc_only(cmd, &root) {
             save_tree(ctx, ev);
         }
-        return Ok(0);
+        return Ok(pass(rule));
     }
-    let Some(path) = ti["file_path"].as_str().or(ti["notebook_path"].as_str()) else {
-        return Ok(0);
-    };
-    let Some(r) = rel(ctx, path) else {
-        return Ok(0);
-    };
+    Ok(match edit_refusal(ctx, &st, ti) {
+        Some(reason) => deny(&reason),
+        None => pass(rule),
+    })
+}
+
+/// Why Edit, Write or NotebookEdit may not write the file it names, if it may not.
+fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<String> {
+    let path = ti["file_path"].as_str().or(ti["notebook_path"].as_str())?;
+    let r = rel(ctx, path)?;
     if r == GATE || r.starts_with(&format!("{GATE}/")) {
-        return Ok(deny(".checkpoint/ is gate-owned; only lmc writes there"));
+        return Some(".checkpoint/ is gate-owned; only lmc writes there".into());
     }
     let work = format!("{WORK}/{}/", st.slug);
     if PRE_APPROVAL.contains(&st.phase.as_str()) && !r.starts_with(&format!("{WORK}/")) {
-        return Ok(deny(&format!(
+        return Some(format!(
             "no code edits before the plan is approved (phase {}); write only under {work}",
             st.phase
-        )));
+        ));
     }
     if !PRE_APPROVAL.contains(&st.phase.as_str())
         && st.phase != "done"
         && (r == format!("{work}plan.json") || r == format!("{work}spec.md"))
     {
-        return Ok(deny(
-            "the plan is approved and pinned; ask the human to replan (`.checkpoint/lmc replan`)",
-        ));
+        return Some(
+            "the plan is approved and pinned; ask the human to replan (`.checkpoint/lmc replan`)"
+                .into(),
+        );
     }
-    Ok(0)
+    None
+}
+
+/// The rules of the approved plan's irreversible actions, enforced here from approval until the
+/// feature ends: a `deny` rule refuses the tool call for every agent, an `ask` rule hands it to
+/// the human. A bare `lmc` call is never the action: it runs an approved check, not the step.
+/// Each hit is a `rule` row in the ledger.
+///
+/// Returns whether the call is denied, and the decision to print.
+fn irreversible_rule(
+    ctx: &Ctx,
+    st: &State,
+    tool: &str,
+    ti: &Value,
+    root: &str,
+) -> Option<(bool, Value)> {
+    if st.rules.is_empty() {
+        return None;
+    }
+    let cmd = ti["command"].as_str().unwrap_or("");
+    let plain = FD_DUP.replace_all(cmd, " $1");
+    let mut segments: Vec<&str> = SEGMENT
+        .split(&plain)
+        .map(|s| s.trim_matches(|c: char| c.is_whitespace() || "(){}".contains(c)))
+        .filter(|s| !s.is_empty() && !lmc_call(s, root))
+        .collect();
+    if !lmc_only(cmd, root) {
+        segments.push(cmd.trim());
+    }
+    let mut hits: Vec<(&ActiveRule, bool)> = st
+        .rules
+        .iter()
+        .filter_map(|a| {
+            let rule = crate::plan::Rule::parse(&a.rule).ok()?;
+            rule.stops(tool, &segments)
+                .then_some((a, rule.mode == "deny"))
+        })
+        .collect();
+    hits.sort_by_key(|(_, denied)| !denied); // a deny rule outranks an ask rule
+    let (a, denied) = *hits.first()?;
+    let what: String = if tool == "Bash" { cmd } else { tool }
+        .chars()
+        .take(300)
+        .collect();
+    ctx.record(
+        &st.slug,
+        "rule",
+        if denied { "fail" } else { "ask" },
+        &what,
+        json!({"rule": a.rule, "action": a.action, "task": a.task, "tool": tool}),
+    );
+    let (decision, reason) = if denied {
+        (
+            "deny",
+            format!(
+                "lmc-sdlc: the approved plan denies this irreversible action to every agent: {} (rule `{}`). Do not run \
+                 it another way. A human does this step. If your task cannot finish without it, end with \
+                 `BLOCKED: <id> a human must do this step`.",
+                a.action, a.rule
+            ),
+        )
+    } else {
+        (
+            "ask",
+            format!(
+                "lmc-sdlc: irreversible action: {} (rule `{}`). The approved plan asks you before each call.",
+                a.action, a.rule
+            ),
+        )
+    };
+    Some((
+        denied,
+        json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
+                "permissionDecisionReason": reason}}),
+    ))
 }
 
 fn post_edit(ctx: &Ctx, ev: &Value) -> Res<i32> {
@@ -348,6 +438,19 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
     let role = agent.rsplit(':').next().unwrap_or("");
     let msg = ev["last_assistant_message"].as_str().unwrap_or("");
     if role == "reviewer" {
+        // A finding names a file relative to the project, whatever path the reviewer wrote.
+        let mut msg = msg.to_string();
+        for root in [
+            Some(ctx.root.display().to_string()),
+            ev["cwd"].as_str().map(String::from),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|r| r.len() > 1)
+        {
+            msg = msg.replace(&format!("{}/", root.trim_end_matches('/')), "");
+        }
+        let msg = msg.as_str();
         let Some(v) = json_objects(msg)
             .into_iter()
             .rev()
@@ -421,7 +524,7 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
             &st,
             ev,
             PLANNER_REPLY_MAX,
-            "one line, `<n> tasks, <m> open points`. What the human must know goes in the plan's `questions` or `assumptions`",
+            "one line, `<n> tasks`. What the human must know goes in the plan's `questions` or `assumptions`",
         )
         .unwrap_or(0));
     }
@@ -434,8 +537,8 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
             st,
             ev,
             WORKER_REPLY_MAX,
-            "at most three sentences (what changed, and anything you assumed or could not reach), then the `TASK:` or `BLOCKED:` line. \
-             The ledger already holds the check result",
+            "at most three short sentences, 400 characters or fewer in all (what changed, and anything you assumed or could \
+             not reach), then the `TASK:` or `BLOCKED:` line. The ledger already holds the check result",
         )
     };
     if let Some(m) = BLOCKED_LINE.captures(msg) {

@@ -10,9 +10,9 @@ You receive one task id. Run `.checkpoint/lmc task show <id>` first: it prints t
 1. Write or update the test first when the check is a test. Then make the smallest change that makes it pass.
 2. Edit only the files the task lists, and write them with Edit or Write, never through the shell (`cat >`, `tee`, a script that writes a file). A hook flags any other file, also one a Bash command changed. Revert it, or stop and report.
 3. Run `.checkpoint/lmc task check <id>`, which runs the approved check and records the result. Fix the code, never the check, until it passes.
-4. Never edit `lmc/<slug>/plan.json`, `spec.md` or anything under `.checkpoint/`. Run `.checkpoint/lmc` by that relative path and on its own: no `cd`, no redirect into a file. When a hook denies a command, do what its message says; never look for another way to the same effect.
+4. Never edit `lmc/<slug>/plan.json`, `spec.md` or anything under `.checkpoint/`. Run `.checkpoint/lmc` by that relative path and on its own: no `cd`, no redirect into a file. When a hook denies a command, do what its message says; never look for another way to the same effect. A command the approved plan denies as irreversible is a human's step: end with `BLOCKED: <id> <reason>`.
 5. End your final message with two parts:
-   - at most three sentences: what changed, anything you assumed or could not reach, and any test you changed to make it pass. A hook keeps this text for the task's reviewer and for the workers of the tasks that build on yours. No lists, no headings, no absolute paths, and not the check output: the ledger holds it;
+   - at most three short sentences, 400 characters or fewer in all: what changed, anything you assumed or could not reach, and any test you changed to make it pass. A hook keeps this text for the task's reviewer and for the workers of the tasks that build on yours. No lists, no headings, no absolute paths, and not the check output: the ledger holds it;
    - a last line `TASK: <id>`.
 
    If you cannot finish without a decision from the human, end with `BLOCKED: <id> <reason>` instead.

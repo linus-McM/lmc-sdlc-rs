@@ -11,16 +11,33 @@ pub const DENIES: [&str; 2] = ["Edit(/.checkpoint/**)", "Edit(~/.lmc/**)"];
 
 /// Merge the denies into `<root>/.claude/settings.json`; never clobber a file that does not parse.
 pub fn protect(root: &Path) -> Res<Value> {
-    let path = root.join(".claude").join("settings.json");
-    let mut v: Value = match fs::read_to_string(&path) {
+    let rules: Vec<(&str, String)> = DENIES.iter().map(|d| ("deny", d.to_string())).collect();
+    let added = install(root, &rules)?;
+    let added: Vec<&String> = added.iter().map(|(_, r)| r).collect();
+    Ok(json!({"path": ".claude/settings.json", "added": added}))
+}
+
+fn read(root: &Path) -> Res<Value> {
+    match fs::read_to_string(root.join(".claude").join("settings.json")) {
         Ok(t) if !t.trim().is_empty() => match serde_json::from_str(&t) {
-            Ok(v @ Value::Object(_)) => v,
-            _ => return fail(
-                ".claude/settings.json does not parse as an object; fix it, then rerun `lmc init`",
-            ),
+            Ok(v @ Value::Object(_)) => Ok(v),
+            _ => fail(".claude/settings.json does not parse as an object; fix it by hand"),
         },
-        _ => json!({}),
-    };
+        _ => Ok(json!({})),
+    }
+}
+
+fn write(root: &Path, v: &Value) -> Res<()> {
+    let path = root.join(".claude").join("settings.json");
+    io("create .claude", fs::create_dir_all(path.parent().unwrap()))?;
+    io(
+        "write .claude/settings.json",
+        fs::write(&path, serde_json::to_string_pretty(v).unwrap() + "\n"),
+    )
+}
+
+/// `permissions.<list>` of the settings, created when absent.
+fn list<'a>(v: &'a mut Value, name: &str) -> Res<&'a mut Vec<Value>> {
     let perms = v
         .as_object_mut()
         .unwrap()
@@ -29,23 +46,55 @@ pub fn protect(root: &Path) -> Res<Value> {
     let Some(perms) = perms.as_object_mut() else {
         return fail(".claude/settings.json: `permissions` is not an object; fix it by hand");
     };
-    let deny = perms.entry("deny").or_insert_with(|| json!([]));
-    let Some(deny) = deny.as_array_mut() else {
-        return fail(".claude/settings.json: `permissions.deny` is not a list; fix it by hand");
-    };
+    match perms
+        .entry(name)
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+    {
+        Some(l) => Ok(l),
+        None => fail(format!(
+            ".claude/settings.json: `permissions.{name}` is not a list; fix it by hand"
+        )),
+    }
+}
+
+/// Add each `(deny|ask, permission rule)` to `permissions.deny` or `permissions.ask` of
+/// `<root>/.claude/settings.json`. Returns the ones that were not there before.
+pub fn install(root: &Path, rules: &[(&str, String)]) -> Res<Vec<(String, String)>> {
+    let mut v = read(root)?;
     let mut added = vec![];
-    for d in DENIES {
-        if !deny.iter().any(|x| x == d) {
-            deny.push(json!(d));
-            added.push(d);
+    for (mode, rule) in rules {
+        let l = list(&mut v, mode)?;
+        if !l.iter().any(|x| x == rule) {
+            l.push(json!(rule));
+            added.push((mode.to_string(), rule.clone()));
         }
     }
     if !added.is_empty() {
-        io("create .claude", fs::create_dir_all(path.parent().unwrap()))?;
-        io(
-            "write .claude/settings.json",
-            fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n"),
-        )?;
+        write(root, &v)?;
     }
-    Ok(json!({"path": ".claude/settings.json", "added": added}))
+    Ok(added)
+}
+
+/// Take rules lmc added back out of `<root>/.claude/settings.json`. An empty `ask` list that only
+/// held them goes too. Returns how many rules were removed.
+pub fn remove(root: &Path, rules: &[(&str, String)]) -> Res<usize> {
+    let mut v = read(root)?;
+    let mut removed = 0;
+    for (mode, rule) in rules {
+        let l = list(&mut v, mode)?;
+        let before = l.len();
+        l.retain(|x| x != rule);
+        removed += before - l.len();
+    }
+    if removed > 0 {
+        if let Some(perms) = v["permissions"].as_object_mut() {
+            let empty = |v: &Value| v.as_array().is_some_and(Vec::is_empty);
+            if perms.get("ask").is_some_and(empty) {
+                perms.remove("ask");
+            }
+        }
+        write(root, &v)?;
+    }
+    Ok(removed)
 }
