@@ -1064,10 +1064,57 @@ fn task_json(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Value {
         .iter()
         .filter_map(|d| worker_report(&led, d, None).map(|r| json!({"task": d, "report": r})))
         .collect();
-    json!({"task": t, "tier": plan.tier(), "status": st.tasks.get(id), "requirements": reqs, "constraints": constraints,
+    // The human's decision is a field of its own, said once.
+    let mut status = json!(st.tasks.get(id));
+    let decision = status
+        .as_object_mut()
+        .and_then(|m| m.remove("decision"))
+        .unwrap_or(Value::Null);
+    let mut v = json!({"task": t, "tier": plan.tier(), "status": status, "requirements": reqs, "constraints": constraints,
            "answers": st.answers, "check": check, "report": worker_report(&led, id, start),
            "depends_on_reports": depends_on, "last_failure": failure,
-           "spec": format!("{WORK}/{}/spec.md", st.slug), "cli": CLI})
+           "spec": format!("{WORK}/{}/spec.md", st.slug), "cli": CLI});
+    if !decision.is_null() {
+        v["decision"] = decision;
+    }
+    let keep = work_in_files(&led, plan, id);
+    if !keep.is_empty() {
+        v["keep_work_of"] = json!(keep);
+    }
+    v
+}
+
+/// The tasks whose work can already be in the files of `id` although `id` does not build on
+/// them: each lists one of its files and was started before (the ledger has its `task-start`).
+/// After a replan a passed task is built again on a tree that holds the work of the tasks after
+/// it; nothing is committed, so what its worker removes there is lost.
+fn work_in_files(led: &[Value], plan: &Plan, id: &str) -> Vec<Value> {
+    let Some(t) = plan.task(id) else {
+        return vec![];
+    };
+    let mut before: BTreeSet<&str> = BTreeSet::new();
+    let mut todo: Vec<&str> = t.depends_on.iter().map(String::as_str).collect();
+    while let Some(d) = todo.pop() {
+        if before.insert(d) {
+            todo.extend(
+                plan.task(d)
+                    .into_iter()
+                    .flat_map(|x| x.depends_on.iter().map(String::as_str)),
+            );
+        }
+    }
+    plan.tasks
+        .iter()
+        .filter(|o| o.id != id && !before.contains(o.id.as_str()))
+        .filter(|o| {
+            led.iter()
+                .any(|r| r["gate"] == "task-start" && r["task"] == o.id.as_str())
+        })
+        .filter_map(|o| {
+            let shared: Vec<&String> = o.files.iter().filter(|f| t.files.contains(f)).collect();
+            (!shared.is_empty()).then(|| json!({"task": o.id, "title": o.title, "files": shared}))
+        })
+        .collect()
 }
 
 /// The times `id` came back in its current run of attempts, oldest first: the failed `task-done`
@@ -1203,7 +1250,7 @@ fn final_json(ctx: &Ctx, st: &State, plan: &Plan, files: &[String]) -> Value {
 
 /// The prompt points at the task instead of carrying it: the coordinator reads this prompt and
 /// types it again for the Agent call, so every byte here costs its context twice.
-fn worker_action(st: &State, plan: &Plan, id: &str, note: Option<&str>) -> Value {
+fn worker_action(led: &[Value], st: &State, plan: &Plan, id: &str, note: Option<&str>) -> Value {
     let t = plan.task(id).map(|t| t.title.clone()).unwrap_or_default();
     let mut p = format!(
         "Task {id} of feature `{}`: {t}.\nFirst run `{CLI} task show {id}`: it prints the task as JSON (requirements, files, \
@@ -1215,6 +1262,15 @@ fn worker_action(st: &State, plan: &Plan, id: &str, note: Option<&str>) -> Value
     );
     if let Some(n) = note {
         p += &format!("\n\nThis is a retry: {n}");
+    }
+    let keep = work_in_files(led, plan, id);
+    let ids: Vec<&str> = keep.iter().filter_map(|k| k["task"].as_str()).collect();
+    if !ids.is_empty() {
+        p += &format!(
+            "\n\nYour files already hold the work of {}: keep it, also where your notes say that part comes later \
+             (`keep_work_of` in the task JSON).",
+            id_list(&ids)
+        );
     }
     agent(
         "worker",
@@ -1677,7 +1733,7 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
             bounce(ctx, st, &id, "the worker ended without a passing check");
         } else {
             st.tasks.get_mut(&id).unwrap().dispatched = true;
-            actions.push(worker_action(st, plan, &id, None));
+            actions.push(worker_action(&led, st, plan, &id, None));
         }
     }
     // The rows this call wrote count from here on: a task returned just now is a retry, and the
@@ -1691,10 +1747,21 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
         s.status = "in_progress".into();
         s.start = Some(seq);
         s.dispatched = true;
-        let note = retry.then(|| {
-            "the previous attempt failed; `last_failure` in the task JSON says why".to_string()
-        });
-        actions.push(worker_action(st, plan, &id, note.as_deref()));
+        // What the human decided when the task was stuck goes with the attempt.
+        let note = match (retry, s.decision.is_some()) {
+            (true, false) => {
+                Some("the previous attempt failed; `last_failure` in the task JSON says why")
+            }
+            (true, true) => Some(
+                "the previous attempt failed; `last_failure` in the task JSON says why, and `decision` is what the \
+                 human decided about it: follow it",
+            ),
+            (false, true) => Some(
+                "the task was stuck; `decision` in the task JSON is what the human decided: follow it",
+            ),
+            (false, false) => None,
+        };
+        actions.push(worker_action(&led, st, plan, &id, note));
     }
     write_diagram_quiet(ctx, st, plan);
     if !actions.is_empty() {
@@ -1743,10 +1810,36 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
             }
         })
         .collect();
+    // The human typed their own answer: it is their decision, and they say how lmc uses it.
+    if let Some(text) = st.typed.clone() {
+        let question = format!(
+            "You typed: \"{}\" How should lmc use it?",
+            sentences(&text, TYPED_MAX)
+        );
+        let a = decide::ask(
+            st,
+            "typed",
+            "Your answer",
+            String::new(),
+            &question,
+            &[
+                (
+                    RETRY_WITH,
+                    "Start each stuck task again; its worker and reviewer get your words as your decision",
+                ),
+                (
+                    REPLAN_WITH,
+                    "Withdraw approval; the planner changes the plan as your words say",
+                ),
+                ("Not yet", "Pause; your words are dropped"),
+            ],
+        );
+        return Ok(verdict(st, vec![a]));
+    }
     // The list is in the question: the human must see which tasks are stuck and why, whatever
     // the session printed before it asked.
     let question = format!(
-        "{}:\n{}\nHow should the build continue?",
+        "{}:\n{}\nHow should the build continue? If a task waits for your decision, type it.",
         if stuck.len() == 1 {
             "1 task is stuck".to_string()
         } else {
@@ -1772,6 +1865,12 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
     );
     Ok(verdict(st, vec![a]))
 }
+
+/// The two uses of a typed answer to the question about stuck tasks.
+const RETRY_WITH: &str = "Retry with it";
+const REPLAN_WITH: &str = "Replan with it";
+/// The most of a typed answer its question quotes; lmc keeps and passes on the whole text.
+const TYPED_MAX: usize = 400;
 
 /// A failed review or a worker that stopped without a pass: return the task, escalate at the cap.
 fn bounce(ctx: &Ctx, st: &mut State, id: &str, detail: &str) {
@@ -2036,11 +2135,16 @@ fn report(ctx: &Ctx, st: &State) -> Value {
     // deleted file is named as deleted, not as "changed or new".
     let all = changed_files(ctx, st);
     let deleted = deleted_files(ctx, &all);
-    let files: Vec<String> = all
+    // A file no task lists is not the planned work: a check wrote it (bytecode, a cache), or it
+    // was there before. It is named apart, so the list of the work is the work.
+    let planned: BTreeSet<String> = load_plan(ctx, st)
+        .map(|p| p.tasks.into_iter().flat_map(|t| t.files).collect())
+        .unwrap_or_default();
+    let (files, other): (Vec<String>, Vec<String>) = all
         .iter()
         .filter(|f| !deleted.contains(f))
         .cloned()
-        .collect();
+        .partition(|f| planned.is_empty() || planned.contains(f));
     let are = |count: usize, what: &str| {
         if count == 1 {
             format!("1 file is {what}")
@@ -2060,10 +2164,17 @@ fn report(ctx: &Ctx, st: &State) -> Value {
         if !deleted.is_empty() {
             parts.push(are(deleted.len(), "deleted"));
         }
-        format!(
-            "Nothing is committed: lmc never commits. {}; review and commit them yourself.",
-            parts.join(" and ")
-        )
+        if !other.is_empty() {
+            parts.push(are(
+                other.len(),
+                "in no task's list (`other_files`: for example what a check wrote)",
+            ));
+        }
+        let list = match parts.as_slice() {
+            [a, b, c] => format!("{a}, {b} and {c}"),
+            _ => parts.join(" and "),
+        };
+        format!("Nothing is committed: lmc never commits. {list}; review and commit them yourself.")
     };
     let mut v = json!({
         "title": st.title, "abandoned": st.abandoned,
@@ -2075,6 +2186,9 @@ fn report(ctx: &Ctx, st: &State) -> Value {
         "ledger": ctx.rel(&ctx.ledger_path()),
         "diagram": ctx.rel(&ctx.work(st).join("plan.drawio")),
     });
+    if !other.is_empty() {
+        v["other_files"] = json!(other);
+    }
     if replans > 0 {
         v["replans"] = json!(replans);
         v["changes"] = json!(changed);
@@ -2318,6 +2432,8 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
         s += &format!(" {} {}{whose}: {files}", t.id, t.title);
         if t.check.chars().count() <= BRIEF_CHECK_MAX && !t.check.contains('\n') {
             s += &format!("; check `{}`", t.check);
+        } else {
+            s += "; check in plan.md";
         }
         s.push('.');
     }
@@ -2439,6 +2555,12 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<()> {
         st.briefed = true;
         st.refused = None;
     }
+    // What the human typed about the stuck tasks is used once, by the answer that says how.
+    let typed = if kind == "typed" {
+        st.typed.take()
+    } else {
+        None
+    };
     match (kind, answer) {
         (_, "Not yet") => st.held = true,
         ("approve", "Approve") => approve_plan(ctx, st)?,
@@ -2459,56 +2581,20 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<()> {
             ctx.reseal();
             abandon(ctx, st);
         }
-        (_, "Replan") if !is_pre(st) => {
-            st.phase = "planning".into();
-            st.approved = None;
-            st.revise = true;
-            st.held = true;
-            st.diagram = DiagramState::default();
-            st.round_base = answered_questions(st);
-            st.round_after = None;
-            st.briefed = false;
-            ctx.record(&st.slug, "replan", "pass", "approval withdrawn", json!({}));
-            // Nothing runs while the plan changes: a task the replan interrupted is pending
-            // again, and the ledger closes its task-start row.
-            for (id, t) in st.tasks.iter_mut() {
-                if t.status == "in_progress" {
-                    t.status = "pending".into();
-                    t.start = None;
-                    t.dispatched = false;
-                    ctx.record(
-                        &st.slug,
-                        "task-reset",
-                        "pass",
-                        "the approval was withdrawn while the task ran",
-                        json!({"task": id, "why": "replan"}),
-                    );
-                }
-            }
-            // The loop that asked goes on in the plan stage: see `cmd_next`.
-            if st.stage.as_deref() == Some("build") {
-                st.stage = Some("plan".into());
-                st.replanned = true;
-            }
-            release_rules(ctx, st);
+        (_, "Replan") if !is_pre(st) => withdraw(ctx, st),
+        // The typed words are the change: the planner revises at once, with no pause that asks
+        // for them again.
+        ("typed", REPLAN_WITH) if typed.is_some() && !is_pre(st) => {
+            withdraw(ctx, st);
+            add_change(ctx, st, typed.as_deref().unwrap_or_default());
         }
         (_, "Abandon") => abandon(ctx, st),
-        ("stuck", "Retry") => {
-            for (id, t) in st.tasks.iter_mut() {
-                if t.status == "escalated" || t.status == "blocked" {
-                    *t = TaskState {
-                        status: "pending".into(),
-                        ..Default::default()
-                    };
-                    ctx.record(
-                        &st.slug,
-                        "task-reset",
-                        "pass",
-                        "human retry",
-                        json!({"task": id}),
-                    );
-                }
-            }
+        ("stuck", "Retry") => retry_stuck(ctx, st, None),
+        ("typed", RETRY_WITH) if typed.is_some() => retry_stuck(ctx, st, typed),
+        // Typed text about stuck tasks is the human's decision, not a pause: the next question
+        // asks how lmc uses it.
+        ("stuck" | "typed", text) if st.phase == "building" && !text.is_empty() => {
+            st.typed = Some(text.to_string());
         }
         ("manual", "Done") if st.phase == "building" => {
             // The human did their steps: each one is started now, and `lmc next` runs its check.
@@ -2563,6 +2649,66 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<()> {
         _ => st.held = true, // an answer lmc cannot act on: wait for the human
     }
     Ok(())
+}
+
+/// The human withdraws the approval: the plan can change, and nothing runs until it is approved
+/// again.
+fn withdraw(ctx: &Ctx, st: &mut State) {
+    st.phase = "planning".into();
+    st.approved = None;
+    st.revise = true;
+    st.held = true;
+    st.diagram = DiagramState::default();
+    st.round_base = answered_questions(st);
+    st.round_after = None;
+    st.briefed = false;
+    st.typed = None;
+    ctx.record(&st.slug, "replan", "pass", "approval withdrawn", json!({}));
+    // Nothing runs while the plan changes: a task the replan interrupted is pending again, and
+    // the ledger closes its task-start row.
+    for (id, t) in st.tasks.iter_mut() {
+        if t.status == "in_progress" {
+            t.status = "pending".into();
+            t.start = None;
+            t.dispatched = false;
+            ctx.record(
+                &st.slug,
+                "task-reset",
+                "pass",
+                "the approval was withdrawn while the task ran",
+                json!({"task": id, "why": "replan"}),
+            );
+        }
+    }
+    // The loop that asked goes on in the plan stage: see `cmd_next`.
+    if st.stage.as_deref() == Some("build") {
+        st.stage = Some("plan".into());
+        st.replanned = true;
+    }
+    release_rules(ctx, st);
+}
+
+/// The human's Retry: each stuck task starts again. With `decision`, their typed words go with
+/// the task to its next worker and reviewer; an earlier decision stays in force beside it.
+fn retry_stuck(ctx: &Ctx, st: &mut State, decision: Option<String>) {
+    for (id, t) in st.tasks.iter_mut() {
+        if t.status == "escalated" || t.status == "blocked" {
+            let said = match (t.decision.take(), &decision) {
+                (Some(old), Some(new)) => Some(format!("{old}\n{new}")),
+                (old, new) => new.clone().or(old),
+            };
+            *t = TaskState {
+                status: "pending".into(),
+                decision: said,
+                ..Default::default()
+            };
+            let mut extra = json!({"task": id});
+            if let Some(d) = &decision {
+                extra["decision"] = json!(d);
+            }
+            ctx.record(&st.slug, "task-reset", "pass", "human retry", extra);
+        }
+    }
 }
 
 fn abandon(ctx: &Ctx, st: &mut State) {

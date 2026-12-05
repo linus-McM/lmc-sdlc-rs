@@ -2226,7 +2226,11 @@ fn a_long_check_is_left_out_of_the_approval_question() {
          "check": "sh greet.sh | grep -q hello"}
     ]}));
     let q = question(&r.to_ready());
-    assert!(q.contains(" T1 write greet: greet.sh. T2"), "{q}");
+    // I7-05: the task does not read as if it had no check.
+    assert!(
+        q.contains(" T1 write greet: greet.sh; check in plan.md. T2"),
+        "{q}"
+    );
     assert!(!q.contains("python3") && !q.contains('…'), "{q}");
     assert!(
         q.contains("T2 check output: greet.sh; check `sh greet.sh | grep -q hello`."),
@@ -2931,7 +2935,7 @@ fn the_stuck_question_says_what_is_stuck_and_why() {
     let q = question(&v);
     assert!(
         q.starts_with(
-            "1 task is stuck:\n- T1 is blocked: the 'prod' password is needed\nHow should the build continue? [lmc stuck-"
+            "1 task is stuck:\n- T1 is blocked: the 'prod' password is needed\nHow should the build continue? If a task waits for your decision, type it. [lmc stuck-"
         ),
         "{q}"
     );
@@ -3614,7 +3618,7 @@ fn the_prompts_set_a_bar_for_findings_questions_and_ids() {
         "{planner}"
     );
     assert!(
-        planner.contains("above the spec's highest number"),
+        planner.contains("the plan's ids are `P1`, `P2`"),
         "{planner}"
     );
     let run = plugin_file("commands/run.md");
@@ -3623,4 +3627,275 @@ fn the_prompts_set_a_bar_for_findings_questions_and_ids() {
         "{run}"
     );
     assert!(run.contains("| `handoff` |"), "{run}");
+}
+
+// ---------------------------------------------------------------- live run v2-L07
+
+/// I7-01: after a replan a passed task is built again on a tree that holds the work of the task
+/// after it. Its worker and reviewer are told whose work is in its files and that it stays. A
+/// task that only builds on earlier work is told nothing.
+#[test]
+fn a_rebuilt_task_is_told_whose_work_is_in_its_files() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    assert!(prompt(&v).starts_with("Task T2 "), "{v}");
+    assert!(!prompt(&v).contains("already hold"), "{v}");
+    assert!(r.lmc(&["task", "show", "T2"])["keep_work_of"].is_null());
+
+    let c = r.lmc(&["replan"]);
+    r.answer(&c, "Replan");
+    r.lmc(&["change", "greet must be a file with content"]);
+    r.lmc(&["next"]);
+    r.plan(json!({"tasks": [
+        {"id": "T1", "title": "write greet", "req": ["R1"], "files": ["greet.sh"], "check": "test -s greet.sh",
+         "notes": "Only the greeting; the output check comes in T2."},
+        {"id": "T2", "title": "check output", "req": ["R2"], "files": ["greet.sh"], "depends_on": ["T1"],
+         "check": "sh greet.sh | grep -q hello"}
+    ]}));
+    r.answer(&r.to_ready(), "Approve");
+    let v = r.lmc(&["next"]);
+    let p = prompt(&v);
+    assert!(p.starts_with("Task T1 "), "{v}");
+    assert!(
+        p.contains("Your files already hold the work of T2: keep it, also where your notes say that part comes later"),
+        "{p}"
+    );
+    let shown = r.lmc(&["task", "show", "T1"]);
+    assert_eq!(
+        shown["keep_work_of"],
+        json!([{"task": "T2", "title": "check output", "files": ["greet.sh"]}]),
+        "{shown}"
+    );
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    let file: Value = serde_json::from_str(&work_file(&r, "review/T1.json")).unwrap();
+    assert_eq!(file["keep_work_of"][0]["task"], "T2", "{file}");
+    for f in ["worker.md", "reviewer.md"] {
+        assert!(agent_file(f).contains("`keep_work_of`"), "{f}");
+    }
+}
+
+/// A worker's task is returned by a review, and its next worker stops for a human decision.
+fn to_blocked_after_a_failed_review(r: &Repo) -> Value {
+    r.approved(json!({}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    fail_review(
+        r,
+        "T1",
+        json!([{"severity": "important", "problem": "The worker deleted the farewell function.", "path": "greet.sh", "line": 1}]),
+    );
+    r.lmc(&["next"]);
+    r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:worker", "agent_id": "w2",
+               "last_assistant_message": "BLOCKED: T1 a human must decide whether to restore the function"}),
+    );
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).starts_with("1 task is stuck:"), "{v}");
+    v
+}
+
+/// I7-02, I7-03: text the human types on the question about stuck tasks is their decision, not a
+/// pause. One question asks how lmc uses it. "Retry with it" hands the words to the next worker
+/// and its reviewer as `decision`; the ledger has the human's rows behind every step.
+#[test]
+fn a_typed_answer_to_the_stuck_question_is_a_decision_for_the_retry() {
+    const SAID: &str = "Accept the files as they are and carry on.";
+    let r = Repo::new();
+    let v = to_blocked_after_a_failed_review(&r);
+    assert!(question(&v).contains("If a task waits for your decision, type it."));
+
+    r.answer(&v, SAID);
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["ask"], "typed text is not a pause: {v}");
+    let q = question(&v);
+    assert!(
+        q.starts_with(&format!(
+            "You typed: \"{SAID}\" How should lmc use it? [lmc typed-"
+        )),
+        "{q}"
+    );
+    let labels: Vec<&str> = action(&v, "ask")["questions"][0]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["label"].as_str())
+        .collect();
+    assert_eq!(labels, ["Retry with it", "Replan with it", "Not yet"]);
+
+    // "Not yet" pauses and drops the words: the question about the stuck task comes back.
+    r.answer(&v, "Not yet");
+    assert_eq!(kinds(&r.lmc(&["next"])), ["wait_human"]);
+    let v = r.lmc(&["resume"]);
+    assert!(question(&v).starts_with("1 task is stuck:"), "{v}");
+
+    r.answer(&v, SAID);
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "Retry with it");
+    let v = r.lmc(&["next"]);
+    let p = prompt(&v);
+    assert!(p.starts_with("Task T1 "), "{v}");
+    assert!(
+        p.contains("This is a retry")
+            && p.contains("`decision` is what the human decided about it: follow it"),
+        "{p}"
+    );
+    let shown = r.lmc(&["task", "show", "T1"]);
+    assert_eq!(shown["decision"], SAID, "{shown}");
+    assert!(shown["status"]["decision"].is_null(), "said once: {shown}");
+    assert!(
+        shown["last_failure"]
+            .as_str()
+            .unwrap()
+            .contains("deleted the farewell function"),
+        "{shown}"
+    );
+    let led = ledger(&r);
+    assert!(
+        led.iter().any(|l| l["gate"] == "task-reset"
+            && l["task"] == "T1"
+            && l["detail"] == "human retry"
+            && l["decision"] == SAID),
+        "the ledger says which decision the retry carries"
+    );
+    let human: Vec<(&str, &str)> = led
+        .iter()
+        .filter(|l| l["gate"] == "human" && (l["kind"] == "stuck" || l["kind"] == "typed"))
+        .map(|l| (l["kind"].as_str().unwrap(), l["detail"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        human,
+        [
+            ("stuck", SAID),
+            ("typed", "Not yet"),
+            ("stuck", SAID),
+            ("typed", "Retry with it")
+        ]
+    );
+
+    // The reviewer of the retry reads the decision beside the finding it settles.
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    let file: Value = serde_json::from_str(&work_file(&r, "review/T1.json")).unwrap();
+    assert_eq!(file["decision"], SAID, "{file}");
+    assert_eq!(file["earlier_findings"].as_array().unwrap().len(), 1);
+    assert!(agent_file("reviewer.md").contains("a finding it settles is closed"));
+    assert!(agent_file("worker.md").contains("`decision`"));
+
+    // A plain Retry later keeps the decision in force.
+    fail_review(
+        &r,
+        "T1",
+        json!([{"severity": "important", "problem": "x.", "path": "greet.sh", "line": 1}]),
+    );
+    r.lmc(&["next"]);
+    r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:worker", "agent_id": "w3", "last_assistant_message": "BLOCKED: T1 again"}),
+    );
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "Retry");
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["task", "show", "T1"])["decision"], SAID);
+}
+
+/// I7-03: "Replan with it" withdraws the approval and records the typed words as the change: the
+/// planner is sent at once, with no pause that asks the human for the same words again.
+#[test]
+fn a_typed_answer_to_the_stuck_question_can_be_the_change_of_a_replan() {
+    const SAID: &str = "Leave the farewell function out of this change";
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({}));
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    r.answer(&v, "Approve");
+    r.lmc(&["next", "--stage", "build"]);
+    r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:worker", "agent_id": "w1",
+               "last_assistant_message": "BLOCKED: T1 a human must decide about the farewell function"}),
+    );
+    let v = r.lmc(&["next"]);
+    r.answer(&v, SAID);
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "Replan with it");
+    let st = r.lmc(&["status"]);
+    assert_eq!(st["phase"], "planning", "{st}");
+    let led = ledger(&r);
+    assert!(led.iter().any(|l| l["gate"] == "replan"), "{led:?}");
+    let change: Vec<&Value> = led.iter().filter(|l| l["gate"] == "change").collect();
+    assert_eq!(change.len(), 1, "{change:?}");
+    assert_eq!(change[0]["detail"], SAID);
+    assert_eq!(change[0]["question"], "C1");
+
+    // The loop that asked goes on in the build stage: the planner revises, nobody is asked.
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(kinds(&v), ["agent"], "{v}");
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:planner", "{v}");
+    assert!(prompt(&v).contains(SAID), "{v}");
+}
+
+/// I7-06: a changed or new file that no task lists (what a check wrote) is named apart from the
+/// work in the final report.
+#[test]
+fn the_final_report_names_a_file_no_task_lists_apart() {
+    let r = Repo::new();
+    r.approved(json!({"tasks": one_task()}));
+    r.write("greet.sh", "echo hello\n");
+    fs::create_dir_all(r.root.join("__pycache__")).unwrap();
+    r.write("__pycache__/greet.cpython-313.pyc", "bytecode\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    let report = &action(&v, "done")["report"];
+    assert_eq!(report["files"], json!(["greet.sh"]), "{report}");
+    assert_eq!(
+        report["other_files"],
+        json!(["__pycache__/greet.cpython-313.pyc"]),
+        "{report}"
+    );
+    assert_eq!(
+        report["commit"],
+        "Nothing is committed: lmc never commits. 1 file is changed or new and 1 file is in no task's list \
+         (`other_files`: for example what a check wrote); review and commit them yourself."
+    );
+    assert!(plugin_file("commands/run.md").contains("`other_files`"));
+}
+
+/// I7-07: a plan for a spec that numbers its own rules `R1`, `R2`, … uses `P` ids, so no plan id
+/// reads as one of the spec's.
+#[test]
+fn plan_requirements_can_use_the_p_prefix() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({
+        "requirements": [{"id": "P1", "text": "greet prints hello", "spec": "R1"},
+                         {"id": "P2", "text": "greet exits 0", "spec": "R2"}],
+        "tasks": [
+            {"id": "T1", "title": "write greet", "req": ["P1"], "files": ["greet.sh"], "check": "test -f greet.sh"},
+            {"id": "T2", "title": "check output", "req": ["P2"], "files": ["greet.sh"], "depends_on": ["T1"],
+             "check": "sh greet.sh | grep -q hello"}
+        ]}));
+    let v = r.to_ready();
+    assert!(is_decision(&v), "{v}");
+    assert!(question(&v).contains("2 requirements"), "{v}");
+    r.answer(&v, "Approve");
+    let shown = r.lmc(&["task", "show", "T1"]);
+    assert_eq!(shown["requirements"][0]["id"], "P1", "{shown}");
 }

@@ -61,6 +61,10 @@ pub struct TaskState {
     pub start: Option<u64>,
     #[serde(default)]
     pub dispatched: bool,
+    /// What the human decided when the task was stuck, in their words. The next worker and its
+    /// reviewer get it with the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -186,6 +190,10 @@ pub struct State {
     /// the plan stage instead of refusing, so their own decision does not end in an error.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replanned: bool,
+    /// What the human typed in answer to the question about stuck tasks, until they say how lmc
+    /// uses it: as their decision for a retry, or as a change to the plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<String>,
     /// The open, unanswered decision while `lmc next` runs: if the state machine asks the same
     /// kind again, it keeps this id, so a repeated `lmc next` re-issues the same question.
     #[serde(skip)]

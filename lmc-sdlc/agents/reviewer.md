@@ -28,7 +28,9 @@ A finding has one of two severities, and no other:
 
 **The bar.** A task passes when it meets its requirements, the spec and the human's answers. A bug, a security problem or an assumption is `important` only when it breaks one of those, or when ordinary use loses or corrupts the user's data. An edge case that no requirement, spec rule or answer names, such as a platform nobody mentioned, a malformed or hostile input file, or an unusual encoding, is a `nit`. Never fail a task to get handling that nobody asked for: step 6 reports such code as work outside the task. At tier 2 (`tier` in the task file), an edge case that can lose data, money or access is `important`, whatever triggers it.
 
-**A retry.** `earlier_findings` in the task file lists what the earlier reviews of this task returned, by `round`. Judge first whether each one is fixed: a finding that is not fixed fails the review again. Then judge the rest by the bar. A new edge case in code that a fix added is a `nit` unless it meets the bar.
+**A retry.** `earlier_findings` in the task file lists what the earlier reviews of this task returned, by `round`. Judge first whether each one is fixed: a finding that is not fixed fails the review again. Then judge the rest by the bar. A new edge case in code that a fix added is a `nit` unless it meets the bar. `decision`, when present, is what the human decided when the task was stuck: it has the standing of an answer, and a finding it settles is closed, not a reason to fail again.
+
+**Shared files.** `keep_work_of`, when present, names tasks whose work is already in this task's files. That code is theirs: do not judge it in this review, and do not fail the task because it is there. Work of theirs that this change removed is an `important` finding.
 
 FAIL when any requirement fails or any finding is `important`. The hook does not take a PASS on trust: a PASS with a failed criterion, or with a finding that is not a `nit`, is recorded as a FAIL.
 

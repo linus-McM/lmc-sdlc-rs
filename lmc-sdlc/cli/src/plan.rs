@@ -340,7 +340,8 @@ static PLACEHOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(TBD|TODO|FIXME)\b|\?\?\?").unwrap());
 static NULL_CHECK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(true|:|exit 0|echo\b.*)\s*$").unwrap());
-static RID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^R\d+$").unwrap());
+/// `R1`, or `P1` when the spec numbers its own rules with `R`.
+static RID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[RP]\d+$").unwrap());
 static TID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^T\d+$").unwrap());
 static QID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Q\d+$").unwrap());
 
@@ -440,7 +441,7 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
     let mut rids = HashSet::new();
     for r in &p.requirements {
         if !RID.is_match(&r.id) {
-            e.push(format!("requirement id {:?} must look like R1", r.id));
+            e.push(format!("requirement id {:?} must look like R1 or P1", r.id));
         } else if !rids.insert(r.id.as_str()) {
             e.push(format!("duplicate requirement {}", r.id));
         }
@@ -462,7 +463,10 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
             e.push(format!("{}: check is empty", t.id));
         }
         if t.req.is_empty() {
-            e.push(format!("{}: req is empty (cite at least one R<n>)", t.id));
+            e.push(format!(
+                "{}: req is empty (cite at least one requirement id)",
+                t.id
+            ));
         }
         for r in &t.req {
             if !rids.contains(r.as_str()) {
