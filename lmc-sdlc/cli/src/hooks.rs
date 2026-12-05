@@ -125,6 +125,7 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
         if let Some(r) = bash_refusal(ti["command"].as_str().unwrap_or(""), &root) {
             return Ok(deny(&r));
         }
+        note_session(ctx, ev, &root);
     }
     let rule = irreversible_rule(ctx, &st, tool, ti, &root);
     if let Some((true, out)) = rule {
@@ -148,6 +149,109 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
         Some(reason) => deny(&reason),
         None => pass(rule),
     })
+}
+
+/// The session a hook event names, when the event is the coordinator's own: an agent's call
+/// carries `agent_id`, and its session is the coordinator's.
+fn session_of(ev: &Value) -> Option<&str> {
+    ev["session_id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && ev["agent_id"].is_null())
+}
+
+/// The question lmc waits on, when the human has not answered it and has not said "not now".
+fn open_question(st: &State, led: &[Value]) -> Option<String> {
+    st.pending
+        .as_ref()
+        .filter(|_| !st.held)
+        .filter(|p| {
+            !led.iter()
+                .any(|r| r["gate"] == "human" && r["decision"] == p.id.as_str())
+        })
+        .map(|p| p.id.clone())
+}
+
+/// What a session left unfinished, in words: the tasks its agents worked on and its open question.
+fn unfinished(tasks: &[String], open: &Option<String>) -> Vec<String> {
+    let mut what = vec![];
+    if !tasks.is_empty() {
+        what.push(format!("{} in progress", tasks.join(", ")));
+    }
+    if let Some(id) = open {
+        what.push(format!("the question [lmc {id}] open"));
+    }
+    what
+}
+
+/// A Bash call of `lmc next` by the coordinator of another Claude Code session than the one
+/// before: that session drives the feature now, and the agents and the open question of the
+/// session before are gone. A `session` row says so and what that session left unfinished;
+/// `lmc next` then starts a cut-off worker again without counting a return. The first session of
+/// a feature is noted without a row. A session that only reads (`lmc status`) takes nothing over.
+fn note_session(ctx: &Ctx, ev: &Value, root: &str) {
+    let cmd = ev["tool_input"]["command"].as_str().unwrap_or("");
+    let plain = FD_DUP.replace_all(cmd, " $1");
+    let drives = |seg: &str| lmc_call(seg, root) && seg.split_whitespace().nth(1) == Some("next");
+    if !SEGMENT.split(&plain).any(|seg| drives(seg.trim())) {
+        return;
+    }
+    let (Some(sid), Ok(mut st)) = (session_of(ev), ctx.state()) else {
+        return;
+    };
+    if st.session.as_deref() == Some(sid) || ctx.broken_seal().is_some() {
+        return;
+    }
+    let before = st.session.replace(sid.to_string());
+    if ctx.save(&st).is_err() || before.is_none() || st.phase == "done" {
+        return;
+    }
+    let tasks = crate::flow::in_flight(ctx, &st);
+    let open = open_question(&st, &ctx.ledger());
+    let what = unfinished(&tasks, &open);
+    let detail = if what.is_empty() {
+        "another Claude Code session runs lmc".to_string()
+    } else {
+        format!(
+            "another Claude Code session runs lmc; the session before ended with {}",
+            what.join(" and ")
+        )
+    };
+    let tasks = Some(tasks).filter(|t| !t.is_empty());
+    ctx.record(
+        &st.slug,
+        "session",
+        "pass",
+        &detail,
+        json!({"session": sid, "before": before, "tasks": tasks, "open": open}),
+    );
+}
+
+/// UserPromptSubmit. A turn of the build ends by itself only when no agent has work (the Stop
+/// hook holds it until then), so a message from the human while a task is in progress, or while a
+/// question is open, means the turn before was cut off: the human pressed Esc, or Claude Code was
+/// closed and resumed. An `interrupt` row says so. The hook prints nothing and never blocks.
+fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
+    let (Some(sid), Ok(st)) = (session_of(ev), ctx.state()) else {
+        return 0;
+    };
+    // Another session's first `lmc` call records the change of session, with the same facts.
+    if st.session.as_deref() != Some(sid) || st.phase == "done" {
+        return 0;
+    }
+    let tasks = crate::flow::in_flight(ctx, &st);
+    let open = open_question(&st, &ctx.ledger());
+    let what = unfinished(&tasks, &open);
+    if !what.is_empty() {
+        let tasks = Some(tasks).filter(|t| !t.is_empty());
+        ctx.record(
+            &st.slug,
+            "interrupt",
+            "pass",
+            &format!("the human sent a message with {}", what.join(" and ")),
+            json!({"session": sid, "tasks": tasks, "open": open}),
+        );
+    }
+    0
 }
 
 /// Why Edit, Write or NotebookEdit may not write the file it names, if it may not.
@@ -639,8 +743,14 @@ fn stop(ctx: &Ctx, _ev: &Value) -> Res<i32> {
         return Ok(0);
     }
     let done = st.tasks.values().filter(|s| s.status == "passed").count();
+    // An agent in the background is still at work: `lmc next` now would start it a second time.
+    let wait = if crate::flow::in_flight(ctx, &st).is_empty() {
+        ""
+    } else {
+        " If an agent you started is still running in the background, wait for its result first: that command would start it a second time."
+    };
     Ok(block(&format!(
-        "the build loop is not complete ({done}/{} tasks, phase {}). Run `{}` and do its actions.",
+        "the build loop is not complete ({done}/{} tasks, phase {}). Run `{}` and do its actions.{wait}",
         st.tasks.len(),
         st.phase,
         next_cmd(&st)
@@ -670,6 +780,7 @@ pub fn run(name: &str) -> i32 {
         "post-ask" => crate::flow::on_answer(&ctx, &ev).map(|m| m.map_or(0, |m| block(&m))),
         "subagent-stop" => subagent_stop(&ctx, &ev),
         "stop" => stop(&ctx, &ev),
+        "prompt" => Ok(prompt(&ctx, &ev)),
         other => {
             eprintln!("lmc: unknown hook {other}");
             return 2;

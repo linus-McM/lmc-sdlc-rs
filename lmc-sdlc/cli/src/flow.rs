@@ -91,8 +91,11 @@ fn guard_tamper(ctx: &Ctx, st: &State) -> Res<()> {
 
 // ------------------------------------------------------------------ actions
 
+/// An agent runs in the foreground: the loop goes on only when its result is back. An agent in
+/// the background is still at work when `lmc next` runs again, which would start it a second time.
 fn agent(agent: &str, description: &str, prompt: String) -> Value {
-    json!({"kind": "agent", "agent": format!("lmc-sdlc:{agent}"), "description": description, "prompt": prompt})
+    json!({"kind": "agent", "agent": format!("lmc-sdlc:{agent}"), "description": description, "prompt": prompt,
+           "run_in_background": false})
 }
 
 fn run(command: String, timeout_ms: u64) -> Value {
@@ -1042,6 +1045,38 @@ pub fn actionable(ctx: &Ctx, st: &State) -> bool {
     }
 }
 
+/// The tasks an agent is at work on: in progress, and not a step the human does.
+pub fn in_flight(ctx: &Ctx, st: &State) -> Vec<String> {
+    if st.phase != "building" {
+        return vec![];
+    }
+    let plan = load_plan(ctx, st).ok();
+    count(st, "in_progress")
+        .into_iter()
+        .filter(|id| {
+            !plan
+                .as_ref()
+                .and_then(|p| p.task(id))
+                .is_some_and(|t| t.by_human())
+        })
+        .collect()
+}
+
+/// True when the session was cut off after row `since`: another Claude Code session took over
+/// (`session`), or the human wrote while an agent was at work (`interrupt`). The hooks record
+/// both. An agent that ran before such a row is gone, whatever it had finished.
+fn cut_off(led: &[Value], since: Option<u64>) -> bool {
+    led.iter().any(|r| {
+        (r["gate"] == "session" || r["gate"] == "interrupt")
+            && since.map_or(true, |a| r["seq"].as_u64().unwrap_or(0) > a)
+    })
+}
+
+/// What the reviewer and the dependent workers read in place of a report the worker never gave.
+const NO_REPORT: &str =
+    "No report: the worker stopped after its check passed and before it reported. The task's \
+                         files are unchanged since that check.";
+
 fn task_json(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Value {
     let t = plan.task(id).cloned().unwrap_or_default();
     let reqs: Vec<&plan::Req> = plan
@@ -1548,11 +1583,14 @@ fn signoff_ask(ctx: &Ctx, st: &mut State) -> Res<Value> {
         );
         (String::new(), plain(&question, 1200))
     } else {
-        let brief = signoff_brief(ctx, st);
+        // The file holds every finding. The question holds what fits a pop-up, and names the file.
+        let rel = ctx.rel(&file);
+        let all = signoff_brief(ctx, st, None, &rel);
         io(
             "write signoff.md",
-            fs::write(&file, format!("# Sign-off: {}\n\n{brief}\n", st.title)),
+            fs::write(&file, format!("# Sign-off: {}\n\n{all}\n", st.title)),
         )?;
+        let brief = signoff_brief(ctx, st, Some(FINDINGS_SHOWN), &rel);
         (
             "The work passed review.".to_string(),
             format!("{brief}\n{needs} {HOW}"),
@@ -1712,6 +1750,28 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                     bounce(ctx, st, &id, &detail);
                     drop_patches(ctx, st, Some(&id));
                 }
+                // The worker's SubagentStop hook records its report. No report after a passing
+                // check: the worker was cut off between the two. The pass counts only for the
+                // files it saw, so the check runs again when they have changed since; otherwise
+                // the review goes on, and a row says why the task has no report.
+                None if !human && last(&led, "task-report", &id, s.start).is_none() => {
+                    let files = plan.task(&id).map(|t| t.files.clone()).unwrap_or_default();
+                    if chk["files_sha"].as_str() == Some(files_hash(ctx, &files).as_str()) {
+                        ctx.record(
+                            &st.slug,
+                            "task-report",
+                            "fail",
+                            NO_REPORT,
+                            json!({"task": id, "by": "lmc"}),
+                        );
+                        actions.push(reviewer_action(ctx, st, plan, &id)?);
+                    } else {
+                        actions.push(run(
+                            format!("{CLI} task check {id}"),
+                            check_timeout(plan, &id),
+                        ));
+                    }
+                }
                 None => actions.push(reviewer_action(ctx, st, plan, &id)?),
             }
         } else if human {
@@ -1730,7 +1790,32 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                 )),
             }
         } else if s.dispatched {
-            bounce(ctx, st, &id, "the worker ended without a passing check");
+            // A worker that was cut off did not fail: the task starts again and no return is
+            // counted. Only once for each cut: the `task-resume` row is the new mark.
+            let mark = last(&led, "task-resume", &id, s.start)
+                .and_then(|r| r["seq"].as_u64())
+                .or(s.start);
+            if cut_off(&led, mark) {
+                ctx.record(
+                    &st.slug,
+                    "task-resume",
+                    "pass",
+                    "the worker was interrupted before a passing check; the task starts again and no return is counted",
+                    json!({"task": id}),
+                );
+                actions.push(worker_action(
+                    &led,
+                    st,
+                    plan,
+                    &id,
+                    Some(
+                        "an earlier worker of this task was interrupted before its check passed. The task's files \
+                         may hold its unfinished work: read them before you write",
+                    ),
+                ));
+            } else {
+                bounce(ctx, st, &id, "the worker ended without a passing check");
+            }
         } else {
             st.tasks.get_mut(&id).unwrap().dispatched = true;
             actions.push(worker_action(&led, st, plan, &id, None));
@@ -2008,10 +2093,16 @@ fn open_findings(led: &[Value], st: &State) -> Vec<Value> {
     out
 }
 
+/// The most open findings the sign-off question prints in full. `signoff.md` has no limit.
+const FINDINGS_SHOWN: usize = 6;
+
 /// What the human signs: tasks, verify, review verdicts, the irreversible actions that ran, and
 /// every open finding once, on a line of its own.
-fn signoff_brief(ctx: &Ctx, st: &State) -> String {
-    const SHOWN: usize = 6;
+///
+/// `shown` is the most findings printed in full: `None` (signoff.md) prints every one. The
+/// question prints the first `FINDINGS_SHOWN`; for the rest it says how many each task has and
+/// that `full` (signoff.md) holds them, so the human knows what to read before signing.
+fn signoff_brief(ctx: &Ctx, st: &State, shown: Option<usize>, full: &str) -> String {
     let led = ctx.ledger();
     let mut s = format!(
         "{}: {} of {} passed",
@@ -2085,7 +2176,8 @@ fn signoff_brief(ctx: &Ctx, st: &State) -> String {
         s += " No open findings.";
     } else {
         s += &format!("\n{} not fixed:", n(findings.len(), "review finding"));
-        for f in findings.iter().take(SHOWN) {
+        let shown = shown.unwrap_or(findings.len());
+        for f in findings.iter().take(shown) {
             let at = match (f["path"].as_str(), f["line"].as_u64()) {
                 (Some(p), Some(l)) => format!(" {p}:{l}"),
                 (Some(p), None) => format!(" {p}"),
@@ -2102,8 +2194,22 @@ fn signoff_brief(ctx: &Ctx, st: &State) -> String {
                 s.push('.');
             }
         }
-        if findings.len() > SHOWN {
-            s += &format!("\nAnd {} more.", findings.len() - SHOWN);
+        if findings.len() > shown {
+            // In the order of the list above, each task once.
+            let mut rest: Vec<(&str, usize)> = vec![];
+            for f in &findings[shown..] {
+                let task = f["task"].as_str().unwrap_or("?");
+                match rest.iter_mut().find(|(t, _)| *t == task) {
+                    Some((_, count)) => *count += 1,
+                    None => rest.push((task, 1)),
+                }
+            }
+            let rest: Vec<String> = rest.iter().map(|(t, c)| format!("{t}: {c}")).collect();
+            s += &format!(
+                "\nAnd {} more ({}), not shown here. Read them in {full} before you sign.",
+                findings.len() - shown,
+                rest.join(", ")
+            );
         }
     }
     s + &format!("\nLedger: {}.", ctx.rel(&ctx.ledger_path()))

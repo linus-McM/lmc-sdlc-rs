@@ -3899,3 +3899,296 @@ fn plan_requirements_can_use_the_p_prefix() {
     let shown = r.lmc(&["task", "show", "T1"]);
     assert_eq!(shown["requirements"][0]["id"], "P1", "{shown}");
 }
+
+/// The coordinator's own Bash call of `lmc`, as the PreToolUse hook sees it from `session`.
+fn lmc_call_from(r: &Repo, session: &str) -> Value {
+    r.hook(
+        "pre-tool",
+        json!({"session_id": session, "tool_name": "Bash",
+               "tool_input": {"command": ".checkpoint/lmc next --stage build"}}),
+    )
+}
+
+/// I5-01: a worker cut off after its check passed left no report. The review goes on only for the
+/// files that check saw, and the reviewer and the dependent worker are told why no report came.
+#[test]
+fn a_task_with_a_passing_check_and_no_report_is_rechecked_and_reviewed_with_a_note() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    // The worker went on writing after the check, and was cut off before it reported.
+    r.write("greet.sh", "echo hello\necho more\n");
+    let v = r.lmc(&["next"]);
+    assert_eq!(
+        action(&v, "run")["command"],
+        ".checkpoint/lmc task check T1",
+        "the pass is for other files: {v}"
+    );
+    assert!(!kinds(&v).contains(&"agent".to_string()), "{v}");
+    assert!(rows(&ledger(&r), "task-report").is_empty());
+
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:reviewer", "{v}");
+    let led = ledger(&r);
+    let notes = rows(&led, "task-report");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0]["task"], "T1");
+    assert_eq!(notes[0]["by"], "lmc");
+    assert_eq!(notes[0]["result"], "fail");
+    let note = "No report: the worker stopped after its check passed and before it reported.";
+    let file: Value = serde_json::from_str(&work_file(&r, "review/T1.json")).unwrap();
+    assert!(file["report"].as_str().unwrap().starts_with(note), "{file}");
+    // Asking again writes no second note.
+    r.lmc(&["next"]);
+    assert_eq!(rows(&ledger(&r), "task-report").len(), 1);
+
+    r.review("T1", "PASS", &[]);
+    assert_eq!(
+        action(&r.lmc(&["next"]), "agent")["agent"],
+        "lmc-sdlc:worker"
+    );
+    let shown = r.lmc(&["task", "show", "T2"]);
+    assert_eq!(shown["depends_on_reports"][0]["task"], "T1", "{shown}");
+    assert!(
+        shown["depends_on_reports"][0]["report"]
+            .as_str()
+            .unwrap()
+            .starts_with(note),
+        "{shown}"
+    );
+
+    // A worker that reported gets no note from lmc.
+    assert_eq!(r.lmc(&["task", "check", "T2"])["ok"], true);
+    r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:worker", "last_assistant_message": "Checked the output.\nTASK: T2"}),
+    );
+    assert_eq!(
+        action(&r.lmc(&["next"]), "agent")["agent"],
+        "lmc-sdlc:reviewer"
+    );
+    let led = ledger(&r);
+    let t2: Vec<_> = rows(&led, "task-report")
+        .into_iter()
+        .filter(|row| row["task"] == "T2")
+        .collect();
+    assert_eq!(t2.len(), 1, "{t2:?}");
+    assert_eq!(t2[0]["detail"], "Checked the output.");
+    assert!(agent_file("reviewer.md").contains("\"No report:\""));
+}
+
+/// I5-02, I5-06: the ledger says when another session took over and when the human cut a turn
+/// short, and a worker that was cut off before a passing check starts again without a return.
+#[test]
+fn an_interrupted_worker_starts_again_without_a_return_and_the_ledger_says_why() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    // The first session of the feature is noted without a row.
+    assert_eq!(lmc_call_from(&r, "s1"), json!({}));
+    assert!(rows(&ledger(&r), "session").is_empty());
+    assert_eq!(
+        action(&r.lmc(&["next"]), "agent")["agent"],
+        "lmc-sdlc:worker"
+    );
+
+    // An agent's own call, and a session that only reads the status, take nothing over.
+    r.hook(
+        "pre-tool",
+        json!({"session_id": "s9", "agent_id": "a1", "tool_name": "Bash",
+               "tool_input": {"command": ".checkpoint/lmc next --stage build"}}),
+    );
+    r.hook(
+        "pre-tool",
+        json!({"session_id": "s9", "tool_name": "Bash", "tool_input": {"command": ".checkpoint/lmc status"}}),
+    );
+    r.hook("prompt", json!({"session_id": "s9", "prompt": "hello"}));
+    let led = ledger(&r);
+    assert!(rows(&led, "session").is_empty(), "{led:?}");
+    assert!(rows(&led, "interrupt").is_empty(), "{led:?}");
+
+    // The human pressed Esc while the worker ran, and writes in the same session.
+    assert_eq!(
+        r.hook(
+            "prompt",
+            json!({"session_id": "s1", "prompt": "/lmc-sdlc:run"})
+        ),
+        json!({}),
+        "the hook prints nothing and never blocks"
+    );
+    let led = ledger(&r);
+    let cut = rows(&led, "interrupt");
+    assert_eq!(cut.len(), 1, "{led:?}");
+    assert_eq!(
+        cut[0]["detail"],
+        "the human sent a message with T1 in progress"
+    );
+    assert_eq!(cut[0]["tasks"], json!(["T1"]));
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+    assert!(
+        prompt(&v).contains("was interrupted before its check passed"),
+        "{v}"
+    );
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 0);
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "task-resume").len(), 1);
+    assert!(rows(&led, "task-done").is_empty(), "no return: {led:?}");
+
+    // Without a new cut, a worker that ends with no passing check is a return, as before.
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 1);
+
+    // Claude Code was closed while the next worker ran; a new session goes on.
+    assert_eq!(lmc_call_from(&r, "s2"), json!({}));
+    let led = ledger(&r);
+    let took = rows(&led, "session");
+    assert_eq!(took.len(), 1, "{led:?}");
+    assert_eq!(took[0]["session"], "s2");
+    assert_eq!(took[0]["before"], "s1");
+    assert_eq!(
+        took[0]["detail"],
+        "another Claude Code session runs lmc; the session before ended with T1 in progress"
+    );
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+    assert!(
+        prompt(&v).contains("was interrupted before its check passed"),
+        "{v}"
+    );
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 1);
+    // The same session again writes no second row.
+    lmc_call_from(&r, "s2");
+    assert_eq!(rows(&ledger(&r), "session").len(), 1);
+    assert!(plugin_file("hooks/hooks.json").contains("hook prompt"));
+}
+
+/// I5-02: a question that was open when the session ended leaves a row too.
+#[test]
+fn a_question_left_open_by_a_session_is_in_the_ledger() {
+    let r = Repo::new();
+    let q = ready_question(&r);
+    lmc_call_from(&r, "s1");
+    // The human dismissed the question, or the turn was killed, and they write instead.
+    r.hook("prompt", json!({"session_id": "s1", "prompt": "hello"}));
+    let led = ledger(&r);
+    let cut = rows(&led, "interrupt");
+    assert_eq!(cut.len(), 1, "{led:?}");
+    assert!(
+        cut[0]["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("the human sent a message with the question [lmc approve-"),
+        "{cut:?}"
+    );
+    lmc_call_from(&r, "s2");
+    let led = ledger(&r);
+    let took = rows(&led, "session");
+    assert_eq!(took.len(), 1, "{led:?}");
+    assert!(
+        took[0]["detail"].as_str().unwrap().ends_with("] open"),
+        "{took:?}"
+    );
+    // An answered question is not open: the next message is no cut.
+    r.answer_q(&q, "Approve");
+    r.hook("prompt", json!({"session_id": "s2", "prompt": "go on"}));
+    assert_eq!(rows(&ledger(&r), "interrupt").len(), 1);
+}
+
+/// I5-03: the sign-off question says which findings it does not print and where they are, and
+/// signoff.md holds every one.
+#[test]
+fn signoff_md_holds_every_finding_and_the_question_says_what_it_leaves_out() {
+    let r = Repo::new();
+    r.approved(json!({"tier": 1, "tasks": [{"id": "T1", "title": "write", "req": ["R1", "R2"], "files": ["greet.sh"], "check": "test -f greet.sh"}]}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    let review = |task: &str, count: usize| {
+        let findings: Vec<Value> = (1..=count)
+            .map(|i| json!({"severity": "nit", "problem": format!("{task} remark {i}"), "path": "greet.sh", "line": i}))
+            .collect();
+        let msg = json!({"task": task, "verdict": "PASS", "criteria": [], "findings": findings, "reopen": []});
+        r.hook(
+            "subagent-stop",
+            json!({"agent_type": "lmc-sdlc:reviewer", "last_assistant_message": msg.to_string()}),
+        );
+    };
+    review("T1", 7);
+    r.lmc(&["next"]);
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    review("FINAL", 3);
+    let q = question(&r.lmc(&["next"]));
+    assert!(q.contains("10 review findings not fixed:"), "{q}");
+    assert!(q.contains("\n- [T1 nit greet.sh:6] T1 remark 6."), "{q}");
+    assert!(!q.contains("T1 remark 7"), "{q}");
+    assert!(
+        q.contains(
+            "\nAnd 4 more (T1: 1, FINAL: 3), not shown here. Read them in lmc/add-greeting/signoff.md before you sign.\n"
+        ),
+        "{q}"
+    );
+    let brief = work_file(&r, "signoff.md");
+    for part in [
+        "10 review findings not fixed:",
+        "- [T1 nit greet.sh:7] T1 remark 7.",
+        "- [FINAL nit greet.sh:1] FINAL remark 1.",
+        "- [FINAL nit greet.sh:3] FINAL remark 3.",
+    ] {
+        assert!(brief.contains(part), "{part} missing in: {brief}");
+    }
+    assert!(!brief.contains(" more "), "{brief}");
+    assert!(!plugin_file("README.md").contains("every review finding that was not fixed"));
+    assert!(!agent_file("reviewer.md").contains("The human reads every nit"));
+}
+
+/// I5-05: an agent runs in the foreground, and the Stop hook does not send the coordinator to
+/// `lmc next` over an agent that is still at work. I5-04: a spec path given to /lmc-sdlc:run does
+/// not end in "run the command again" while the build goes on.
+#[test]
+fn agents_run_in_the_foreground_and_stop_says_to_wait_for_one() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:planner", "{v}");
+    assert_eq!(action(&v, "agent")["run_in_background"], false, "{v}");
+    r.plan(json!({}));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    let wait =
+        "If an agent you started is still running in the background, wait for its result first";
+    let h = r.hook("stop", json!({}));
+    assert_eq!(h["decision"], "block");
+    assert!(
+        !h["reason"].as_str().unwrap().contains(wait),
+        "no agent has started: {h}"
+    );
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+    assert_eq!(action(&v, "agent")["run_in_background"], false, "{v}");
+    let h = r.hook("stop", json!({}));
+    assert_eq!(h["decision"], "block");
+    assert!(h["reason"].as_str().unwrap().contains(wait), "{h}");
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["task", "check", "T1"]);
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:reviewer", "{v}");
+    assert_eq!(action(&v, "agent")["run_in_background"], false, "{v}");
+    for file in ["commands/run.md", "commands/plan.md"] {
+        assert!(
+            plugin_file(file).contains("`run_in_background` = `false`"),
+            "{file}"
+        );
+    }
+    let run = plugin_file("commands/run.md");
+    assert!(
+        run.contains("A spec path: `/lmc-sdlc:run` takes none."),
+        "{run}"
+    );
+    assert!(run.contains("Then do the loop"), "{run}");
+    assert!(!run.contains("then builds it. Stop."), "{run}");
+}

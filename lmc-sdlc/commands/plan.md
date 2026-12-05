@@ -14,7 +14,7 @@ Run `.checkpoint/lmc next --stage plan`. It prints one JSON verdict. Do every en
 
 | `kind` | Do |
 |---|---|
-| `agent` | Call `Agent` with `subagent_type` = `agent`, `description` and `prompt` verbatim. Agents listed together go in one message, so they run in parallel. Do not repeat or summarise a reply: a hook has already recorded the result. |
+| `agent` | Call `Agent` with `subagent_type` = `agent`, `description` and `prompt` verbatim, and `run_in_background` = `false`: every agent runs in the foreground. Agents listed together go in one message, so they run in parallel. Do not repeat or summarise a reply: a hook has already recorded the result. |
 | `skill` | Call `Skill` with `skill` and `args`. If the skill is missing, run `fallback`. |
 | `run` | Run `command` with Bash, exactly as given, with `timeout` = `timeout_ms`. A failing exit is data for the next `lmc next`, not a stop. |
 | `open` | Run `command`. If that fails, show `message`. |

@@ -5,16 +5,16 @@ allowed-tools: Bash(.checkpoint/lmc *), Bash(open *), AskUserQuestion, Agent, Sk
 ---
 Arguments: $ARGUMENTS
 
-- `status`: run `.checkpoint/lmc status` and show its `message`. Stop.
+- `status`: run `.checkpoint/lmc status` and show its `message`. Then stop. If a hook then says the build loop is not complete, say in one line that the build goes on, and do the loop.
 - Nothing: the loop. It starts the build of the approved plan, or resumes it where it stopped.
-- A spec path: say that `/lmc-sdlc:plan <spec-path>` plans and approves a spec, and `/lmc-sdlc:run` then builds it. Stop.
+- A spec path: `/lmc-sdlc:run` takes none. Say in one line that it builds the plan that is already approved and that `/lmc-sdlc:plan <spec-path>` plans a spec. Then do the loop: it resumes the build, or its `reason` says why there is nothing to build. Never tell the human to run the command again when you go on with the loop.
 
 ## Loop
 Run `.checkpoint/lmc next --stage build`. It prints one JSON verdict. Do every entry of `actions` in order, then run `.checkpoint/lmc next --stage build` again. Stop only at `wait_human` or `done`. Run `lmc next` alone: never in the same message as another tool call, and only after the result of every action is back.
 
 | `kind` | Do |
 |---|---|
-| `agent` | Call `Agent` with `subagent_type` = `agent`, `description` and `prompt` verbatim. Agents listed together go in one message, so they run in parallel. Do not repeat or summarise a reply: a hook has already recorded the result. |
+| `agent` | Call `Agent` with `subagent_type` = `agent`, `description` and `prompt` verbatim, and `run_in_background` = `false`: every agent runs in the foreground. Agents listed together go in one message, so they run in parallel. A reply that says an agent was launched in the background is not its result: until the agent itself has ended, do not run `lmc next` (it would start the agent a second time) and do not end your turn. Do not repeat or summarise a reply: a hook has already recorded the result. |
 | `skill` | Call `Skill` with `skill` and `args`. If the skill is missing, run `fallback`. |
 | `run` | Run `command` with Bash, exactly as given, with `timeout` = `timeout_ms`. A failing exit is data for the next `lmc next`, not a stop. |
 | `open` | Run `command`. If that fails, show `message`. |
