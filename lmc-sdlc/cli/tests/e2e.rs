@@ -49,7 +49,10 @@ fn last_json(out: &str) -> Value {
 impl Repo {
     fn new() -> Repo {
         let tmp = tempdir();
-        let root = tmp.0.clone();
+        // The project and the home folder are siblings, as on a real machine: lmc's seal under
+        // the home folder is not a file of the project.
+        let root = tmp.0.join("repo");
+        fs::create_dir_all(&root).unwrap();
         Command::new("git")
             .args(["init", "-q"])
             .current_dir(&root)
@@ -63,7 +66,7 @@ impl Repo {
         let mut c = Command::new(LMC);
         c.current_dir(&self.root)
             .env("LMC_ROOT", &self.root)
-            .env("HOME", self.root.join(".home"))
+            .env("HOME", self._tmp.0.join("home"))
             .env_remove("LMC_DIAGRAM")
             .env_remove("CLAUDE_PROJECT_DIR");
         c
@@ -102,6 +105,21 @@ impl Repo {
             "post-ask",
             json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [{"question": q}]},
                    "tool_response": {"questions": [{"question": q}], "answers": answers}}),
+        )
+    }
+
+    /// The human answers the plan questions in `v` (an `ask` action): `pick` gives the answer to
+    /// each question. The event is the one Claude Code sends after the pop-up closes.
+    fn answer_all(&self, v: &Value, pick: impl Fn(&Value) -> String) -> Value {
+        let qs = action(v, "ask")["questions"].clone();
+        let mut answers = serde_json::Map::new();
+        for q in qs.as_array().unwrap() {
+            answers.insert(q["question"].as_str().unwrap().to_string(), json!(pick(q)));
+        }
+        self.hook(
+            "post-ask",
+            json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": qs, "answers": answers},
+                   "tool_response": {"questions": qs, "answers": answers}}),
         )
     }
 
@@ -345,18 +363,21 @@ fn with_the_skill_switched_on_the_diagram_is_drawn_checked_and_falls_back_to_lmc
 }
 
 #[test]
-fn ambiguities_become_questions_with_options_and_the_exact_intro() {
+fn ambiguities_become_questions_with_options_and_a_counted_intro() {
     let r = Repo::new();
     r.lmc(&["init", "spec.md"]);
     r.plan(json!({
-        "tasks": [{"id": "T1", "title": "write greet", "req": ["R1"], "files": ["greet.sh"], "check": "TODO"}],
+        "tasks": [{"id": "T1", "title": "write greet", "req": ["R1", "R2"], "files": ["greet.sh"], "check": "TODO"}],
         "irreversible": [{"action": "email the customer", "rule": null}],
-        "assumptions": ["bash is available"],
+        "assumptions": ["bash is available", "the customer has an address"],
         "questions": [{"id": "Q1", "text": "Which shell?", "options": ["sh", "bash"]}]
     }));
     let v = r.to_ready();
     let ask = action(&v, "ask");
-    assert_eq!(ask["intro"], "These are all of the unanswered questions or ambiguous parts of the plan that need to be resolved before progressing.");
+    assert_eq!(
+        ask["intro"],
+        "Questions 1 to 4 of 5: open points of the plan that need your answer before it can be approved."
+    );
     assert_eq!(ask["remaining"], 5);
     let qs = ask["questions"].as_array().unwrap();
     assert_eq!(qs.len(), 4, "at most 4 per AskUserQuestion");
@@ -387,16 +408,15 @@ fn answers_resolve_questions_and_structure_needs_a_revision() {
                   "assumptions": ["sh exists"], "tasks": tasks}),
     );
     let v = r.to_ready();
-    let ids: Vec<String> = action(&v, "ask")["questions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|q| q["header"].as_str().unwrap().to_string())
-        .collect();
-    for id in &ids {
-        let ans = if id == "Q1" { "sh" } else { "confirm" };
-        assert_eq!(r.lmc(&["answer", id, ans])["ok"], true);
-    }
+    assert_eq!(action(&v, "ask")["questions"].as_array().unwrap().len(), 3);
+    r.answer_all(&v, |q| {
+        match q["header"].as_str().unwrap() {
+            "Q1" => "sh",
+            "Assumption" => "Confirm",
+            _ => "A dedicated test for this task",
+        }
+        .to_string()
+    });
     let v = r.to_ready();
     let a = action(&v, "agent");
     assert!(
@@ -404,7 +424,8 @@ fn answers_resolve_questions_and_structure_needs_a_revision() {
         "{v}"
     );
     assert!(!is_decision(&v));
-    r.plan(json!({"questions": [{"id": "Q1", "text": "Which shell?", "options": ["sh", "bash"]}], "assumptions": ["sh exists"],
+    // The planner applies the answers and removes the question they settle.
+    r.plan(json!({"questions": [], "assumptions": ["sh exists"],
                   "tasks": [{"id": "T1", "title": "write greet", "req": ["R1", "R2"], "files": ["greet.sh"], "check": "sh greet.sh"}]}));
     let v = r.to_ready();
     assert!(is_decision(&v), "{v}");
@@ -746,7 +767,7 @@ fn tier_two_needs_two_distinct_signoffs() {
         action(&v, "ask")["intro"]
             .as_str()
             .unwrap()
-            .contains("2 more"),
+            .contains("needs 2 sign-offs from different people"),
         "{v}"
     );
     r.answer(&v, "alice");
@@ -755,7 +776,7 @@ fn tier_two_needs_two_distinct_signoffs() {
         action(&v, "ask")["intro"]
             .as_str()
             .unwrap()
-            .contains("1 more"),
+            .contains("needs 1 more sign-off, from someone other than alice."),
         "{v}"
     );
     r.answer(&v, "alice");
@@ -1288,10 +1309,11 @@ fn messages_use_plurals_matching_counts_and_the_stage() {
         "tasks": [{"id": "T1", "title": "write greet", "req": ["R1"], "files": ["greet.sh"], "check": "test -f greet.sh"}]
     }));
     let v = r.lmc(&["next", "--stage", "plan"]);
-    let intro = action(&v, "ask")["intro"].as_str().unwrap().to_string();
+    assert!(question(&v).contains("1 requirement, 1 task"), "{v}");
+    let sum = r.lmc(&["summary"])["summary"].as_str().unwrap().to_string();
     assert!(
-        intro.contains("1 requirement, 1 task, 0 answered questions"),
-        "{intro}"
+        sum.contains("1 requirement, 1 task, 0 answered questions"),
+        "{sum}"
     );
     r.answer(&v, "Approve");
     let v = r.lmc(&["next", "--stage", "plan"]);
@@ -1331,4 +1353,621 @@ fn plugin_and_cli_versions_match() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.claude-plugin/plugin.json");
     let v: Value = serde_json::from_str(&fs::read_to_string(manifest).unwrap()).unwrap();
     assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+}
+
+// ------------------------------------------------- validation loop, iteration 2
+
+const LONG_OPTION: &str =
+    "Ascending: smallest total first (matches the order shown in the 2026-03 example)";
+
+/// A plan with open points of the kinds the L02 run met: planner questions with long options
+/// and assumptions that end with a period.
+fn plan_with_questions(r: &Repo) -> Value {
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({
+        "questions": [
+            {"id": "Q1", "text": "Line 29 says 'sorted by total' but not in which direction. Which order?",
+             "options": [LONG_OPTION, "Descending: largest total first"]},
+            {"id": "Q2", "text": "How are names compared on equal totals?",
+             "options": ["Plain Python string order (code point; 'Food' before 'food', all uppercase before lowercase)",
+                         "Case-insensitive (str.casefold), with plain string order as a final tie-break"]},
+            {"id": "Q3", "text": "Which label for an empty category?", "options": ["(none)", "uncategorised"]}
+        ],
+        "assumptions": ["Months with no entries in between are not filled in.", "The README is not updated."]
+    }));
+    r.to_ready()
+}
+
+/// I2-01: only the PostToolUse hook records an answer to a plan question. No command does, a
+/// pre-filled answer is denied, and the answer lands as the human gave it.
+#[test]
+fn the_hook_records_plan_answers_and_no_command_does() {
+    let r = Repo::new();
+    let v = plan_with_questions(&r);
+    let ask = action(&v, "ask");
+    assert!(
+        ask.get("record").is_none(),
+        "nothing for Claude to run: {ask}"
+    );
+    let qs = ask["questions"].clone();
+    let q1 = qs[0]["question"].as_str().unwrap().to_string();
+
+    // No command records an answer.
+    let c = r.lmc(&["answer", "Q1", "Descending: largest total first"]);
+    assert_eq!(c["ok"], false, "{c}");
+    assert!(
+        !ledger(&r)
+            .iter()
+            .any(|l| l["gate"] == "answer" || l["gate"] == "human"),
+        "no answer row"
+    );
+
+    // Claude cannot pre-fill the answer; the same call without answers reaches the human.
+    let mut prefill = serde_json::Map::new();
+    prefill.insert(q1.clone(), json!("Descending: largest total first"));
+    let h = r.hook(
+        "pre-tool",
+        json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": qs, "answers": prefill}}),
+    );
+    assert_eq!(deny_of(&h), "deny", "{h}");
+    let h = r.hook(
+        "pre-tool",
+        json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": qs}}),
+    );
+    assert_eq!(h, json!({}));
+    // The binary behind the launcher is no way round the hook either.
+    let h = r.hook(
+        "pre-tool",
+        json!({"tool_name": "Bash", "tool_input": {"command": "/p/scripts/lmc-bin hook post-ask < x.json"}}),
+    );
+    assert_eq!(deny_of(&h), "deny", "{h}");
+
+    // A reworded question is not the question lmc asked: nothing is recorded, and Claude is told.
+    let h = r.answer_q("In which direction should the totals sort?", "Descending");
+    assert_eq!(h["decision"], "block", "{h}");
+    assert!(h["reason"].as_str().unwrap().contains("exact text"), "{h}");
+    assert!(ledger(&r).iter().any(|l| l["gate"] == "human-unmatched"));
+    assert_eq!(r.lmc(&["status"])["open_questions"], 5);
+
+    // The human answers. A picked label is recorded as the planner's whole option; typed words
+    // are recorded as typed, apostrophes and quotes included.
+    let typed = "Call it 'uncategorised'. It's \"lowercase\", British spelling.";
+    let picked = qs[0]["options"][0]["label"].as_str().unwrap().to_string();
+    assert_ne!(picked, LONG_OPTION, "the label is the short form");
+    let h = r.answer_all(&v, |q| match q["header"].as_str().unwrap() {
+        "Q1" => picked.clone(),
+        "Q3" => typed.to_string(),
+        _ => q["options"][1]["label"].as_str().unwrap().to_string(),
+    });
+    assert_eq!(h, json!({}), "{h}");
+    let led = ledger(&r);
+    let human: Vec<&Value> = led.iter().filter(|l| l["gate"] == "human").collect();
+    assert_eq!(human.len(), 4, "one row per answer: {human:?}");
+    assert!(human.iter().all(|l| l["kind"] == "answer"));
+    let of = |id: &str| {
+        human
+            .iter()
+            .find(|l| l["question"] == id)
+            .unwrap_or_else(|| panic!("no row for {id}"))["detail"]
+            .clone()
+    };
+    assert_eq!(of("Q1"), LONG_OPTION);
+    assert_eq!(of("Q3"), typed);
+    assert!(!led.iter().any(|l| l["gate"] == "answer"));
+
+    // The older event shape, answers as text, is read too.
+    let v = r.lmc(&["next"]);
+    let last = question(&v);
+    let text = format!(
+        "Your questions have been answered: \"{last}\"=\"Wrong: fill \"gaps\" with 0\". You can now continue."
+    );
+    r.hook(
+        "post-ask",
+        json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [{"question": last}]},
+               "tool_response": [{"type": "text", "text": text}]}),
+    );
+    let led = ledger(&r);
+    let row = led.iter().rev().find(|l| l["gate"] == "human").unwrap();
+    assert_eq!(row["detail"], "Wrong: fill \"gaps\" with 0", "{row}");
+
+    // Every answer is in the planner's prompt, unaltered.
+    let v = r.lmc(&["next"]);
+    let p = action(&v, "agent")["prompt"].as_str().unwrap().to_string();
+    assert!(p.contains(typed) && p.contains(LONG_OPTION), "{p}");
+}
+
+/// I2-02: a requirement no task cites goes back to the planner. The human is never offered to
+/// drop a spec rule.
+#[test]
+fn an_uncovered_requirement_goes_back_to_the_planner() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let reqs = json!([{"id": "R1", "text": "greet prints hello"}, {"id": "R2", "text": "greet exits 0"},
+                      {"id": "R3", "text": "No new files are created outside bin/ and tests/."}]);
+    r.plan(json!({"requirements": reqs}));
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), vec!["agent"], "no question for the human: {v}");
+    let a = action(&v, "agent");
+    assert_eq!(a["agent"], "lmc-sdlc:planner");
+    let p = a["prompt"].as_str().unwrap();
+    assert!(p.contains("R3: no task cites it"), "{p}");
+    assert!(p.contains("never drop a requirement"), "{p}");
+    assert!(!v.to_string().contains("Drop"), "{v}");
+
+    // Cited by the tasks it limits, the rule needs no question at all.
+    r.plan(json!({
+        "requirements": reqs,
+        "tasks": [
+            {"id": "T1", "title": "write greet", "req": ["R1", "R3"], "files": ["greet.sh"], "check": "test -f greet.sh"},
+            {"id": "T2", "title": "check output", "req": ["R2", "R3"], "files": ["greet.sh"], "depends_on": ["T1"],
+             "check": "sh greet.sh | grep -q hello"}
+        ]
+    }));
+    assert!(is_decision(&r.to_ready()));
+}
+
+/// Build one tier-1 task to the sign-off question. The FINAL review passes with one nit.
+fn to_signoff(r: &Repo) -> Value {
+    r.approved(json!({"tier": 1, "tasks": [{"id": "T1", "title": "write", "req": ["R1", "R2"], "files": ["greet.sh"], "check": "test -f greet.sh"}]}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    let msg = json!({"task": "FINAL", "verdict": "PASS",
+        "criteria": [{"req": "R1", "result": "PASS", "evidence": "greet.sh:1"}],
+        "findings": [{"severity": "nit", "problem": "test_entries_unchanged compares against a shallow copy",
+                      "path": "tests/test_summary.py", "line": 40}],
+        "reopen": []});
+    r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:reviewer", "last_assistant_message": msg.to_string()}),
+    );
+    r.lmc(&["next"])
+}
+
+/// I2-03, I2-09: the sign-off question shows what is signed, open findings included, and the
+/// intro's plural matches its count.
+#[test]
+fn the_signoff_question_shows_what_is_signed() {
+    let r = Repo::new();
+    let v = to_signoff(&r);
+    let q = question(&v);
+    for part in [
+        "Add greeting: 1 of 1 task passed.",
+        "Verify passed: 1 task check and 1 final check.",
+        "Reviews: T1 PASS, FINAL PASS.",
+        "1 review finding not fixed:",
+        "[FINAL nit tests/test_summary.py:40] test_entries_unchanged compares against a shallow copy.",
+        "Ledger: .checkpoint/log.jsonl.",
+        "To sign off, type your name.",
+        "[lmc signoff-",
+    ] {
+        assert!(q.contains(part), "{part} missing in: {q}");
+    }
+    assert!(!q.contains('\n'), "one line: {q}");
+    let intro = action(&v, "ask")["intro"].as_str().unwrap();
+    assert_eq!(intro, "The work passed review. Tier 1 needs 1 sign-off.");
+
+    r.answer(&v, "Priya Nair");
+    let v = r.lmc(&["next"]);
+    let report = &action(&v, "done")["report"];
+    assert_eq!(report["signoffs"], json!(["Priya Nair"]));
+    let f = &report["findings"];
+    assert_eq!(f.as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(f[0]["task"], "FINAL");
+    assert_eq!(f[0]["severity"], "nit");
+    assert_eq!(f[0]["path"], "tests/test_summary.py");
+}
+
+/// I2-04: before approval the status says how big the plan is and what it waits on.
+#[test]
+fn status_before_approval_names_open_questions_and_planned_tasks() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let s = r.lmc(&["status"]);
+    assert_eq!(
+        s["message"],
+        "Add greeting (add-greeting): phase planning. The planner has not finished the plan. Continue with /lmc-sdlc:plan."
+    );
+    let r = Repo::new();
+    plan_with_questions(&r);
+    let s = r.lmc(&["status"]);
+    assert_eq!(
+        s["message"],
+        "Add greeting (add-greeting): phase questions. The plan has 2 tasks and 5 open questions waiting for your answer. Continue with /lmc-sdlc:plan."
+    );
+    assert_eq!(s["planned_tasks"], 2);
+    assert_eq!(s["open_questions"], 5);
+
+    let r = Repo::new();
+    ready_question(&r);
+    let m = r.lmc(&["status"])["message"].as_str().unwrap().to_string();
+    assert_eq!(
+        m,
+        "Add greeting (add-greeting): phase ready. The plan has 2 tasks. Waiting for your answer to a question. Continue with /lmc-sdlc:plan."
+    );
+}
+
+/// I2-05 to I2-08: the questions read well. The intro counts, a label is a whole phrase, a header
+/// is a word a human knows, and an assumption ends with one period.
+#[test]
+fn plan_questions_read_well() {
+    let r = Repo::new();
+    let v = plan_with_questions(&r);
+    let ask = action(&v, "ask");
+    assert_eq!(
+        ask["intro"],
+        "Questions 1 to 4 of 5: open points of the plan that need your answer before it can be approved."
+    );
+    let qs = ask["questions"].as_array().unwrap();
+
+    // I2-06: labels of at most 40 characters that end where a phrase ends.
+    let labels = |q: &Value| -> Vec<String> {
+        q["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["label"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        labels(&qs[0]),
+        [
+            "Ascending: smallest total first",
+            "Descending: largest total first"
+        ]
+    );
+    assert_eq!(
+        labels(&qs[1]),
+        [
+            "Plain Python string order",
+            "Case-insensitive (str.casefold)"
+        ]
+    );
+    assert_eq!(qs[0]["options"][0]["description"], LONG_OPTION);
+    for q in qs {
+        for l in labels(q) {
+            assert!(l.chars().count() <= 40, "{l}");
+        }
+    }
+
+    // I2-07, I2-08: a readable header, options that say what they do, one period.
+    let a = &qs[3];
+    assert_eq!(a["header"], "Assumption");
+    assert_eq!(
+        a["question"],
+        "The planner assumed: Months with no entries in between are not filled in. Is that right?"
+    );
+    assert_eq!(labels(a), ["Confirm", "Reject"]);
+    for o in a["options"].as_array().unwrap() {
+        assert_ne!(o["label"], o["description"], "{o}");
+    }
+    for q in qs {
+        let h = q["header"].as_str().unwrap();
+        assert!(h.chars().count() <= 12 && !h.starts_with("A-"), "{h}");
+    }
+
+    // I2-05: the next pop-up says where it is in the count.
+    r.answer_all(&v, |q| {
+        q["options"][0]["label"].as_str().unwrap().to_string()
+    });
+    let v = r.lmc(&["next"]);
+    let ask = action(&v, "ask");
+    assert_eq!(
+        ask["intro"],
+        "Question 5 of 5: open points of the plan that need your answer before it can be approved."
+    );
+    assert_eq!(ask["questions"].as_array().unwrap().len(), 1);
+}
+
+/// I2-06: a long option with no phrase to cut at is cut at a word, never inside one.
+#[test]
+fn a_long_label_is_cut_at_a_word() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let long = "Keep the current behaviour for every caller that already exists today";
+    r.plan(json!({"questions": [{"id": "Q1", "text": "What about old callers?", "options": [long, "Break them"]}]}));
+    let v = r.to_ready();
+    let o = &action(&v, "ask")["questions"][0]["options"][0];
+    assert_eq!(o["label"], "Keep the current behaviour for every…");
+    assert_eq!(o["description"], long);
+}
+
+/// I2-10: a stderr merge is not a write into `.checkpoint/`, and a refusal shows the command as sent.
+#[test]
+fn a_stderr_merge_passes_the_bash_gate_and_a_refusal_shows_the_whole_command() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    let bash = |cmd: &str| {
+        r.hook(
+            "pre-tool",
+            json!({"tool_name": "Bash", "tool_input": {"command": cmd}}),
+        )
+    };
+    for cmd in [
+        ".checkpoint/lmc task check T3 2>&1 | tail -30",
+        ".checkpoint/lmc task check T1 2>&1",
+        ".checkpoint/lmc next --stage build 2>&1; echo done",
+    ] {
+        assert_eq!(bash(cmd), json!({}), "{cmd}");
+    }
+    // A redirect into a file is still refused, whatever stands beside it.
+    for cmd in [
+        ".checkpoint/lmc next 2>&1 > .checkpoint/log.jsonl",
+        ".checkpoint/lmc next >& .checkpoint/log.jsonl",
+        ".checkpoint/lmc next 2>&1>.checkpoint/state.json",
+        ".checkpoint/lmc next 2>.checkpoint/log.jsonl",
+        ".checkpoint/lmc next 2>&1 | tee .checkpoint/log.jsonl",
+    ] {
+        assert_eq!(deny_of(&bash(cmd)), "deny", "{cmd}");
+    }
+    let cmd = "cd .checkpoint && ./lmc task check T3 2>&1 | tail -30";
+    let h = bash(cmd);
+    let why = h["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(why.contains(&format!("Refused: `{cmd}`")), "{why}");
+    assert!(why.contains("no redirect into a file"), "{why}");
+}
+
+fn git(r: &Repo, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(&r.root)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// I2-11: lmc's working files are not project files to git, and a check row names the code it ran on.
+#[test]
+fn init_excludes_lmc_paths_from_git_status_and_a_check_row_names_the_code() {
+    let r = Repo::new();
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(
+        v["git_excluded"],
+        json!([
+            "/.checkpoint/",
+            "/lmc/",
+            "/.claude/jobs/",
+            "/.claude/settings.json"
+        ]),
+        "{v}"
+    );
+    r.plan(json!({}));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    assert!(r.root.join(".claude/jobs/add-greeting.yaml").exists());
+    assert_eq!(git(&r, &["status", "--porcelain"]), "?? spec.md\n");
+    // The planner's "no new files" check needs no exemption for lmc's paths.
+    assert_eq!(
+        git(&r, &["ls-files", "--others", "--exclude-standard"]),
+        "spec.md\n"
+    );
+
+    // A settings file the human already had is theirs: git still shows it.
+    let r2 = Repo::new();
+    fs::create_dir_all(r2.root.join(".claude")).unwrap();
+    r2.write(".claude/settings.json", "{}");
+    let v = r2.lmc(&["init", "spec.md"]);
+    assert_eq!(
+        v["git_excluded"],
+        json!(["/.checkpoint/", "/lmc/", "/.claude/jobs/"])
+    );
+    assert!(git(&r2, &["status", "--porcelain"]).contains("?? .claude/"));
+
+    // Nothing is committed during a build, so HEAD is the same in every row; files_sha is not.
+    r.write("greet.sh", "echo hi\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["task", "check", "T1"]);
+    let led = ledger(&r);
+    let sha: Vec<&Value> = led
+        .iter()
+        .filter(|l| l["gate"] == "task-check")
+        .map(|l| &l["files_sha"])
+        .collect();
+    assert_eq!(sha.len(), 2);
+    assert!(sha[0].as_str().is_some_and(|s| s.len() == 12), "{sha:?}");
+    assert_ne!(sha[0], sha[1], "the row identifies the code it checked");
+}
+
+/// I2-12: the approval question carries the plan, so the intro does not carry it again.
+#[test]
+fn the_approval_intro_is_one_line() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({}));
+    let v = r.to_ready();
+    let ask = action(&v, "ask");
+    assert_eq!(ask["intro"], "The plan is ready.");
+    assert!(question(&v).contains("T1 write greet: greet.sh; check `test -f greet.sh`"));
+}
+
+fn agent_file(name: &str) -> String {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../agents")
+        .join(name);
+    fs::read_to_string(p).unwrap()
+}
+
+/// I2-13: a worker carries only the tools it needs.
+#[test]
+fn the_worker_declares_its_tools() {
+    let w = agent_file("worker.md");
+    let front = w.split("---").nth(1).unwrap();
+    let tools = front
+        .lines()
+        .find_map(|l| l.strip_prefix("tools:"))
+        .expect("a tools line");
+    let mut tools: Vec<&str> = tools.split(',').map(str::trim).collect();
+    tools.sort();
+    assert_eq!(tools, ["Bash", "Edit", "Glob", "Grep", "Read", "Write"]);
+}
+
+/// I2-14: a planner or worker reply over the limit is sent back, twice at most, and the prompt
+/// lmc issues states the limit.
+#[test]
+fn an_over_long_agent_reply_is_sent_back() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let v = r.lmc(&["next"]);
+    let p = action(&v, "agent")["prompt"].as_str().unwrap().to_string();
+    assert!(p.contains("one line, `<n> tasks, <m> open points`"), "{p}");
+    let stop = |agent: &str, id: &str, m: &str| {
+        r.hook(
+            "subagent-stop",
+            json!({"agent_type": format!("lmc-sdlc:{agent}"), "agent_id": id, "last_assistant_message": m}),
+        )
+    };
+    let long = "The plan covers every rule of the spec. ".repeat(50);
+    let h = stop("planner", "p1", &long);
+    assert_eq!(h["decision"], "block", "{h}");
+    assert!(
+        h["reason"]
+            .as_str()
+            .unwrap()
+            .contains("2000 characters and the limit is 300"),
+        "{h}"
+    );
+    assert_eq!(stop("planner", "p1", "2 tasks, 0 open points"), json!({}));
+
+    r.plan(json!({}));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    r.write("greet.sh", "echo hello\n");
+    let v = r.lmc(&["next"]);
+    let p = action(&v, "agent")["prompt"].as_str().unwrap().to_string();
+    assert!(p.contains("at most three sentences"), "{p}");
+    r.lmc(&["task", "check", "T1"]);
+    let report = format!(
+        "{}\nTASK: T1",
+        "I changed greet.sh and the check passes. ".repeat(40)
+    );
+    let h = stop("worker", "w1", &report);
+    assert_eq!(h["decision"], "block", "{h}");
+    assert!(
+        h["reason"].as_str().unwrap().contains("limit is 600"),
+        "{h}"
+    );
+    assert_eq!(stop("worker", "w1", "Wrote greet.sh.\nTASK: T1"), json!({}));
+    let rows = ledger(&r)
+        .iter()
+        .filter(|l| l["gate"] == "reply-size")
+        .count();
+    assert_eq!(rows, 2, "each block is a ledger row");
+
+    // An agent that never shortens its reply is let through after two blocks: no loop.
+    assert_eq!(stop("worker", "w2", &report)["decision"], "block");
+    assert_eq!(stop("worker", "w2", &report)["decision"], "block");
+    assert_eq!(stop("worker", "w2", &report), json!({}));
+    // The check gate still comes first, whatever the length.
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    let h = stop("worker", "w3", &report.replace("TASK: T1", "TASK: T2"));
+    assert!(
+        h["reason"].as_str().unwrap().contains("no passing check"),
+        "{h}"
+    );
+}
+
+/// I2-15: a reviewer reads one task file, the changes and the spec. The file holds the check row
+/// and the requirements; the prompt names neither the ledger nor plan.md; a new file is not copied.
+#[test]
+fn a_reviewer_reads_one_task_file_and_each_fact_once() {
+    let r = Repo::new();
+    r.approved(json!({"tasks": [{"id": "T1", "title": "write", "req": ["R1", "R2"], "files": ["greet.sh"], "check": "test -f greet.sh"}]}));
+    r.write("greet.sh", "echo hello\n# a second line\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    let v = r.lmc(&["next"]);
+    let p = action(&v, "agent")["prompt"].as_str().unwrap().to_string();
+    for gone in ["Ledger", "log.jsonl", "plan.md"] {
+        assert!(!p.contains(gone), "{gone} in: {p}");
+    }
+    let read =
+        |f: &str| fs::read_to_string(r.root.join("lmc/add-greeting/review").join(f)).unwrap();
+    let task: Value = serde_json::from_str(&read("T1.json")).unwrap();
+    assert_eq!(task["check"]["gate"], "task-check");
+    assert_eq!(task["check"]["result"], "pass");
+    assert_eq!(task["check"]["exit"], 0);
+    assert_eq!(task["requirements"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        read("T1.patch"),
+        "--- new file greet.sh (2 lines): every line is new; read the file\n"
+    );
+
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    r.lmc(&["verify"]);
+    let v = r.lmc(&["next"]);
+    let p = action(&v, "agent")["prompt"].as_str().unwrap().to_string();
+    assert!(
+        p.contains("Task: lmc/add-greeting/review/FINAL.json"),
+        "{p}"
+    );
+    for gone in ["Ledger", "log.jsonl", "plan.md"] {
+        assert!(!p.contains(gone), "{gone} in: {p}");
+    }
+    let fin: Value = serde_json::from_str(&read("FINAL.json")).unwrap();
+    assert_eq!(fin["task"], "FINAL");
+    assert_eq!(fin["requirements"][1]["text"], "greet exits 0");
+    assert_eq!(fin["tasks"][0]["check"], "test -f greet.sh");
+    assert_eq!(fin["tasks"][0]["status"]["status"], "passed");
+    assert_eq!(fin["verify"]["result"], "pass");
+    assert_eq!(fin["files"], json!(["greet.sh"]));
+
+    let rev = agent_file("reviewer.md");
+    assert!(rev.contains("Do not read `plan.md`, `plan.json` or `.checkpoint/log.jsonl`"));
+}
+
+/// I2-16: an answer to a planner's question goes back to the planner before approval, and the
+/// planner must list a choice the answer left to it as an assumption for the human to confirm.
+#[test]
+fn an_answered_question_goes_back_to_the_planner_before_approval() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let q = json!([{"id": "Q1", "text": "How are names compared?", "options": ["Plain string order", "Case-insensitive"]}]);
+    r.plan(json!({"questions": q}));
+    let v = r.to_ready();
+    r.answer_all(&v, |_| "Keep it as simple as the spec allows.".to_string());
+    let v = r.lmc(&["next"]);
+    assert!(!is_decision(&v), "not approved on an unapplied answer: {v}");
+    let p = action(&v, "agent")["prompt"].as_str().unwrap().to_string();
+    assert!(p.contains("Revise plan.json"), "{p}");
+    assert!(p.contains("Answered, but still in the plan: Q1."), "{p}");
+    assert!(
+        p.contains("How are names compared? → Keep it as simple as the spec allows."),
+        "{p}"
+    );
+    assert_eq!(
+        p.matches("How are names compared?").count(),
+        1,
+        "one copy: {p}"
+    );
+
+    // The planner made the choice and lists it as an assumption: the human is asked to confirm it.
+    r.plan(json!({"questions": [], "assumptions": ["Names are compared in plain string order (the simplest reading of answer Q1)."]}));
+    let v = r.lmc(&["next"]);
+    let a = &action(&v, "ask")["questions"][0];
+    assert_eq!(a["header"], "Assumption");
+    r.answer_all(&v, |_| "Confirm".to_string());
+    assert!(is_decision(&r.lmc(&["next"])));
+
+    let planner = agent_file("planner.md");
+    assert!(
+        planner.contains("An answer that does not choose"),
+        "{planner}"
+    );
+    assert!(planner.contains("list it in `assumptions`"), "{planner}");
+    assert!(
+        planner.contains("never exempt them in a check"),
+        "I2-11: {planner}"
+    );
 }

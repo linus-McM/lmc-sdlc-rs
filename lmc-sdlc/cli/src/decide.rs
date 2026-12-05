@@ -5,6 +5,9 @@
 //! row, and `lmc next` acts on it. Claude never writes the answer: the PreToolUse hook refuses an
 //! AskUserQuestion call that arrives with answers already filled in, and refuses any shell call
 //! to `lmc hook`.
+//!
+//! The plan's open questions carry no tag. The same hook records their answers, matched by the
+//! exact question text (`flow::on_answer`); there is no command that records one.
 
 use crate::ctx::*;
 use regex::Regex;
@@ -176,6 +179,49 @@ pub fn answers_of(ev: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The human's answer to the untagged question `question` (a plan question), if the event
+/// carries one: from the `answers` objects, keyed by the full question text, or else from a
+/// `"<question>"="<answer>"` pair in the text of the tool result.
+pub fn answer_to(ev: &Value, question: &str) -> Option<String> {
+    let question = question.trim();
+    for src in [
+        &ev["tool_response"]["answers"],
+        &ev["tool_input"]["answers"],
+    ] {
+        if let Some(m) = src.as_object().filter(|m| !m.is_empty()) {
+            return m
+                .iter()
+                .find(|(q, _)| q.trim() == question)
+                .map(|(_, a)| answer_text(a));
+        }
+    }
+    let mut text = String::new();
+    strings(&ev["tool_response"], &mut text);
+    let start = text.find(&format!("\"{question}\"=\""))? + question.len() + 4;
+    let rest = &text[start..];
+    // The answer ends at the quote that closes the pair, not at a quote inside the answer: where
+    // the next pair starts, or else at the last quote that ends the sentence.
+    let closes = |i: &usize| {
+        let after = &rest[i + 1..];
+        after.starts_with('.') || after.trim().is_empty()
+    };
+    let end = rest
+        .find("\", \"")
+        .or_else(|| rest.match_indices('"').map(|(i, _)| i).rev().find(closes))?;
+    Some(rest[..end].to_string())
+}
+
+/// True when the AskUserQuestion call in the event asks `question`.
+pub fn asks(ev: &Value, question: &str) -> bool {
+    ev["tool_input"]["questions"].as_array().is_some_and(|qs| {
+        qs.iter().any(|q| {
+            q["question"]
+                .as_str()
+                .is_some_and(|t| t.trim() == question.trim())
+        })
+    })
+}
+
 /// PreToolUse on AskUserQuestion: the id of a tagged question that is not the pending decision.
 /// Such a question is stale: its answer could not be recorded, so the human must not be asked it.
 pub fn stale(st: &State, ev: &Value) -> Option<String> {
@@ -186,13 +232,16 @@ pub fn stale(st: &State, ev: &Value) -> Option<String> {
         .find(|id| st.pending.as_ref().map_or(true, |p| p.id != *id))
 }
 
-/// PreToolUse on AskUserQuestion: an lmc decision must reach the human unanswered.
-pub fn prefilled(ev: &Value) -> bool {
+/// PreToolUse on AskUserQuestion: a question must reach the human unanswered. That holds for an
+/// lmc decision in every phase, and for every question before approval, when the hook records the
+/// answers to the plan's open questions too.
+pub fn prefilled(st: &State, ev: &Value) -> bool {
     let ti = &ev["tool_input"];
-    let ours = ti["questions"].as_array().is_some_and(|qs| {
-        qs.iter()
-            .any(|q| q["question"].as_str().is_some_and(|t| TAG.is_match(t)))
-    });
+    let ours = crate::flow::PRE_APPROVAL.contains(&st.phase.as_str())
+        || ti["questions"].as_array().is_some_and(|qs| {
+            qs.iter()
+                .any(|q| q["question"].as_str().is_some_and(|t| TAG.is_match(t)))
+        });
     let filled = match &ti["answers"] {
         Value::Object(m) => !m.is_empty(),
         Value::Null => false,

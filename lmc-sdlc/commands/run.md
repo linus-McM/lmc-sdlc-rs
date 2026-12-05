@@ -18,14 +18,14 @@ Run `.checkpoint/lmc next --stage build`. It prints one JSON verdict. Do every e
 | `skill` | Call `Skill` with `skill` and `args`. If the skill is missing, run `fallback`. |
 | `run` | Run `command` with Bash, exactly as given, with `timeout` = `timeout_ms`. A failing exit is data for the next `lmc next`, not a stop. |
 | `open` | Run `command`. If that fails, show `message`. |
-| `ask` | Show `intro` verbatim if present. Call `AskUserQuestion` with `questions` exactly as given, and never pass `answers`. If the action has `record`, run it for each answer with `<header>` and the answer filled in, single-quoted. A `decision` ask has no `record`: a hook records the human's answer. |
+| `ask` | Show `intro` verbatim if present. Call `AskUserQuestion` with `questions` exactly as given, and never pass `answers`. A hook records every answer from the human's reply: record nothing yourself, and never reword a question, because an answer counts only for the exact text. |
 | `wait_human` | Show `message` verbatim, then end your turn. When the human replies, run the matching entry of `commands` (`resume`, `replan` or `abandon`). That command prints a verdict too: do its `actions` in order, then do what its `after` says. |
-| `done` | Report `report`: tasks, returns, reviews, sign-offs, the ledger and the diagram path. |
+| `done` | Report `report`: tasks, returns, reviews, every entry of `findings` (what the reviews left open), sign-offs, the ledger and the diagram path. |
 
 When `ok` is false, show `reason` and stop. If `.checkpoint/lmc` is missing, no feature is planned: say to run `/lmc-sdlc:plan <spec-path>` first.
 
 Rules:
 - Never edit under `.checkpoint/`.
 - Never answer a question for the human, and never pass `answers` to AskUserQuestion.
-- Never rephrase a command a hook denied.
-- Run `.checkpoint/lmc` bare: no `cd`, no `$(...)`.
+- When a hook denies a command, do what its message says; never look for another way to the same effect.
+- Run `.checkpoint/lmc` bare: no `cd`, no `$(...)`, no redirect into a file.

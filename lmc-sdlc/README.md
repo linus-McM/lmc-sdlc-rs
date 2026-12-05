@@ -32,9 +32,9 @@ No build step: `scripts/lmc` is a launcher that builds the Rust binary (`scripts
 /lmc-sdlc:run status
 ```
 
-`/lmc-sdlc:plan` drives `lmc next --stage plan`. Once you approve, it returns a `handoff` action and ends; it never starts the build. `/lmc-sdlc:run` drives `lmc next --stage build`. Before approval it refuses, points back to `/lmc-sdlc:plan` and changes nothing: an open approval question stays open, and `/lmc-sdlc:plan` asks it again. If you withdraw approval during the build (`replan`), planning goes back to `/lmc-sdlc:plan`. `lmc` stores the stage, so every `lmc next` keeps it.
+`/lmc-sdlc:plan` drives `lmc next --stage plan`. Once you approve, it returns a `handoff` action and ends; it never starts the build. `/lmc-sdlc:run` drives `lmc next --stage build`. Before approval it refuses, points back to `/lmc-sdlc:plan` and changes nothing: an open approval question stays open, and `/lmc-sdlc:plan` asks it again. If you withdraw approval during the build (`replan`), planning goes back to `/lmc-sdlc:plan`. `lmc` stores the stage, so every `lmc next` keeps it. `/lmc-sdlc:run status` says, before approval, how many tasks the plan has and how many open questions wait for your answer.
 
-Every decision is a question in Claude Code (AskUserQuestion). You never leave the session, and nothing needs a restart. The approval question itself lists the plan's tasks, files and checks, any irreversible action, and the path of `plan.md`. A question you have not answered stays open: `lmc next` returns the same question, with the same id, until you answer it. Only "Not yet" pauses.
+Every open point of the plan and every decision is a question in Claude Code (AskUserQuestion). You never leave the session, and nothing needs a restart. Open points come at most four to a pop-up, and each pop-up says where it is in the count ("Questions 1 to 4 of 12"). An option's label is a short phrase; the planner's full wording is its description. The approval question itself lists the plan's tasks, files and checks, any irreversible action, and the path of `plan.md`. The sign-off question says what you sign: how many tasks passed and how often one was returned, the verify result, each review verdict, and every review finding that was not fixed, with its file and line. A question you have not answered stays open: `lmc next` returns the same question, with the same id, until you answer it. Only "Not yet" pauses.
 
 The feature's slug is the spec's file name (`docs/slugify-spec.md` gives `slugify-spec`). When the file name says nothing (`spec.md`, `README.md`), it is the spec's first heading. It is at most 24 characters and is cut at a word.
 
@@ -44,11 +44,11 @@ The feature's slug is the spec's file name (`docs/slugify-spec.md` gives `slugif
 |---|---|
 | L5 coordinator (§11.3) | The session running the commands. It plans, delegates, judges and routes, and never edits code. |
 | L4 workers | The `planner` agent (writes plan.json) and the `worker` agent (one task each); both run on Opus 5.5. |
-| L3 gates (§4) | PreToolUse: no code edits before approval; `.checkpoint/` is gate-owned; pre-filled AskUserQuestion answers, stale lmc questions and forged hook calls denied. PostToolUse: flags files outside the plan. SubagentStop: a worker cannot stop until its task check passes, and the reviewer's verdict is written to the ledger from the hook payload; a PASS with a failed criterion or a finding that is not a nit is recorded as a FAIL. Stop: the session cannot end while the build has work it can do. |
+| L3 gates (§4) | PreToolUse: no code edits before approval; `.checkpoint/` is gate-owned; pre-filled AskUserQuestion answers, stale lmc questions and forged hook calls denied. PostToolUse: flags files outside the plan. SubagentStop: a worker cannot stop until its task check passes; a planner's or worker's final message over its limit (300 and 600 characters) is sent back, at most twice, with a `reply-size` row in the ledger; and the reviewer's verdict is written to the ledger from the hook payload; a PASS with a failed criterion or a finding that is not a nit is recorded as a FAIL. Stop: the session cannot end while the build has work it can do. |
 | Ledger (V-7) | `.checkpoint/log.jsonl`, append-only and written only by `lmc`. |
 | Job manifest (§7) | `.claude/jobs/<slug>.yaml`, generated at approval. |
 | Irreversibility test (§6.1) | Each irreversible action in the plan needs a deny or ask rule. If the plan names none, the action becomes a question for you. |
-| Never guess (J-4) | Uncovered requirements, placeholder checks, `TBD`/`TODO` text and the planner's assumptions all become questions. |
+| Never guess (J-4) | Placeholder checks, `TBD`/`TODO` text and the planner's assumptions all become questions. A requirement no task cites is a planner error and goes back to the planner: you are never asked whether to drop a spec rule. An answer to a planner's question goes back to the planner before approval; a choice the answer left open comes back to you as an assumption to confirm. |
 | Review (§10) | The `reviewer` agent runs on Fable 5.2 with Read/Grep/Glob only and fresh context. It judges each task, then the whole change, against the plan's requirements and against `spec.md` itself: a spec rule the work breaks fails the review even when the plan dropped it. |
 | Return cap (§11.3) | After 3 failed reviews a task is escalated and waits for you. |
 | Tiers (R-3..R-5) | Tier 0 completes on a PASS. Tier 1 needs 1 human sign-off and tier 2 needs 2 distinct humans (you type your name when asked). |
@@ -68,29 +68,30 @@ The procedure lives in the `lmc` binary (Rust, `cli/`), not in the command markd
 
 The commands only execute them and call `lmc next` again. Prompts, question options, retry caps, the diagram, review routing and tier routing are all code.
 
-The session's context stays small because the actions point at work and do not carry it. A worker's prompt names its task, and the worker reads it with `lmc task show <id>`. A reviewer's prompt names files that `lmc` wrote under `lmc/<slug>/review/`. A reviewer replies with one JSON object, which a hook records.
+The session's context stays small because the actions point at work and do not carry it. A worker's prompt names its task, and the worker reads it with `lmc task show <id>`. A reviewer's prompt names three files: the task file and the changes file that `lmc` wrote under `lmc/<slug>/review/`, and the spec. The task file holds the requirements, the answers and the recorded check, so a reviewer reads neither `plan.md` nor the ledger. A reviewer replies with one JSON object, which a hook records. A planner replies with one line and a worker with at most three sentences; a hook sends a longer reply back. The worker agent declares the six tools it needs and inherits no others.
 
 ## `.checkpoint/` protection
 
-No sandbox. `lmc init` adds two permission denies to `.claude/settings.json`, and three layers do the rest:
+No sandbox. `lmc init` adds two permission denies to `.claude/settings.json`, and three layers do the rest. It also lists its working paths (`.checkpoint/`, `lmc/`, `.claude/jobs/`, and `.claude/settings.json` when it created that file) in `.git/info/exclude`, so `git status` shows only your project and a check such as "no new files outside src/" needs no exemption for them.
 
 | Layer | What | Stops |
 |---|---|---|
 | Permission | `permissions.deny: Edit(/.checkpoint/**)`, `Edit(~/.lmc/**)` | Claude's Edit and Write tools |
-| Hook | PreToolUse on Bash | A command that names `.checkpoint` and is not a bare `.checkpoint/lmc ...` call or a plain read |
+| Hook | PreToolUse on Bash | A command that names `.checkpoint` and is not a bare `.checkpoint/lmc ...` call or a plain read. `2>&1` and a pipe into a reader such as `tail` are allowed; a redirect into a file is not. The refusal quotes the whole command and says how to run it. |
 | Seal | `~/.lmc/seals/<project>` holds a hash of state and ledger, rewritten only by `lmc` | Anything that slips past both, such as a script that writes there. `lmc` sees the broken seal, stops, and asks you whether to accept the files as they are or abandon. |
 
 The seal detects tampering but does not prevent it. For unattended or untrusted jobs, add the CHECKPOINT sandbox yourself (§5).
 
 ## Human-only decisions
 
-Approval, sign-off, retrying escalated tasks, replanning, abandoning and accepting a broken seal are all questions `lmc next` asks you through AskUserQuestion. Pick an option, or type your own answer: before approval, typed text is a change request; at sign-off, it is your name.
+The plan's open questions, approval, sign-off, retrying escalated tasks, replanning, abandoning and accepting a broken seal are all questions `lmc next` asks you through AskUserQuestion. Pick an option, or type your own answer: before approval, typed text is a change request; at sign-off, it is your name.
 
 Claude cannot answer for you:
 
-1. Each question carries a tag `[lmc <id>]`. Only the PostToolUse hook on AskUserQuestion records the answer to it, from the event Claude Code sends after you answer. It reads `tool_response.answers`, then `tool_input.answers`, then `"<question>"="<answer>"` pairs in the result text. If the event names the question but carries no answer, the ledger gets a `human-unread` row listing the event's keys. If it answers a tagged question that `lmc` is not waiting on, the ledger gets a `human-stale` row, nothing changes, and the hook tells Claude that the answer was not used.
-2. The PreToolUse hook denies an AskUserQuestion call that arrives with `answers` already filled in, a tagged question that is not the one `lmc` is waiting on (a stale question never reaches you), and any shell call to `lmc hook`.
-3. A hook decision holds in every permission mode, including bypass.
+1. Each decision carries a tag `[lmc <id>]`. Only the PostToolUse hook on AskUserQuestion records the answer to it, from the event Claude Code sends after you answer. It reads `tool_response.answers`, then `tool_input.answers`, then `"<question>"="<answer>"` pairs in the result text. If the event names the question but carries no answer, the ledger gets a `human-unread` row listing the event's keys. If it answers a tagged question that `lmc` is not waiting on, the ledger gets a `human-stale` row, nothing changes, and the hook tells Claude that the answer was not used.
+2. A plan question carries no tag. The same hook records its answer, matched by the question's exact text, as a `human` row with `kind: answer`: a picked label is stored as the planner's full option, typed words as you typed them. There is no command that records an answer. An answer to a reworded question matches nothing: the ledger gets a `human-unmatched` row and the hook tells Claude to ask the questions exactly as given.
+3. The PreToolUse hook denies an AskUserQuestion call that arrives with `answers` already filled in (before approval for every question, afterwards for every tagged one), a tagged question that is not the one `lmc` is waiting on (a stale question never reaches you), and any shell call to `lmc hook` or `lmc-bin hook`.
+4. A hook decision holds in every permission mode, including bypass.
 
 Verified live in the interactive terminal UI: after you answer, Claude Code sends a PostToolUse event for AskUserQuestion that carries the same object, keyed by the full question text, in both `tool_response.answers` and `tool_input.answers` (`{"<question> [lmc approve-3]": "Approve"}`), and the hook writes the `human` row from it. The tests replay that event shape and the two older ones.
 
@@ -100,11 +101,11 @@ Verified live in the interactive terminal UI: after you answer, Claude Code send
 |---|---|---|
 | `lmc/<slug>/spec.md` | `lmc init` | A copy of your specification |
 | `lmc/<slug>/plan.json` | `planner` agent | The plan, which is the source of truth (pinned at approval) |
-| `lmc/<slug>/plan.md` | `lmc check` | A readable view of the plan |
+| `lmc/<slug>/plan.md` | `lmc next` | A readable view of the plan |
 | `lmc/<slug>/plan.drawio` | `lmc`, or the `drawio` skill with `LMC_DIAGRAM=skill` | The diagram, recoloured by task status during the build. `lmc` redraws its own layout; in a skill drawing it recolours the task nodes and leaves the rest as drawn. |
-| `lmc/<slug>/review/<id>.json`, `<id>.patch` | `lmc next` | What a reviewer reads: the task, and the diff of its files (`FINAL.patch` holds the whole change) |
+| `lmc/<slug>/review/<id>.json`, `<id>.patch` | `lmc next` | What a reviewer reads: the task with its requirements and its recorded check, and the diff of its files against the approved commit. A new file is named, not copied. `FINAL.json` holds every requirement, every task and the verify row; `FINAL.patch` holds the whole change. |
 | `.checkpoint/state.json` | `lmc` | Phase, task states, answers, approval hashes |
-| `.checkpoint/log.jsonl` | `lmc` | The ledger |
+| `.checkpoint/log.jsonl` | `lmc` | The ledger. A `task-check` or `verify` row carries `files_sha`, a hash of the files it ran on: nothing is committed during a build, so the commit alone does not identify the code. |
 | `.checkpoint/lmc` | `lmc init` | A shim, so agents call the CLI by a fixed path |
 | `.claude/jobs/<slug>.yaml` | `lmc` at approval | The CHECKPOINT job manifest |
 
@@ -120,7 +121,7 @@ The plugin adds no project policy, isolation or Code Mode. Set up CHECKPOINT §5
 ## Develop
 
 ```sh
-(cd cli && cargo test)                     # 39 end-to-end tests; human answers replay the hook event
+(cd cli && cargo test)                     # 52 end-to-end tests; human answers replay the hook event
 (cd cli && cargo clippy --all-targets -- -D warnings)
 scripts/lmc --version                      # rebuilds scripts/lmc-bin if cli/ changed
 claude plugin validate lmc-sdlc

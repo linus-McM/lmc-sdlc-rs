@@ -31,11 +31,6 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
         "next [--stage plan|build]     the coordinator's next actions",
     ),
     (
-        "answer",
-        flow::cmd_answer,
-        "answer <id> <text>            record the human's answer",
-    ),
-    (
         "change",
         flow::cmd_change,
         "change <text>                 a change the human asked for before approval",
@@ -90,7 +85,7 @@ fn main() {
             for (_, _, help) in COMMANDS {
                 println!("  {help}");
             }
-            println!("  hook <pre-tool|post-edit|post-ask|subagent-stop|stop>\n\nHuman decisions (approve, sign-off, retry, replan, abandon) are asked with AskUserQuestion;\nonly the PostToolUse hook records the answer.");
+            println!("  hook <pre-tool|post-edit|post-ask|subagent-stop|stop>\n\nThe plan's open questions and the human decisions (approve, sign-off, retry, replan, abandon)\nare asked with AskUserQuestion; only the PostToolUse hook records an answer.");
             0
         }
         Some("--version") => {

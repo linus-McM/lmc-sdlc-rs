@@ -86,15 +86,86 @@ impl Plan {
     }
 }
 
-/// A question for the human: from the planner, or derived from the plan's structure.
+/// One option of a question: the label the human picks, what it means, and the answer lmc
+/// records when it is picked.
+#[derive(Serialize, Clone, Debug)]
+pub struct Choice {
+    pub label: String,
+    pub description: String,
+    pub answer: String,
+}
+
+/// A question for the human: from the planner, or derived from the plan's structure. `id` is what
+/// the answer is recorded under; `header` is what the human reads above the question.
 #[derive(Serialize, Clone, Debug)]
 pub struct Question {
     pub id: String,
     pub kind: String,
+    pub header: String,
     pub text: String,
-    pub options: Vec<String>,
+    pub options: Vec<Choice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+}
+
+/// The longest option label AskUserQuestion shows well.
+const LABEL_MAX: usize = 40;
+/// A label cut where a phrase ends keeps at least this much of the option.
+const LABEL_MIN: usize = 12;
+
+/// An option as a label of at most `LABEL_MAX` characters that reads as a whole phrase: the option
+/// itself when it fits, or else cut where a phrase ends, or else at a word. Never inside a word.
+pub fn label(option: &str) -> String {
+    let o = option.trim();
+    let chars: Vec<char> = o.chars().collect();
+    if chars.len() <= LABEL_MAX {
+        return o.to_string();
+    }
+    let head: String = chars[..LABEL_MAX].iter().collect();
+    let phrase = [" (", ", ", "; ", ": ", ". ", " - ", " — "]
+        .iter()
+        .filter_map(|b| head.rfind(b))
+        .max();
+    if let Some(i) = phrase {
+        let mut cut = head[..i].trim_end();
+        // Never end inside a bracket: `order (code point` reads worse than `order`.
+        while cut.matches('(').count() > cut.matches(')').count() {
+            cut = cut[..cut.rfind('(').unwrap_or(0)].trim_end();
+        }
+        if cut.chars().count() >= LABEL_MIN {
+            return cut.to_string();
+        }
+    }
+    let head: String = chars[..LABEL_MAX - 1].iter().collect();
+    let cut = if chars[LABEL_MAX - 1].is_whitespace() {
+        head.len()
+    } else {
+        head.rfind(char::is_whitespace).unwrap_or(head.len())
+    };
+    format!("{}…", head[..cut].trim_end())
+}
+
+/// The planner's options as choices: a short label, the full option as its description, and the
+/// full option as the recorded answer. Labels are unique within a question.
+fn choices(options: &[String]) -> Vec<Choice> {
+    let mut seen = HashSet::new();
+    options
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let mut l = label(o);
+            if !seen.insert(l.clone()) {
+                let short: String = l.chars().take(LABEL_MAX - 4).collect();
+                l = format!("{short} ({})", i + 1);
+                seen.insert(l.clone());
+            }
+            Choice {
+                label: l,
+                description: o.trim().to_string(),
+                answer: o.trim().to_string(),
+            }
+        })
+        .collect()
 }
 
 static PLACEHOLDER: LazyLock<Regex> =
@@ -154,12 +225,26 @@ fn derived_id(kind: &str, key: &str) -> String {
     format!("A-{}", &sha_str(&format!("{kind}:{key}"))[..6])
 }
 
-fn derived(kind: &str, key: &str, text: String, options: &[&str]) -> Question {
+fn derived(
+    kind: &str,
+    key: &str,
+    header: &str,
+    text: String,
+    options: &[(&str, &str)],
+) -> Question {
     Question {
         id: derived_id(kind, key),
         kind: kind.into(),
+        header: header.into(),
         text,
-        options: options.iter().map(|s| s.to_string()).collect(),
+        options: options
+            .iter()
+            .map(|(l, d)| Choice {
+                label: l.to_string(),
+                description: d.to_string(),
+                answer: l.to_string(),
+            })
+            .collect(),
         answer: None,
     }
 }
@@ -234,6 +319,21 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
     if let Some(hit) = cycle(&p.tasks) {
         e.push(format!("dependency cycle through {hit}"));
     }
+    // A requirement no task cites is the planner's to fix, never the human's to drop: every spec
+    // rule is a requirement, and a rule that limits the whole change belongs to every task it limits.
+    let cited: HashSet<&str> = p
+        .tasks
+        .iter()
+        .flat_map(|t| t.req.iter().map(String::as_str))
+        .collect();
+    for r in &p.requirements {
+        if !cited.contains(r.id.as_str()) {
+            e.push(format!(
+                "{}: no task cites it. Add it to the `req` of every task that must deliver or obey it; never drop a requirement",
+                r.id
+            ));
+        }
+    }
     if p.checks.is_empty() {
         e.push("checks is empty: list the full-suite commands the final verify runs".into());
     }
@@ -243,6 +343,16 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
             e.push(format!("question id {:?} must look like Q1", q.id));
         } else if !qids.insert(q.id.as_str()) {
             e.push(format!("duplicate question {}", q.id));
+        }
+        // An answer is matched to its question by the question's text.
+        let same = |o: &&PlanQuestion| o.text.trim() == q.text.trim();
+        if q.text.trim().is_empty() {
+            e.push(format!("{}: text is empty", q.id));
+        } else if p.questions.iter().filter(same).count() > 1 {
+            e.push(format!(
+                "{}: another question has the same text; ask each question once",
+                q.id
+            ));
         }
         if q.options.len() < 2 || q.options.len() > 4 {
             e.push(format!(
@@ -256,36 +366,25 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
     }
 
     let mut d = Vec::new();
-    let covered: HashSet<&str> = p
-        .tasks
-        .iter()
-        .flat_map(|t| t.req.iter().map(String::as_str))
-        .collect();
-    for r in &p.requirements {
-        if !covered.contains(r.id.as_str()) {
-            d.push(derived(
-                "coverage",
-                &r.id,
-                format!(
-                    "{} ({}) has no task. Drop it, or add a task for it?",
-                    r.id, r.text
-                ),
-                &["Drop the requirement", "Add a task that delivers it"],
-            ));
-        }
-    }
     for t in &p.tasks {
         if PLACEHOLDER.is_match(&t.check) || NULL_CHECK.is_match(&t.check) {
             d.push(derived(
                 "check",
                 &t.id,
+                &format!("{} check", t.id),
                 format!(
                     "{} ({}) has no real pass/fail check (`{}`). What proves it is done?",
                     t.id, t.title, t.check
                 ),
                 &[
-                    "A dedicated test for this task",
-                    "The existing test suite for its files",
+                    (
+                        "A dedicated test for this task",
+                        "The planner adds a focused test and makes it the task's check",
+                    ),
+                    (
+                        "The existing test suite for its files",
+                        "The check runs the tests that already cover the task's files",
+                    ),
                 ],
             ));
         }
@@ -295,11 +394,15 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
             d.push(derived(
                 "rule",
                 &a.action,
+                "Irreversible",
                 format!(
                     "`{}` cannot be undone. Deny it outright, or ask a human each time?",
                     a.action
                 ),
-                &["deny", "ask"],
+                &[
+                    ("Deny", "A deny rule blocks the action every time"),
+                    ("Ask", "A human confirms the action each time it runs"),
+                ],
             ));
         }
     }
@@ -319,8 +422,15 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
             d.push(derived(
                 "placeholder",
                 &where_,
+                "Unresolved",
                 format!("{where_} is unresolved: \"{short}\". What should it say?"),
-                &["Remove it", "Let the planner propose text for my review"],
+                &[
+                    ("Remove it", "The planner deletes the unresolved text"),
+                    (
+                        "Planner proposes text",
+                        "The planner writes the text; you see it in the plan before you approve",
+                    ),
+                ],
             ));
         }
     }
@@ -328,8 +438,18 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
         d.push(derived(
             "assumption",
             a,
-            format!("The planner assumed: {a}. Is that right?"),
-            &["confirm", "reject"],
+            "Assumption",
+            format!(
+                "The planner assumed: {}. Is that right?",
+                a.trim().trim_end_matches('.')
+            ),
+            &[
+                ("Confirm", "The assumption is right; the plan keeps it"),
+                (
+                    "Reject",
+                    "The assumption is wrong; the planner drops it and revises the plan",
+                ),
+            ],
         ));
     }
     (vec![], d)
@@ -343,14 +463,21 @@ pub fn triage(
     let (errors, derived) = validate(p);
     let (mut open, mut pending) = (Vec::new(), Vec::new());
     for q in &p.questions {
-        if !answers.contains_key(&q.id) {
-            open.push(Question {
-                id: q.id.clone(),
-                kind: "planner".into(),
-                text: q.text.clone(),
-                options: q.options.clone(),
-                answer: None,
-            });
+        let mut out = Question {
+            id: q.id.clone(),
+            kind: "planner".into(),
+            header: q.id.clone(),
+            text: q.text.trim().to_string(),
+            options: choices(&q.options),
+            answer: None,
+        };
+        match answers.get(&q.id) {
+            None => open.push(out),
+            // Answered, and still a question in the plan: the planner has not applied the answer.
+            Some(a) => {
+                out.answer = Some(a.text.clone());
+                pending.push(out);
+            }
         }
     }
     for mut q in derived {

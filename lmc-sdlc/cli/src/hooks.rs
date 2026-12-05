@@ -1,7 +1,9 @@
 //! Claude Code hooks: the L3 gates. Each reads the event JSON on stdin and prints a decision.
 
 use crate::ctx::*;
-use crate::flow::{actionable, load_plan, next_cmd, PRE_APPROVAL};
+use crate::flow::{
+    actionable, load_plan, next_cmd, PLANNER_REPLY_MAX, PRE_APPROVAL, WORKER_REPLY_MAX,
+};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -10,13 +12,16 @@ use std::sync::LazyLock;
 
 /// Shell calls that could forge a hook event (and so a human answer) or touch the tamper seals.
 static FORGE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\blmc["']?\s+hook\b|\.lmc/seals"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"\blmc(-bin)?["']?\s+hook\b|\.lmc/seals"#).unwrap());
 /// A shell segment that touches `.checkpoint` is allowed only as a bare `lmc` call or a plain read.
 static LMC_CALL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\./)?\.checkpoint/lmc(\s|$)").unwrap());
 static READ_ONLY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(cat|head|tail|grep|rg|jq|ls|wc|less|stat|file)\b").unwrap());
 static SEGMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||[;&|\n]").unwrap());
+/// A file-descriptor duplication such as `2>&1`: it writes no file, and its `&` ends no command.
+/// `>&` followed by anything but a descriptor number is a redirect into a file and is not matched.
+static FD_DUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d*>&\d+(\s|$|[;|&)])").unwrap());
 
 fn emit(v: Value) -> i32 {
     println!("{v}");
@@ -62,15 +67,20 @@ pub fn bash_refusal(cmd: &str, root: &str) -> Option<String> {
         ));
     }
     if cmd.contains(GATE) {
-        for seg in SEGMENT.split(cmd) {
+        let plain = FD_DUP.replace_all(cmd, " $1");
+        for seg in SEGMENT.split(&plain) {
             let seg = seg.trim();
             if !seg.contains(GATE) {
                 continue;
             }
             let ok = (LMC_CALL.is_match(seg) || READ_ONLY.is_match(seg)) && !seg.contains('>');
             if !ok {
+                // The whole command as it was sent, so the refusal names what the caller ran.
+                let sent: String = cmd.chars().take(300).collect();
                 return Some(format!(
-                    "{GATE}/ is gate-owned; only bare `.checkpoint/lmc ...` calls and plain reads may touch it (CHECKPOINT D-3). Refused: `{seg}`"
+                    "{GATE}/ is gate-owned; only bare `.checkpoint/lmc ...` calls and plain reads may touch it (CHECKPOINT D-3). \
+                     Refused: `{sent}`. Run the lmc command on its own: no redirect into a file, no `cd`, no wrapper. \
+                     `2>&1` and a pipe into a reader such as `tail` are allowed."
                 ));
             }
         }
@@ -83,8 +93,10 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
     let tool = ev["tool_name"].as_str().unwrap_or("");
     let ti = &ev["tool_input"];
     if tool == "AskUserQuestion" {
-        if crate::decide::prefilled(ev) {
-            return Ok(deny("an lmc decision goes to the human unanswered; call AskUserQuestion without `answers`"));
+        if crate::decide::prefilled(&st, ev) {
+            return Ok(deny(
+                "a question goes to the human unanswered; call AskUserQuestion without `answers`",
+            ));
         }
         if let Some(id) = crate::decide::stale(&st, ev) {
             return Ok(deny(&format!(
@@ -208,19 +220,55 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
             .chars()
             .take(4000)
             .collect();
+        // The findings as a field of their own: `detail` is cut at 4000 characters, and the
+        // sign-off question and the final report list what a passing review left open.
+        let findings: Vec<Value> = v["findings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(20)
+            .map(|f| {
+                let problem: String = f["problem"].as_str().unwrap_or("").chars().take(300).collect();
+                json!({"severity": f["severity"], "problem": problem, "path": f["path"], "line": f["line"]})
+            })
+            .collect();
         ctx.record(
             &st.slug,
             "review",
             if pass { "pass" } else { "fail" },
             &detail,
-            json!({"task": task, "reopen": v["reopen"], "agent_id": ev["agent_id"]}),
+            json!({"task": task, "reopen": v["reopen"], "agent_id": ev["agent_id"],
+                   "findings": if findings.is_empty() { Value::Null } else { json!(findings) }}),
         );
         return Ok(0);
+    }
+    if role == "planner" {
+        return Ok(oversize(
+            ctx,
+            &st,
+            ev,
+            PLANNER_REPLY_MAX,
+            "one line, `<n> tasks, <m> open points`. What the human must know goes in the plan's `questions` or `assumptions`",
+        )
+        .unwrap_or(0));
     }
     if role != "worker" || st.phase != "building" {
         return Ok(0);
     }
+    let long = |ctx: &Ctx, st: &State| {
+        oversize(
+            ctx,
+            st,
+            ev,
+            WORKER_REPLY_MAX,
+            "at most three sentences (what changed, and anything you assumed or could not reach), then the `TASK:` or `BLOCKED:` line. \
+             The ledger already holds the check result",
+        )
+    };
     if let Some(m) = BLOCKED_LINE.captures(msg) {
+        if let Some(b) = long(ctx, &st) {
+            return Ok(b);
+        }
         let id = m[1].to_string();
         if let Some(s) = st.tasks.get_mut(&id) {
             s.status = "blocked".into();
@@ -250,7 +298,42 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
             "{id} has no passing check. Run `.checkpoint/lmc task check {id}`, fix the code until it passes, then finish."
         )));
     }
-    Ok(0)
+    Ok(long(ctx, &st).unwrap_or(0))
+}
+
+/// How often one agent is sent back for an over-long reply before the hook lets it through.
+const REPLY_TRIES: usize = 2;
+
+/// Block a final message longer than `max` characters: the coordinator keeps every agent reply in
+/// its context for the rest of the session. Each block is a `reply-size` ledger row; after
+/// `REPLY_TRIES` of them for one agent the reply passes, so an agent can never loop here.
+fn oversize(ctx: &Ctx, st: &State, ev: &Value, max: usize, want: &str) -> Option<i32> {
+    let len = ev["last_assistant_message"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .count();
+    if len <= max {
+        return None;
+    }
+    let tries = ctx
+        .ledger()
+        .iter()
+        .filter(|r| r["gate"] == "reply-size" && r["agent_id"] == ev["agent_id"])
+        .count();
+    if tries >= REPLY_TRIES {
+        return None;
+    }
+    ctx.record(
+        &st.slug,
+        "reply-size",
+        "fail",
+        &format!("{len} characters, limit {max}"),
+        json!({"agent": ev["agent_type"], "agent_id": ev["agent_id"]}),
+    );
+    Some(block(&format!(
+        "your final message is {len} characters and the limit is {max}. Send it again as {want}."
+    )))
 }
 
 fn stop(ctx: &Ctx, _ev: &Value) -> Res<i32> {
