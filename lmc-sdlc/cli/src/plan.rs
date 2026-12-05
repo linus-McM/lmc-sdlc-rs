@@ -12,6 +12,9 @@ pub struct Req {
     pub id: String,
     #[serde(default)]
     pub text: String,
+    /// Where the spec states it: a section name or line numbers of `spec.md`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub spec: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -406,11 +409,13 @@ pub fn render_md(p: &Plan, answers: &BTreeMap<String, Answer>) -> String {
         String::new(),
         "## Requirements".into(),
     ];
-    l.extend(
-        p.requirements
-            .iter()
-            .map(|r| format!("- **{}** {}", r.id, r.text)),
-    );
+    l.extend(p.requirements.iter().map(|r| {
+        if r.spec.is_empty() {
+            format!("- **{}** {}", r.id, r.text)
+        } else {
+            format!("- **{}** {} (spec: {})", r.id, r.text, r.spec)
+        }
+    }));
     l.extend(["".into(), "## Tasks".into(), "".into()]);
     l.push("| ID | Task | Req | After | Files | Check |".into());
     l.push("|---|---|---|---|---|---|".into());

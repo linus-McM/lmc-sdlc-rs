@@ -138,6 +138,10 @@ pub struct State {
     /// `lmc next`, the Stop hook lets the session end.
     #[serde(default)]
     pub handoff: bool,
+    /// The open, unanswered decision while `lmc next` runs: if the state machine asks the same
+    /// kind again, it keeps this id, so a repeated `lmc next` re-issues the same question.
+    #[serde(skip)]
+    pub reask: Option<Pending>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -408,21 +412,23 @@ pub fn tail(text: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
-pub fn slugify(text: &str) -> String {
+/// A slug of at most `max` characters, cut at a word boundary when one fits.
+pub fn slugify(text: &str, max: usize) -> String {
     let mut s = String::new();
-    let mut dash = false;
-    for c in text.to_lowercase().chars() {
-        if c.is_ascii_alphanumeric() {
-            s.push(c);
-            dash = false;
-        } else if !dash && !s.is_empty() {
+    for word in text
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        if s.is_empty() {
+            s = word.chars().take(max).collect();
+        } else if s.len() + 1 + word.len() <= max {
             s.push('-');
-            dash = true;
+            s.push_str(word);
+        } else {
+            break;
         }
     }
-    let s = s.trim_end_matches('-');
-    let s: String = s.chars().take(48).collect();
-    let s = s.trim_end_matches('-').to_string();
     if s.is_empty() {
         "feature".into()
     } else {

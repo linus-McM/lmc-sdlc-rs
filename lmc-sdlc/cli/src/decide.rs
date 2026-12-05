@@ -15,6 +15,9 @@ pub static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[lmc ([a-z]+-\d
 
 /// Set the pending decision and return the `ask` action for it. The human may also type their own
 /// answer ("Other"); each decision says what free text means.
+///
+/// A decision of the same kind that is still open keeps its id: asking again before the human
+/// answers re-issues the same question, it does not start a new one.
 pub fn ask(
     st: &mut State,
     kind: &str,
@@ -23,8 +26,13 @@ pub fn ask(
     prompt: &str,
     options: &[(&str, &str)],
 ) -> Value {
-    st.decision_seq += 1;
-    let id = format!("{kind}-{}", st.decision_seq);
+    let id = match st.reask.take().or(st.pending.take()) {
+        Some(open) if open.kind == kind => open.id,
+        _ => {
+            st.decision_seq += 1;
+            format!("{kind}-{}", st.decision_seq)
+        }
+    };
     let question = format!("{prompt} [lmc {id}]");
     st.pending = Some(Pending {
         id,
@@ -63,11 +71,18 @@ pub fn take(ctx: &Ctx, st: &mut State) -> Option<(String, String)> {
 /// PreToolUse hook has already refused a call whose input carried answers before the human saw it.
 /// An event that names the pending decision but carries no answer is recorded as a failed
 /// `human-unread` row, so the ledger shows why `lmc next` is still waiting.
-pub fn record_answer(ctx: &Ctx, st: &State, ev: &Value) {
-    let Some(p) = &st.pending else { return };
+///
+/// An answer to a tagged question that is not the pending decision is never a decision: it is
+/// recorded as a failed `human-stale` row, and the returned text tells Claude it was not used.
+pub fn record_answer(ctx: &Ctx, st: &State, ev: &Value) -> Option<String> {
+    let pending = st.pending.as_ref();
     let mut found = false;
+    let mut stale = None;
     for (q, text) in answers_of(ev) {
-        if TAG.captures(&q).is_some_and(|m| m[1] == p.id) {
+        let Some(id) = TAG.captures(&q).map(|m| m[1].to_string()) else {
+            continue;
+        };
+        if let Some(p) = pending.filter(|p| p.id == id) {
             found = true;
             ctx.record(
                 &st.slug,
@@ -76,18 +91,35 @@ pub fn record_answer(ctx: &Ctx, st: &State, ev: &Value) {
                 &text,
                 json!({"decision": p.id, "kind": p.kind}),
             );
+        } else {
+            let waiting = pending.map_or("no question".to_string(), |p| format!("[lmc {}]", p.id));
+            ctx.record(
+                &st.slug,
+                "human-stale",
+                "fail",
+                &text,
+                json!({"decision": id, "waiting": pending.map(|p| &p.id)}),
+            );
+            stale = Some(format!(
+                "the human answered [lmc {id}], but lmc is waiting on {waiting}, so that answer was not used and \
+                 nothing changed (ledger row `human-stale`). Tell the human so, then run `{}` and do its actions.",
+                crate::flow::next_cmd(st)
+            ));
         }
     }
-    if !found && ev.to_string().contains(&format!("[lmc {}]", p.id)) {
-        ctx.record(
-            &st.slug,
-            "human-unread",
-            "fail",
-            "the AskUserQuestion event named the decision but lmc found no answer in it",
-            json!({"decision": p.id, "kind": p.kind,
-                   "keys": {"tool_input": keys(&ev["tool_input"]), "tool_response": keys(&ev["tool_response"])}}),
-        );
+    if let Some(p) = pending {
+        if !found && ev.to_string().contains(&format!("[lmc {}]", p.id)) {
+            ctx.record(
+                &st.slug,
+                "human-unread",
+                "fail",
+                "the AskUserQuestion event named the decision but lmc found no answer in it",
+                json!({"decision": p.id, "kind": p.kind,
+                       "keys": {"tool_input": keys(&ev["tool_input"]), "tool_response": keys(&ev["tool_response"])}}),
+            );
+        }
     }
+    stale
 }
 
 fn keys(v: &Value) -> Value {
@@ -142,6 +174,16 @@ pub fn answers_of(ev: &Value) -> Vec<(String, String)> {
     PAIR.captures_iter(&text)
         .map(|c| (c[1].to_string(), c[2].to_string()))
         .collect()
+}
+
+/// PreToolUse on AskUserQuestion: the id of a tagged question that is not the pending decision.
+/// Such a question is stale: its answer could not be recorded, so the human must not be asked it.
+pub fn stale(st: &State, ev: &Value) -> Option<String> {
+    let qs = ev["tool_input"]["questions"].as_array()?;
+    qs.iter()
+        .filter_map(|q| q["question"].as_str())
+        .filter_map(|t| TAG.captures(t).map(|m| m[1].to_string()))
+        .find(|id| st.pending.as_ref().map_or(true, |p| p.id != *id))
 }
 
 /// PreToolUse on AskUserQuestion: an lmc decision must reach the human unanswered.

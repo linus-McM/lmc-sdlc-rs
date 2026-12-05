@@ -5,21 +5,21 @@ allowed-tools: Bash(.checkpoint/lmc *), Bash(open *), AskUserQuestion, Agent, Sk
 ---
 Arguments: $ARGUMENTS
 
-- `status`: run `.checkpoint/lmc status` and report it. Stop.
+- `status`: run `.checkpoint/lmc status` and show its `message`. Stop.
 - Nothing: the loop. It starts the build of the approved plan, or resumes it where it stopped.
 - A spec path: say that `/lmc-sdlc:plan <spec-path>` plans and approves a spec, and `/lmc-sdlc:run` then builds it. Stop.
 
 ## Loop
-Run `.checkpoint/lmc next --stage build`. It prints one JSON verdict. Do every entry of `actions` in order, then run `.checkpoint/lmc next --stage build` again. Stop only at `wait_human` or `done`.
+Run `.checkpoint/lmc next --stage build`. It prints one JSON verdict. Do every entry of `actions` in order, then run `.checkpoint/lmc next --stage build` again. Stop only at `wait_human` or `done`. Run `lmc next` alone: never in the same message as another tool call, and only after the result of every action is back.
 
 | `kind` | Do |
 |---|---|
-| `agent` | Call `Agent` with `subagent_type` = `agent`, `description` and `prompt` verbatim. Agents listed together go in one message, so they run in parallel. |
+| `agent` | Call `Agent` with `subagent_type` = `agent`, `description` and `prompt` verbatim. Agents listed together go in one message, so they run in parallel. Do not repeat or summarise a reply: a hook has already recorded the result. |
 | `skill` | Call `Skill` with `skill` and `args`. If the skill is missing, run `fallback`. |
 | `run` | Run `command` with Bash, exactly as given, with `timeout` = `timeout_ms`. A failing exit is data for the next `lmc next`, not a stop. |
 | `open` | Run `command`. If that fails, show `message`. |
 | `ask` | Show `intro` verbatim if present. Call `AskUserQuestion` with `questions` exactly as given, and never pass `answers`. If the action has `record`, run it for each answer with `<header>` and the answer filled in, single-quoted. A `decision` ask has no `record`: a hook records the human's answer. |
-| `wait_human` | Show `message` verbatim, then end your turn. When the human replies, run the matching entry of `commands` (`resume`, `replan` or `abandon`), then continue the loop. |
+| `wait_human` | Show `message` verbatim, then end your turn. When the human replies, run the matching entry of `commands` (`resume`, `replan` or `abandon`). That command prints a verdict too: do its `actions` in order, then do what its `after` says. |
 | `done` | Report `report`: tasks, returns, reviews, sign-offs, the ledger and the diagram path. |
 
 When `ok` is false, show `reason` and stop. If `.checkpoint/lmc` is missing, no feature is planned: say to run `/lmc-sdlc:plan <spec-path>` first.

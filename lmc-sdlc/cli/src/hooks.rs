@@ -1,7 +1,7 @@
 //! Claude Code hooks: the L3 gates. Each reads the event JSON on stdin and prints a decision.
 
 use crate::ctx::*;
-use crate::flow::{actionable, load_plan, PRE_APPROVAL};
+use crate::flow::{actionable, load_plan, next_cmd, PRE_APPROVAL};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -83,11 +83,17 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
     let tool = ev["tool_name"].as_str().unwrap_or("");
     let ti = &ev["tool_input"];
     if tool == "AskUserQuestion" {
-        return Ok(if crate::decide::prefilled(ev) {
-            deny("an lmc decision goes to the human unanswered; call AskUserQuestion without `answers`")
-        } else {
-            0
-        });
+        if crate::decide::prefilled(ev) {
+            return Ok(deny("an lmc decision goes to the human unanswered; call AskUserQuestion without `answers`"));
+        }
+        if let Some(id) = crate::decide::stale(&st, ev) {
+            return Ok(deny(&format!(
+                "the question [lmc {id}] is stale: lmc is not waiting on it, so its answer could not be recorded. \
+                 Do not ask it. Run `{}` and ask exactly what it returns.",
+                next_cmd(&st)
+            )));
+        }
+        return Ok(0);
     }
     if tool == "Bash" {
         let cmd = ti["command"].as_str().unwrap_or("");
@@ -179,19 +185,29 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
                 r#"end with one JSON object {"task": "<T id or FINAL>", "verdict": "PASS"|"FAIL", "criteria": [...], "reopen": [...]}"#,
             ));
         };
-        let pass = v["verdict"]
-            .as_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("pass"));
+        let is = |x: &Value, want: &str| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(want));
+        let all = |list: &Value, key: &str, want: &str| {
+            list.as_array()
+                .map_or(true, |a| a.iter().all(|x| is(&x[key], want)))
+        };
+        // The verdict is not taken on trust: a PASS stands only when every criterion passed and
+        // every finding is a nit. Anything else is recorded as a failed review.
+        let clean = all(&v["criteria"], "result", "PASS") && all(&v["findings"], "severity", "nit");
+        let pass = is(&v["verdict"], "PASS") && clean;
+        let mut body = json!({"criteria": v["criteria"], "findings": v["findings"]});
+        if is(&v["verdict"], "PASS") && !clean {
+            body = json!({"gate": "the reviewer said PASS with a failed criterion or a finding that is not a nit; recorded as FAIL",
+                          "criteria": v["criteria"], "findings": v["findings"]});
+        }
         let task = v["task"]
             .as_str()
             .map(String::from)
             .unwrap_or_else(|| v["task"].to_string());
-        let detail: String =
-            serde_json::to_string(&json!({"criteria": v["criteria"], "findings": v["findings"]}))
-                .unwrap_or_default()
-                .chars()
-                .take(4000)
-                .collect();
+        let detail: String = serde_json::to_string(&body)
+            .unwrap_or_default()
+            .chars()
+            .take(4000)
+            .collect();
         ctx.record(
             &st.slug,
             "review",
@@ -244,9 +260,10 @@ fn stop(ctx: &Ctx, _ev: &Value) -> Res<i32> {
     }
     let done = st.tasks.values().filter(|s| s.status == "passed").count();
     Ok(block(&format!(
-        "the build loop is not complete ({done}/{} tasks, phase {}). Run `.checkpoint/lmc next` and do its actions.",
+        "the build loop is not complete ({done}/{} tasks, phase {}). Run `{}` and do its actions.",
         st.tasks.len(),
-        st.phase
+        st.phase,
+        next_cmd(&st)
     )))
 }
 
@@ -269,7 +286,7 @@ pub fn run(name: &str) -> i32 {
     let r = match name {
         "pre-tool" => pre_tool(&ctx, &ev),
         "post-edit" => post_edit(&ctx, &ev),
-        "post-ask" => crate::flow::on_answer(&ctx, &ev).map(|_| 0),
+        "post-ask" => crate::flow::on_answer(&ctx, &ev).map(|m| m.map_or(0, |m| block(&m))),
         "subagent-stop" => subagent_stop(&ctx, &ev),
         "stop" => stop(&ctx, &ev),
         other => {

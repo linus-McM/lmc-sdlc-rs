@@ -1,6 +1,6 @@
 {
   "name": "lmc-sdlc",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "CHECKPOINT framework runner: spec in, plan out (draw.io), every ambiguity resolved, one approval, then a gated build loop until done.",
   "author": { "name": "linus-McM" },
   "license": "MIT"

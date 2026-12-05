@@ -1,12 +1,34 @@
 # lmc-sdlc — Final Specification
 
-Status: Final draft v1 · 2026-12-05
+Status: Final draft v1 · 2026-12-05. This is the target design. It is not a description of the plugin in `lmc-sdlc/`; see "Implementation status" below.
 Scope: Claude Code v2.1.337 or later, Claude Opus 5.5 (`claude-opus-5-5`), Claude Fable 5.2 (`claude-fable-5-2`).
 
 Inputs:
 
 - `checkpoint-implementation-spec.html` (CHECKPOINT): the foundation.
 - The `sdlc` plugin 2.0.0 (`~/.claude/plugins/marketplaces/sdlc`): the overlay.
+
+## Implementation status
+
+The plugin in `lmc-sdlc/` (version 0.3.0) implements one slice of this design, with a different shape. `lmc-sdlc/README.md` describes what it does and is the reference for its behaviour. Do not judge a run of the plugin against the sections below.
+
+What the plugin implements:
+
+- Two commands. `/lmc-sdlc:plan <spec>` takes a finished specification as its input and copies it to `lmc/<slug>/spec.md`. A `planner` agent writes `lmc/<slug>/plan.json`, `lmc` draws `plan.drawio`, and the human answers the open questions and approves. This stands in for the Plan and Design phases and the build plan (§5, §6, §7.1). `/lmc-sdlc:run` does the build and the test exit (§7.2, §8): one `worker` per task, a task check, a fresh `reviewer` per task, `lmc verify`, a FINAL review, and tier routing with 0, 1 or 2 human sign-offs.
+- One state machine in the `lmc` binary. `lmc next` returns the actions the session performs. This replaces the phase gates `lmc gate <name>` (§2, L-1) and the orchestration contract in CLAUDE.md (§14).
+- Hooks registered by the plugin's `hooks/hooks.json`, each a call to `lmc hook <event>`: PreToolUse, PostToolUse, SubagentStop, Stop and SessionStart. This replaces the shell scripts of §3 and §12.
+- The ledger `.checkpoint/log.jsonl`, state in `.checkpoint/state.json` with the approval hashes, the job manifest `.claude/jobs/<slug>.yaml`, and a tamper seal under `~/.lmc/seals/`.
+- Human decisions through AskUserQuestion, recorded only by the PostToolUse hook.
+
+What this document specifies and the plugin does not have:
+
+- The files `intent.md`, `review.md`, `diff.patch`, `HANDOVER.md`, `.checkpoint/approved/<slug>.json`, `.lmc.toml`, `bands.toml`, `metrics.jsonl` and `lessons.md` (§3). The plugin's files are `spec.md` (the human's specification, not a Design artifact), `plan.json`, `plan.md`, `plan.drawio` and `review/` under `lmc/<slug>/`.
+- The `scout` and `judge` agents (§3). The plugin's agents are `planner`, `worker` and `reviewer`.
+- The hook scripts `lib.sh`, `guard-owned.sh`, `record-review.sh`, `no-delete.sh`, `log-denial.sh` and `repl-audit.sh`, and the TaskCompleted and PermissionDenied hooks (§3, §12).
+- `lmc gate`, `lmc plan check`, `lmc design check`, `lmc build red` and `green`, `lmc trace` and `lmc test review` (§2, §7, §8, §12). The plugin's commands are listed by `lmc --help`.
+- Separate Plan and Design phases with their own artifacts and gates (§5, §6), the `/code-review` and `/security-review` passes (TS-6), and the Deploy and Monitor flows (§9, §10).
+- The sandbox, the permissions baseline (§13) and Code Mode. The plugin adds two permission denies and leaves the rest to the project.
+- An out-of-band install of the binary (L-2). The plugin's launcher builds the binary with `cargo` on first use.
 
 ## 0. Precedence rule
 

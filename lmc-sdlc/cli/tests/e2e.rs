@@ -64,12 +64,25 @@ impl Repo {
         c.current_dir(&self.root)
             .env("LMC_ROOT", &self.root)
             .env("HOME", self.root.join(".home"))
+            .env_remove("LMC_DIAGRAM")
             .env_remove("CLAUDE_PROJECT_DIR");
         c
     }
 
     fn lmc(&self, args: &[&str]) -> Value {
         let out = self.cmd().args(args).stdin(Stdio::null()).output().unwrap();
+        last_json(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// `lmc` with the drawio skill switched on (LMC_DIAGRAM=skill).
+    fn lmc_skill(&self, args: &[&str]) -> Value {
+        let out = self
+            .cmd()
+            .env("LMC_DIAGRAM", "skill")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
         last_json(&String::from_utf8_lossy(&out.stdout))
     }
 
@@ -209,6 +222,14 @@ fn is_decision(v: &Value) -> bool {
     })
 }
 
+/// The text of the decision question in `v`.
+fn question(v: &Value) -> String {
+    action(v, "ask")["questions"][0]["question"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
 fn deny_of(v: &Value) -> &str {
     v["hookSpecificOutput"]["permissionDecision"]
         .as_str()
@@ -290,11 +311,11 @@ fn next_sends_the_planner_when_the_plan_is_missing_or_broken() {
 }
 
 #[test]
-fn diagram_is_drawn_by_the_skill_checked_and_falls_back_to_lmc() {
+fn with_the_skill_switched_on_the_diagram_is_drawn_checked_and_falls_back_to_lmc() {
     let r = Repo::new();
     r.lmc(&["init", "spec.md"]);
     r.plan(json!({}));
-    let v = r.lmc(&["next"]);
+    let v = r.lmc_skill(&["next"]);
     let skill = action(&v, "skill");
     assert_eq!(skill["skill"], "drawio");
     assert_eq!(
@@ -308,12 +329,12 @@ fn diagram_is_drawn_by_the_skill_checked_and_falls_back_to_lmc() {
         .as_array()
         .unwrap()
         .contains(&json!("task T2 has no node")));
-    let v = r.lmc(&["next"]);
+    let v = r.lmc_skill(&["next"]);
     assert!(action(&v, "skill")["args"]
         .as_str()
         .unwrap()
         .contains("task T2 has no node"));
-    let v = r.lmc(&["next"]);
+    let v = r.lmc_skill(&["next"]);
     assert!(
         !kinds(&v).contains(&"skill".to_string()),
         "lmc lays it out after two tries: {v}"
@@ -443,11 +464,10 @@ fn approve_is_human_only() {
     r.answer_q("Approve the plan? [lmc approve-999]", "Approve");
     assert_eq!(r.lmc(&["status"])["phase"], "ready");
 
-    // Dismissed: lmc waits. Resume asks again; "Not yet" waits; typed text is a change.
+    // Dismissed: the same question is asked again. "Not yet" waits; typed text is a change.
     let v = r.lmc(&["next"]);
-    assert!(kinds(&v).contains(&"wait_human".to_string()), "{v}");
-    let v = r.lmc(&["resume"]);
     assert!(is_decision(&v), "{v}");
+    assert_eq!(question(&v), q);
     r.answer(&v, "Not yet");
     assert!(kinds(&r.lmc(&["next"])).contains(&"wait_human".to_string()));
     let v = r.lmc(&["resume"]);
@@ -885,6 +905,7 @@ fn plan_stage_hands_off_at_approval_and_build_stage_resumes() {
         }
     }
     assert!(is_decision(&v), "{v}");
+    assert!(v["after"].as_str().unwrap().contains("--stage plan"), "{v}");
     r.answer(&v, "Approve");
 
     // After approval the plan stage hands off, builds nothing, and lets the session end.
@@ -910,4 +931,404 @@ fn next_rejects_an_unknown_stage() {
     r.lmc(&["init", "spec.md"]);
     let v = r.lmc(&["next", "--stage", "ship"]);
     assert_eq!(v["ok"], false);
+}
+
+// ------------------------------------------------- validation loop, iteration 1
+
+/// I1-01: a question lmc is not waiting on never reaches the human, and an answer to one is
+/// logged and reported, not dropped.
+#[test]
+fn a_stale_question_is_denied_and_a_stale_answer_is_logged() {
+    let r = Repo::new();
+    let old = ready_question(&r);
+    let new = question(&r.lmc(&["resume"])); // the human said "continue": a new question
+    assert_ne!(old, new);
+
+    let ask = |q: &str| {
+        r.hook(
+            "pre-tool",
+            json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [{"question": q}]}}),
+        )
+    };
+    let h = ask(&old);
+    assert_eq!(deny_of(&h), "deny", "{h}");
+    let why = h["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        why.contains("stale") && why.contains(".checkpoint/lmc next"),
+        "{why}"
+    );
+    assert_eq!(ask(&new), json!({}), "the open question reaches the human");
+
+    // The answer still arrives (the pop-up was already open): it is logged and Claude is told.
+    let h = r.answer_q(&old, "Approve");
+    assert_eq!(h["decision"], "block", "{h}");
+    assert!(h["reason"].as_str().unwrap().contains("not used"), "{h}");
+    assert_eq!(r.lmc(&["status"])["phase"], "ready");
+    let led = ledger(&r);
+    let row = led
+        .iter()
+        .find(|l| l["gate"] == "human-stale")
+        .expect("a human-stale row");
+    assert_eq!(row["result"], "fail");
+    assert_eq!(row["detail"], "Approve");
+    assert!(old.contains(&format!("[lmc {}]", row["decision"].as_str().unwrap())));
+    assert!(
+        !led.iter().any(|l| l["gate"] == "human"),
+        "no decision recorded"
+    );
+
+    r.answer_q(&new, "Approve");
+    assert_eq!(r.lmc(&["status"])["phase"], "building");
+}
+
+/// I1-02: `lmc next` while a decision is open returns the same question; only "Not yet" pauses.
+#[test]
+fn next_is_idempotent_while_a_decision_is_open() {
+    let r = Repo::new();
+    let q = ready_question(&r);
+    for _ in 0..2 {
+        let v = r.lmc(&["next"]);
+        assert!(is_decision(&v), "{v}");
+        assert_eq!(question(&v), q, "same question, same id");
+    }
+    assert_eq!(r.hook("stop", json!({})), json!({}), "waiting on the human");
+
+    // `resume` and `next` in one message, as the coordinator sent them in the live run.
+    r.answer_q(&q, "Not yet");
+    assert!(kinds(&r.lmc(&["next"])).contains(&"wait_human".to_string()));
+    let v = r.lmc(&["resume"]);
+    assert!(is_decision(&v), "{v}");
+    let again = r.lmc(&["next"]);
+    assert_eq!(question(&again), question(&v), "{again}");
+    r.answer(&again, "Approve");
+    assert_eq!(r.lmc(&["status"])["phase"], "building");
+
+    // A confirmation the human asked for survives `lmc next` too, and nothing is built meanwhile.
+    let c = r.lmc(&["replan"]);
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), vec!["ask"], "{v}");
+    assert_eq!(question(&v), question(&c));
+    r.answer(&v, "Replan");
+    assert_eq!(r.lmc(&["status"])["phase"], "planning");
+    let asked = ledger(&r).iter().filter(|l| l["gate"] == "human").count();
+    assert_eq!(asked, 3, "Not yet, Approve, Replan: one row per answer");
+}
+
+/// I1-03: /lmc-sdlc:run before approval refuses and leaves the state as it was.
+#[test]
+fn a_refused_build_stage_changes_nothing() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({}));
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert!(is_decision(&v), "{v}");
+    let state = r.root.join(".checkpoint/state.json");
+    let before = fs::read_to_string(&state).unwrap();
+
+    let refused = r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(refused["reason"]
+        .as_str()
+        .unwrap()
+        .contains("/lmc-sdlc:plan"));
+    assert_eq!(
+        fs::read_to_string(&state).unwrap(),
+        before,
+        "state unchanged"
+    );
+
+    let again = r.lmc(&["next", "--stage", "plan"]);
+    assert!(is_decision(&again), "the approval is asked again: {again}");
+    assert_eq!(question(&again), question(&v));
+    r.answer(&again, "Approve");
+    assert_eq!(r.lmc(&["status"])["phase"], "building");
+}
+
+/// I1-04, I1-05: the question itself shows what is approved, and "Approve" says what follows.
+#[test]
+fn the_approval_question_carries_the_plan() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({"irreversible": [{"action": "email the customer", "rule": "ask"}]}));
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    let q = question(&v);
+    for part in [
+        "Add greeting",
+        "tier 0",
+        "2 requirements, 2 tasks",
+        "T1 write greet: greet.sh; check `test -f greet.sh`",
+        "T2 check output",
+        "Irreversible: email the customer → ask",
+        "lmc/add-greeting/plan.md",
+    ] {
+        assert!(q.contains(part), "{part} missing in: {q}");
+    }
+    assert!(!q.contains('\n'), "one line: {q}");
+    let approve = &action(&v, "ask")["questions"][0]["options"][0];
+    assert_eq!(approve["label"], "Approve");
+    let d = approve["description"].as_str().unwrap();
+    assert!(d.contains("/lmc-sdlc:run"), "{d}");
+    assert!(!d.contains("Start the build"), "{d}");
+}
+
+/// I1-06: the spec is part of every review, and a PASS that carries a real finding is a FAIL.
+#[test]
+fn a_pass_with_a_real_finding_is_recorded_as_a_fail() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    let v = r.lmc(&["next"]);
+    let p = action(&v, "agent")["prompt"].as_str().unwrap().to_string();
+    assert!(p.contains("Spec: lmc/add-greeting/spec.md"), "{p}");
+
+    let review = |findings: Value| {
+        let msg = json!({"task": "T1", "verdict": "PASS",
+            "criteria": [{"req": "R1", "result": "PASS", "evidence": "greet.sh:1"}],
+            "findings": findings, "reopen": []});
+        r.hook(
+            "subagent-stop",
+            json!({"agent_type": "lmc-sdlc:reviewer", "last_assistant_message": msg.to_string()}),
+        )
+    };
+    review(
+        json!([{"severity": "minor", "problem": "mktemp is not a POSIX tool; the spec allows only POSIX tools"}]),
+    );
+    let led = ledger(&r);
+    let row = led.iter().rev().find(|l| l["gate"] == "review").unwrap();
+    assert_eq!(row["result"], "fail", "{row}");
+    assert!(row["detail"].as_str().unwrap().contains("recorded as FAIL"));
+    let v = r.lmc(&["next"]);
+    assert_eq!(
+        action(&v, "agent")["agent"],
+        "lmc-sdlc:worker",
+        "returned: {v}"
+    );
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 1);
+
+    // A nit does not fail a review.
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    review(json!([{"severity": "nit", "problem": "a comment has a typo"}]));
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["status"], "passed");
+}
+
+/// I1-09: the FINAL patch names files; a directory is never reported as absent.
+#[test]
+fn the_final_patch_lists_files_not_directories() {
+    let r = Repo::new();
+    r.approved(json!({"tasks": [{"id": "T1", "title": "write", "req": ["R1", "R2"], "files": ["greet.sh"], "check": "test -f greet.sh"}]}));
+    r.write("greet.sh", "echo hello\n");
+    fs::create_dir_all(r.root.join("extra")).unwrap();
+    r.write("extra/notes.txt", "a note\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    let patch = fs::read_to_string(r.root.join("lmc/add-greeting/review/FINAL.patch")).unwrap();
+    assert!(!patch.contains(": absent"), "{patch}");
+    assert!(patch.contains("--- new file extra/notes.txt"), "{patch}");
+    assert!(patch.contains("--- new file greet.sh"), "{patch}");
+}
+
+/// I1-10: lmc draws the diagram itself unless the human switches the drawio skill on.
+#[test]
+fn lmc_draws_the_diagram_by_default() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({}));
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), vec!["open", "ask"], "no skill, no check: {v}");
+    let xml = fs::read_to_string(r.root.join("lmc/add-greeting/plan.drawio")).unwrap();
+    assert!(xml.starts_with(r#"<mxfile host="lmc">"#), "{xml}");
+    assert!(ledger(&r).iter().any(|l| l["gate"] == "diagram"));
+}
+
+/// I1-10: a drawing made by the skill is kept during the build; only its task nodes change colour.
+#[test]
+fn a_skill_drawing_is_recoloured_in_place() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({}));
+    assert!(kinds(&r.lmc_skill(&["next"])).contains(&"skill".to_string()));
+    r.write(
+        "lmc/add-greeting/plan.drawio",
+        concat!(
+            r#"<mxfile host="app.diagrams.net"><diagram><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>"#,
+            r#"<mxCell id="a" value="T1 write greet" style="rounded=1;fillColor=#ffffff;" vertex="1" parent="1"/>"#,
+            r#"<mxCell id="b" value="T2 check output" vertex="1" parent="1"/>"#,
+            r#"<mxCell id="n" value="a note drawn by hand" style="shape=note;fillColor=#fff2cc;" vertex="1" parent="1"/>"#,
+            r#"<mxCell id="e" edge="1" source="a" target="b" parent="1"/>"#,
+            r#"</root></mxGraphModel></diagram></mxfile>"#
+        ),
+    );
+    assert_eq!(r.lmc(&["diagram", "--check"])["ok"], true);
+    let v = r.lmc_skill(&["next"]);
+    assert!(is_decision(&v), "{v}");
+    r.answer(&v, "Approve");
+    assert_eq!(
+        action(&r.lmc(&["next"]), "agent")["agent"],
+        "lmc-sdlc:worker"
+    );
+
+    let xml = fs::read_to_string(r.root.join("lmc/add-greeting/plan.drawio")).unwrap();
+    assert!(
+        xml.starts_with(r#"<mxfile host="app.diagrams.net">"#),
+        "kept: {xml}"
+    );
+    assert!(
+        xml.contains(r#"value="a note drawn by hand" style="shape=note;fillColor=#fff2cc;""#),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(
+            r##"value="T1 write greet" style="rounded=1;fillColor=#dae8fc;strokeColor=#6c8ebf;""##
+        ),
+        "T1 in progress: {xml}"
+    );
+    assert!(
+        xml.contains(r##"<mxCell style="fillColor=#f5f5f5;strokeColor=#666666;" id="b""##),
+        "T2 pending: {xml}"
+    );
+}
+
+/// I1-11: agent prompts point at the task; they do not carry it through the coordinator.
+#[test]
+fn agent_prompts_point_at_the_task() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    let v = r.lmc(&["next"]);
+    let p = action(&v, "agent")["prompt"].as_str().unwrap().to_string();
+    assert!(p.contains(".checkpoint/lmc task show T1"), "{p}");
+    assert!(
+        !p.contains("greet prints hello"),
+        "no requirement text: {p}"
+    );
+    assert!(p.len() < 700, "{} chars: {p}", p.len());
+    let shown = r.lmc(&["task", "show", "T1"]);
+    assert_eq!(shown["requirements"][0]["text"], "greet prints hello");
+    assert_eq!(shown["task"]["check"], "test -f greet.sh");
+
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["task", "check", "T1"]);
+    let v = r.lmc(&["next"]);
+    let a = action(&v, "agent");
+    assert_eq!(a["agent"], "lmc-sdlc:reviewer");
+    let p = a["prompt"].as_str().unwrap().to_string();
+    assert!(p.contains("Task: lmc/add-greeting/review/T1.json"), "{p}");
+    assert!(p.contains("and nothing else"), "{p}");
+    assert!(
+        !p.contains("greet prints hello"),
+        "no requirement text: {p}"
+    );
+    assert!(p.len() < 500, "{} chars: {p}", p.len());
+    let task = fs::read_to_string(r.root.join("lmc/add-greeting/review/T1.json")).unwrap();
+    assert!(task.contains("greet prints hello"), "{task}");
+}
+
+/// I1-12: the slug is the spec's file name, or its heading cut at a word.
+#[test]
+fn the_slug_is_short_and_never_cut_mid_word() {
+    let heading = "# Spec: `slugify.sh` — turn a page title into a wiki slug\n\nBody.\n";
+    let r = Repo::new();
+    fs::create_dir_all(r.root.join("docs")).unwrap();
+    r.write("docs/slugify-spec.md", heading);
+    assert_eq!(
+        r.lmc(&["init", "docs/slugify-spec.md"])["slug"],
+        "slugify-spec"
+    );
+
+    let r = Repo::new();
+    r.write("spec.md", heading);
+    let v = r.lmc(&["init", "spec.md"]);
+    let slug = v["slug"].as_str().unwrap();
+    assert!(slug.len() <= 24, "{slug}");
+    let full = "spec-slugify-sh-turn-a-page-title-into-a-wiki-slug";
+    assert!(
+        full.strip_prefix(slug)
+            .is_some_and(|rest| rest.starts_with('-')),
+        "whole words only: {slug}"
+    );
+    assert!(r.root.join("lmc").join(slug).join("spec.md").exists());
+}
+
+/// I1-14: the status has a line a human can read.
+#[test]
+fn status_has_a_readable_message() {
+    let r = Repo::new();
+    let m = r.lmc(&["status"])["message"].as_str().unwrap().to_string();
+    assert!(m.contains("No feature is active"), "{m}");
+    r.approved(json!({}));
+    r.lmc(&["next"]);
+    let m = r.lmc(&["status"])["message"].as_str().unwrap().to_string();
+    assert_eq!(
+        m,
+        "Add greeting (add-greeting): phase building. 0 of 2 tasks passed (T1 in progress). Continue with /lmc-sdlc:run."
+    );
+}
+
+/// I1-15: plurals, counts that match, a handoff that fits, and the stage in every `after`.
+#[test]
+fn messages_use_plurals_matching_counts_and_the_stage() {
+    let r = Repo::new();
+    let v = r.lmc(&["init", "spec.md"]);
+    assert!(
+        v["after"].as_str().unwrap().contains("next --stage plan"),
+        "{v}"
+    );
+    r.plan(json!({
+        "requirements": [{"id": "R1", "text": "greet prints hello"}],
+        "tasks": [{"id": "T1", "title": "write greet", "req": ["R1"], "files": ["greet.sh"], "check": "test -f greet.sh"}]
+    }));
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    let intro = action(&v, "ask")["intro"].as_str().unwrap().to_string();
+    assert!(
+        intro.contains("1 requirement, 1 task, 0 answered questions"),
+        "{intro}"
+    );
+    r.answer(&v, "Approve");
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    let m = action(&v, "handoff")["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        m.contains("build it until done") && !m.contains("resumes"),
+        "{m}"
+    );
+
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next", "--stage", "build"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    let v = r.lmc(&["verify"]);
+    assert!(
+        v["after"].as_str().unwrap().contains("next --stage build"),
+        "{v}"
+    );
+    let led = ledger(&r);
+    let row = led.iter().find(|l| l["gate"] == "verify").unwrap();
+    assert_eq!(row["detail"], "1 task check and 1 final check");
+    let h = r.hook("stop", json!({}));
+    assert!(
+        h["reason"].as_str().unwrap().contains("next --stage build"),
+        "{h}"
+    );
+}
+
+/// I1-17: the plugin manifest and the CLI carry one version.
+#[test]
+fn plugin_and_cli_versions_match() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.claude-plugin/plugin.json");
+    let v: Value = serde_json::from_str(&fs::read_to_string(manifest).unwrap()).unwrap();
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
 }
