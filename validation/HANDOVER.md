@@ -100,6 +100,30 @@ Ignore these run directories: `v1-L06-replan-mid-build` (aborted) and `v2-L09-ta
 - **I8-06.** The same as I7-04.
 - **I8-10.** Decision pop-ups show the internal tag (`[lmc approve-1]`); the hook matches on it.
 
+## Open: launcher findings from the hook review (apply after L10, not during a live run)
+
+Reported 2026-12-06 by another session that ran `/rust-hooks` (it changed nothing here). Findings 1
+and 2 were checked against `lmc-sdlc/scripts/lmc` at `4415036` and hold. Timings are that session's.
+
+1. **Wrapper forks before its hook fast path.** Line 4 (`here=$(cd "$(dirname "$0")" && pwd)`) runs
+   before the `[ "$1" = hook ] && [ -x "$bin" ]` test on line 13. A hook costs about 9.5 ms through
+   the wrapper against 2.2 ms for `lmc-bin` alone, on every prompt, every MCP call and twice per
+   Bash call, in every project with the plugin on. Options, measured on `hook pre-tool`:
+   a. first statement of `scripts/lmc`:
+      `case "$1" in hook) b="${0%/*}/lmc-bin"; [ -x "$b" ] && exec "$b" "$@" ;; esac` (7.2 ms);
+   b. in `hooks.json`, exec `lmc-bin` directly and fall back to `scripts/lmc` when it is missing
+      (4.5 ms; the fallback half was not run);
+   c. exec form in `hooks.json`, no shell (2.2 ms; not verified: `${CLAUDE_PLUGIN_ROOT}` in exec
+      form, and what a missing binary does under `onFailure: "block"`).
+2. **A hook can start a build.** The comment on line 10 says a hook never builds, but with no
+   `lmc-bin` and `$1 = hook` the script falls through to `stale` and runs `cargo build --release`
+   under the 10 s hook timeout. Not tested by either session.
+3. **Small:** `hooks::run` parses the whole payload before the `has_state` check (about 3.4 ms on a
+   1 MB Write payload). The path with an active feature was not timed.
+
+These change the launcher that every live run uses, so they wait until the loop has finished, and
+need gates plus at least one live run afterwards.
+
 ## How to continue
 
 When the workflow finishes, a task notification arrives with its result (`stopReason`, `validated`,
