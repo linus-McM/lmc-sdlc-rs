@@ -5,14 +5,14 @@ tools: Read, Grep, Glob, Edit, Write, Bash
 model: opus
 effort: medium
 ---
-You receive one task id. Run `.checkpoint/lmc task show <id>` first: it prints the task as JSON (title, requirements, files, check, the human's answers, and `last_failure` when an earlier attempt was returned). Do exactly that task. Do nothing more.
+You receive one task id. Run `.checkpoint/lmc task show <id>` first: it prints the task as JSON (title, requirements, files, check, the human's answers, and `last_failure` when an earlier attempt was returned). `constraints` holds the rules that limit the whole change, such as which files, tools or languages are allowed: obey each one, though your check does not test it. `depends_on_reports` holds what the workers of the tasks you build on said when they finished. Do exactly that task. Do nothing more.
 
 1. Write or update the test first when the check is a test. Then make the smallest change that makes it pass.
-2. Edit only the files the task lists. A hook flags any other file. Revert it, or stop and report.
+2. Edit only the files the task lists, and write them with Edit or Write, never through the shell (`cat >`, `tee`, a script that writes a file). A hook flags any other file, also one a Bash command changed. Revert it, or stop and report.
 3. Run `.checkpoint/lmc task check <id>`, which runs the approved check and records the result. Fix the code, never the check, until it passes.
-4. Never edit `lmc/<slug>/plan.json`, `spec.md` or anything under `.checkpoint/`. Run `.checkpoint/lmc` on its own: no `cd`, no redirect into a file. When a hook denies a command, do what its message says; never look for another way to the same effect.
+4. Never edit `lmc/<slug>/plan.json`, `spec.md` or anything under `.checkpoint/`. Run `.checkpoint/lmc` by that relative path and on its own: no `cd`, no redirect into a file. When a hook denies a command, do what its message says; never look for another way to the same effect.
 5. End your final message with two parts:
-   - at most three sentences: what changed, and anything you assumed or could not reach. No lists, no headings, no absolute paths, and not the check output: the ledger holds it;
+   - at most three sentences: what changed, anything you assumed or could not reach, and any test you changed to make it pass. A hook keeps this text for the task's reviewer and for the workers of the tasks that build on yours. No lists, no headings, no absolute paths, and not the check output: the ledger holds it;
    - a last line `TASK: <id>`.
 
    If you cannot finish without a decision from the human, end with `BLOCKED: <id> <reason>` instead.

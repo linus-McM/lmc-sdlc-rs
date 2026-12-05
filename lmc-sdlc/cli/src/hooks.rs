@@ -2,12 +2,15 @@
 
 use crate::ctx::*;
 use crate::flow::{
-    actionable, load_plan, next_cmd, PLANNER_REPLY_MAX, PRE_APPROVAL, WORKER_REPLY_MAX,
+    actionable, load_plan, next_cmd, PLANNER_REPLY_MAX, PRE_APPROVAL, REVIEWER_REPLY_MAX,
+    WORKER_REPLY_MAX,
 };
 use regex::Regex;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 /// Shell calls that could forge a hook event (and so a human answer) or touch the tamper seals.
@@ -58,6 +61,15 @@ fn rel(ctx: &Ctx, p: &str) -> Option<String> {
         .map(|r| r.to_string_lossy().replace('\\', "/"))
 }
 
+/// True when the shell segment is a bare call of this project's `lmc`: by the relative path, or
+/// by the absolute path of the same file. Another folder's `.checkpoint/lmc` is not this one.
+fn lmc_call(seg: &str, root: &str) -> bool {
+    LMC_CALL.is_match(seg)
+        || seg
+            .strip_prefix(&format!("{root}/{GATE}/lmc"))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
 /// Why a Bash command may not run, if it may not.
 pub fn bash_refusal(cmd: &str, root: &str) -> Option<String> {
     if FORGE.is_match(cmd) {
@@ -73,13 +85,14 @@ pub fn bash_refusal(cmd: &str, root: &str) -> Option<String> {
             if !seg.contains(GATE) {
                 continue;
             }
-            let ok = (LMC_CALL.is_match(seg) || READ_ONLY.is_match(seg)) && !seg.contains('>');
+            let ok = (lmc_call(seg, root) || READ_ONLY.is_match(seg)) && !seg.contains('>');
             if !ok {
                 // The whole command as it was sent, so the refusal names what the caller ran.
                 let sent: String = cmd.chars().take(300).collect();
                 return Some(format!(
                     "{GATE}/ is gate-owned; only bare `.checkpoint/lmc ...` calls and plain reads may touch it (CHECKPOINT D-3). \
-                     Refused: `{sent}`. Run the lmc command on its own: no redirect into a file, no `cd`, no wrapper. \
+                     Refused: `{sent}`. Run the lmc command on its own, by the relative path `.checkpoint/lmc` from the project \
+                     root ({root}): no redirect into a file, no `cd`, no wrapper, no other path to lmc. \
                      `2>&1` and a pipe into a reader such as `tail` are allowed."
                 ));
             }
@@ -109,10 +122,16 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
     }
     if tool == "Bash" {
         let cmd = ti["command"].as_str().unwrap_or("");
-        return Ok(match bash_refusal(cmd, &ctx.root.display().to_string()) {
-            Some(r) => deny(&r),
-            None => 0,
-        });
+        let root = ctx.root.display().to_string();
+        if let Some(r) = bash_refusal(cmd, &root) {
+            return Ok(deny(&r));
+        }
+        // A shell command names no file, so the edit gates cannot judge it before it runs. They
+        // judge it afterwards: the tree as it is now is kept, and `post-bash` compares.
+        if edits_are_gated(&st) && !lmc_only(cmd, &root) {
+            save_tree(ctx, ev);
+        }
+        return Ok(0);
     }
     let Some(path) = ti["file_path"].as_str().or(ti["notebook_path"].as_str()) else {
         return Ok(0);
@@ -166,6 +185,142 @@ fn post_edit(ctx: &Ctx, ev: &Value) -> Res<i32> {
     Ok(0)
 }
 
+// ------------------------------------------------------------------ edits made through Bash
+
+/// The phases in which a file edit is judged: before approval (no code edits at all) and during
+/// the build (only files of the plan), as for Edit and Write.
+fn edits_are_gated(st: &State) -> bool {
+    PRE_APPROVAL.contains(&st.phase.as_str()) || st.phase == "building"
+}
+
+/// True when every part of the command is a bare `lmc` call or a plain read and nothing is
+/// redirected or substituted. Such a command writes no project file of its own; what an approved
+/// check writes while `lmc task check` runs it is the plan's doing, not the caller's.
+fn lmc_only(cmd: &str, root: &str) -> bool {
+    let plain = FD_DUP.replace_all(cmd, " $1");
+    SEGMENT
+        .split(&plain)
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .all(|seg| {
+            (lmc_call(seg, root) || READ_ONLY.is_match(seg))
+                && !seg.contains(['>', '`'])
+                && !seg.contains("$(")
+        })
+}
+
+/// Files an interpreter or a package manager writes by itself. They are not code a task wrote.
+const BYPRODUCTS: [&str; 4] = ["__pycache__", ".pytest_cache", "node_modules", ".DS_Store"];
+
+/// The changed and new files of the project as git sees them, each with its size and time of
+/// change. lmc's own folders are left out. Empty outside a git repository.
+fn tree(ctx: &Ctx) -> BTreeMap<String, String> {
+    ctx.dirty()
+        .into_iter()
+        .filter(|p| ![GATE, WORK].iter().any(|d| p.starts_with(&format!("{d}/"))))
+        .map(|p| {
+            let sig = fs::metadata(ctx.root.join(&p))
+                .map(|m| format!("{}:{:?}", m.len(), m.modified().ok()))
+                .unwrap_or_else(|_| "absent".into());
+            (p, sig)
+        })
+        .collect()
+}
+
+/// Where the tree of one Bash call is kept between its PreToolUse and PostToolUse events.
+fn tree_path(ctx: &Ctx, ev: &Value) -> PathBuf {
+    let id: String = ev["tool_use_id"]
+        .as_str()
+        .unwrap_or("call")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(80)
+        .collect();
+    ctx.gate.join("tree").join(format!("{id}.json"))
+}
+
+fn save_tree(ctx: &Ctx, ev: &Value) {
+    let path = tree_path(ctx, ev);
+    let Some(dir) = path.parent() else { return };
+    let _ = fs::create_dir_all(dir);
+    // A call that never reached PostToolUse (denied later, or killed) leaves its file behind.
+    for old in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let stale = old
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() > 3600);
+        if stale {
+            let _ = fs::remove_file(old.path());
+        }
+    }
+    let _ = fs::write(path, json!(tree(ctx)).to_string());
+}
+
+/// PostToolUse on Bash: the files the command changed are judged as an Edit of them would be.
+/// Before approval any project file is a code edit; during the build a file outside every
+/// task's `files` is a `plan-sync` failure. Bash cannot be denied a write it has not made yet, so
+/// the gate records the write and tells the caller to take it back.
+fn post_bash(ctx: &Ctx, ev: &Value) -> Res<i32> {
+    let st = ctx.state()?;
+    let path = tree_path(ctx, ev);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Ok(0); // no tree was kept: an lmc call, or a phase without an edit gate
+    };
+    let _ = fs::remove_file(&path);
+    if !edits_are_gated(&st) {
+        return Ok(0);
+    }
+    let before: BTreeMap<String, String> = serde_json::from_str(&text).unwrap_or_default();
+    let mut changed: Vec<String> = tree(ctx)
+        .into_iter()
+        .filter(|(p, sig)| before.get(p) != Some(sig))
+        .map(|(p, _)| p)
+        .filter(|p| !p.split('/').any(|part| BYPRODUCTS.contains(&part)))
+        .collect();
+    let list = |files: &[String]| {
+        let mut s = files.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+        if files.len() > 8 {
+            s += &format!(" and {} more", files.len() - 8);
+        }
+        s
+    };
+    if PRE_APPROVAL.contains(&st.phase.as_str()) {
+        if changed.is_empty() {
+            return Ok(0);
+        }
+        ctx.record(
+            &st.slug,
+            "pre-approval-edit",
+            "fail",
+            &list(&changed),
+            json!({"tool": "Bash", "phase": st.phase}),
+        );
+        return Ok(block(&format!(
+            "{} changed while this Bash command ran, before the plan is approved (phase {}). No code edits before \
+             approval: if the command wrote it, take the change back now. Write only under {WORK}/{}/.",
+            list(&changed),
+            st.phase,
+            st.slug
+        )));
+    }
+    let plan = load_plan(ctx, &st)?;
+    changed.retain(|p| !plan.tasks.iter().any(|t| t.files.contains(p)));
+    if changed.is_empty() {
+        return Ok(0);
+    }
+    for p in &changed {
+        ctx.record(&st.slug, "plan-sync", "fail", p, json!({"tool": "Bash"}));
+    }
+    Ok(block(&format!(
+        "{} changed while this Bash command ran, and no task lists it in its files. If the command wrote it, take \
+         the change back, or end with `BLOCKED: <id> needs <file>` so the human can replan. Write files with Edit \
+         or Write, not through the shell.",
+        list(&changed)
+    )))
+}
+
 /// Every top-level JSON object in `text` that decodes, in order.
 fn json_objects(text: &str) -> Vec<Value> {
     let mut out = vec![];
@@ -177,6 +332,11 @@ fn json_objects(text: &str) -> Vec<Value> {
     }
     out
 }
+
+/// The longest review finding kept in the ledger and shown, whole, in the sign-off question.
+const FINDING_MAX: usize = 300;
+/// The longest worker report kept in the ledger (a reply the size gate let through after its tries).
+const REPORT_MAX: usize = 1200;
 
 static TASK_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^TASK:\s*(T\d+)\b").unwrap());
 static BLOCKED_LINE: LazyLock<Regex> =
@@ -194,9 +354,20 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
             .find(|o| o.get("verdict").is_some() && o.get("task").is_some())
         else {
             return Ok(block(
-                r#"end with one JSON object {"task": "<T id or FINAL>", "verdict": "PASS"|"FAIL", "criteria": [...], "reopen": [...]}"#,
+                r#"end with one JSON object {"task": "<T id or FINAL>", "verdict": "PASS"|"FAIL", "passed": [...], "criteria": [...], "findings": [...], "reopen": [...]}"#,
             ));
         };
+        // The coordinator keeps the reply and uses none of it: the verdict is recorded here.
+        if let Some(b) = oversize(
+            ctx,
+            &st,
+            ev,
+            REVIEWER_REPLY_MAX,
+            "one JSON object: `passed` as a list of requirement ids, `criteria` only for a requirement that fails, \
+             `evidence` as `path:line`, and each `problem` as one sentence",
+        ) {
+            return Ok(b);
+        }
         let is = |x: &Value, want: &str| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(want));
         let all = |list: &Value, key: &str, want: &str| {
             list.as_array()
@@ -206,10 +377,11 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
         // every finding is a nit. Anything else is recorded as a failed review.
         let clean = all(&v["criteria"], "result", "PASS") && all(&v["findings"], "severity", "nit");
         let pass = is(&v["verdict"], "PASS") && clean;
-        let mut body = json!({"criteria": v["criteria"], "findings": v["findings"]});
+        let mut body =
+            json!({"passed": v["passed"], "criteria": v["criteria"], "findings": v["findings"]});
         if is(&v["verdict"], "PASS") && !clean {
             body = json!({"gate": "the reviewer said PASS with a failed criterion or a finding that is not a nit; recorded as FAIL",
-                          "criteria": v["criteria"], "findings": v["findings"]});
+                          "passed": v["passed"], "criteria": v["criteria"], "findings": v["findings"]});
         }
         let task = v["task"]
             .as_str()
@@ -221,14 +393,15 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
             .take(4000)
             .collect();
         // The findings as a field of their own: `detail` is cut at 4000 characters, and the
-        // sign-off question and the final report list what a passing review left open.
+        // sign-off question and the final report list what a passing review left open. A problem
+        // is one sentence; a longer one is cut at a word, never inside one.
         let findings: Vec<Value> = v["findings"]
             .as_array()
             .into_iter()
             .flatten()
             .take(20)
             .map(|f| {
-                let problem: String = f["problem"].as_str().unwrap_or("").chars().take(300).collect();
+                let problem = clip_words(f["problem"].as_str().unwrap_or(""), FINDING_MAX);
                 json!({"severity": f["severity"], "problem": problem, "path": f["path"], "line": f["line"]})
             })
             .collect();
@@ -298,7 +471,28 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
             "{id} has no passing check. Run `.checkpoint/lmc task check {id}`, fix the code until it passes, then finish."
         )));
     }
-    Ok(long(ctx, &st).unwrap_or(0))
+    if let Some(b) = long(ctx, &st) {
+        return Ok(b);
+    }
+    // What the worker said it changed, assumed or could not reach. The coordinator does not pass
+    // it on, so it is kept here: the task's reviewer and the workers of dependent tasks read it.
+    let report = TASK_LINE.replace_all(msg, "");
+    ctx.record(
+        &st.slug,
+        "task-report",
+        "pass",
+        &clip_words(
+            &report
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            REPORT_MAX,
+        ),
+        json!({"task": id, "agent_id": ev["agent_id"]}),
+    );
+    Ok(0)
 }
 
 /// How often one agent is sent back for an over-long reply before the hook lets it through.
@@ -369,6 +563,7 @@ pub fn run(name: &str) -> i32 {
     let r = match name {
         "pre-tool" => pre_tool(&ctx, &ev),
         "post-edit" => post_edit(&ctx, &ev),
+        "post-bash" => post_bash(&ctx, &ev),
         "post-ask" => crate::flow::on_answer(&ctx, &ev).map(|m| m.map_or(0, |m| block(&m))),
         "subagent-stop" => subagent_stop(&ctx, &ev),
         "stop" => stop(&ctx, &ev),

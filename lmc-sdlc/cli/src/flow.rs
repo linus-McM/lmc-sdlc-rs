@@ -8,6 +8,7 @@ use crate::ctx::*;
 use crate::decide;
 use crate::diagram;
 use crate::plan::{self, Plan, Question};
+use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
@@ -34,6 +35,10 @@ const ASK_MAX: usize = 4;
 /// reply in its context, and the ledger already holds the result.
 pub const PLANNER_REPLY_MAX: usize = 300;
 pub const WORKER_REPLY_MAX: usize = 600;
+/// A reviewer's reply names what passed by id and spells out only what failed and what it found.
+pub const REVIEWER_REPLY_MAX: usize = 2000;
+/// A task check this short is shown whole in the approval question; a longer one is in plan.md.
+const BRIEF_CHECK_MAX: usize = 60;
 
 fn is_pre(st: &State) -> bool {
     PRE_APPROVAL.contains(&st.phase.as_str())
@@ -135,29 +140,47 @@ fn verdict(st: &State, actions: Vec<Value>) -> Value {
     v
 }
 
-fn answers_block(st: &State) -> String {
-    if st.answers.is_empty() {
-        return String::new();
-    }
+/// The answers the planner still has to apply. An answer the plan already reflects (`st.applied`)
+/// is not sent again: every byte of a prompt enters the coordinator's context twice. A plan
+/// written from nothing (`all`) gets every answer.
+fn answers_block(st: &State, all: bool) -> String {
     let lines: Vec<String> = st
         .answers
         .iter()
+        .filter(|(k, _)| all || !st.applied.contains(*k))
         .map(|(k, a)| format!("- {k}: {} → {}", a.question, a.text))
         .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let earlier = if all || st.applied.is_empty() {
+        ""
+    } else {
+        "Earlier answers are already in the plan; keep what they decided.\n"
+    };
     format!(
-        "\nThe human's answers (apply every one):\n{}\n",
+        "\nThe human's answers (apply every one):\n{}\n{earlier}",
         lines.join("\n")
     )
 }
 
-fn planner_action(st: &State, mode: &str, errors: &[String], pending: &[Question]) -> Value {
+fn planner_action(
+    ctx: &Ctx,
+    st: &State,
+    mode: &str,
+    errors: &[String],
+    pending: &[Question],
+) -> Value {
     let slug = &st.slug;
+    // The original is named so the planner knows the copy is the same document, not a second one.
+    let origin = ctx.rel(std::path::Path::new(&st.spec));
     let mut p = format!(
-        "Feature `{slug}`. Spec: {WORK}/{slug}/spec.md. Plan file: {WORK}/{slug}/plan.json.\n{}\n",
+        "Feature `{slug}`. Spec: {WORK}/{slug}/spec.md (lmc's copy of {origin}; read the copy only, once). \
+         Plan file: {WORK}/{slug}/plan.json.\n{}\n",
         match mode {
             "write" => "Write plan.json from the spec and the code it touches.",
             "fix" => "plan.json fails validation. Fix every error below and change nothing else.",
-            _ => "Revise plan.json: apply every answer below, then remove the questions and assumptions they settle.",
+            _ => "Revise plan.json with Edit: apply every answer below, then remove the questions and assumptions they settle.",
         }
     );
     if !errors.is_empty() {
@@ -181,7 +204,7 @@ fn planner_action(st: &State, mode: &str, errors: &[String], pending: &[Question
                 .join(", ")
         );
     }
-    p += &answers_block(st);
+    p += &answers_block(st, mode == "write");
     p += "\nYour final message is one line, `<n> tasks, <m> open points`, and nothing else.";
     agent("planner", &format!("{mode} plan for {slug}"), p)
 }
@@ -229,20 +252,44 @@ fn ask_action(st: &State, open: &[Question]) -> Value {
             json!({"header": q.header, "question": q.text, "multiSelect": false, "options": options})
         })
         .collect();
-    // Changes the human asked for (`C<n>`) are answers too, but not answers to a question.
-    let answered = st.answers.keys().filter(|k| !k.starts_with('C')).count();
+    // The count runs within the current round: a change the human asked for starts a new one, so
+    // the questions it raises are "1 to 4 of 4", not "8 to 11 of 11".
+    let answered = answered_questions(st).saturating_sub(st.round_base);
     let (first, last, total) = (answered + 1, answered + qs.len(), answered + open.len());
-    let range = if first == last {
+    let mut range = if first == last {
         format!("Question {first} of {total}")
     } else {
         format!("Questions {first} to {last} of {total}")
     };
+    if !changes(st).is_empty() {
+        range += " after your change";
+    }
     json!({
         "kind": "ask",
         "intro": format!("{range}: open points of the plan that need your answer before it can be approved."),
         "remaining": open.len(),
         "questions": qs,
     })
+}
+
+/// How many plan questions the human has answered. Changes they asked for (`C<n>`) are answers
+/// too, but not answers to a question.
+fn answered_questions(st: &State) -> usize {
+    st.answers.keys().filter(|k| !k.starts_with('C')).count()
+}
+
+/// The changes the human asked for before approval, oldest first: (`C<n>`, their words).
+fn changes(st: &State) -> Vec<(&str, &str)> {
+    let mut out: Vec<(usize, &str, &str)> = st
+        .answers
+        .iter()
+        .filter_map(|(k, a)| {
+            let n = k.strip_prefix('C')?.parse().ok()?;
+            Some((n, k.as_str(), a.text.as_str()))
+        })
+        .collect();
+    out.sort();
+    out.into_iter().map(|(_, k, t)| (k, t)).collect()
 }
 
 // ------------------------------------------------------------------ init / settings
@@ -492,14 +539,17 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
                 format!("{CLI} abandon"),
             ]
         };
+        let plan_md = ctx.work(&st).join("plan.md");
+        let message = match (is_pre(&st), plan_md.exists()) {
+            (true, true) => format!(
+                "Paused. The plan is in {}. Say what to change, or say continue.",
+                ctx.rel(&plan_md)
+            ),
+            (true, false) => "Paused. Say what to change, or say continue.".to_string(),
+            (false, _) => "Paused. Say continue, replan or abandon.".to_string(),
+        };
         ctx.save(&st)?;
-        return Ok(verdict(
-            &st,
-            vec![wait_human(
-                "Paused for you. Tell Claude what to change, or to continue.".into(),
-                commands,
-            )],
-        ));
+        return Ok(verdict(&st, vec![wait_human(message, commands)]));
     }
     let v = if is_pre(&st) {
         next_plan(ctx, &mut st)?
@@ -516,6 +566,7 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
         Err(errs) => {
             let missing = !plan_path(ctx, st).exists();
             return planner_round(
+                ctx,
                 st,
                 if missing { "write" } else { "fix" },
                 &if missing { vec![] } else { errs },
@@ -527,12 +578,21 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
     if !errors.is_empty() {
         st.phase = "planning".into();
         record_check(ctx, st, &text, &errors, 0, 0);
-        return planner_round(st, "fix", &errors, &[]);
+        return planner_round(ctx, st, "fix", &errors, &[]);
     }
     if st.revise {
         st.revise = false;
-        return planner_round(st, "revise", &[], &pending);
+        return planner_round(ctx, st, "revise", &[], &pending);
     }
+    // The plan is valid and no change waits: it reflects every answer whose question it no
+    // longer holds. Those answers are not sent to the planner again.
+    let waiting: BTreeSet<&str> = pending.iter().map(|q| q.id.as_str()).collect();
+    st.applied = st
+        .answers
+        .keys()
+        .filter(|k| !waiting.contains(k.as_str()))
+        .cloned()
+        .collect();
     st.phase = if open.is_empty() && pending.is_empty() {
         "ready"
     } else {
@@ -543,7 +603,7 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
         "write plan.md",
         fs::write(
             ctx.work(st).join("plan.md"),
-            plan::render_md(&plan, &st.answers),
+            plan::render_md(&plan, &st.title, &st.answers),
         ),
     )?;
     record_check(ctx, st, &text, &[], open.len(), pending.len());
@@ -590,7 +650,7 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
         return Ok(verdict(st, actions));
     }
     if !pending.is_empty() {
-        return planner_round(st, "revise", &[], &pending).map(|mut v| {
+        return planner_round(ctx, st, "revise", &[], &pending).map(|mut v| {
             if let Some(a) = v["actions"].as_array_mut() {
                 a.splice(0..0, actions);
             }
@@ -612,11 +672,15 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
         "approve",
         "Approve",
         // One line: the question carries the plan, so the intro does not carry it again.
-        "The plan is ready.".into(),
+        if changes(st).is_empty() {
+            "The plan is ready.".into()
+        } else {
+            "The plan is ready, revised for your change.".into()
+        },
         &question,
         &[
             ("Approve", approve),
-            ("Not yet", "Pause; tell Claude what to change"),
+            ("Not yet", "Pause; then say what to change"),
         ],
     ));
     Ok(verdict(st, actions))
@@ -628,6 +692,7 @@ fn skill_diagram() -> bool {
 }
 
 fn planner_round(
+    ctx: &Ctx,
     st: &mut State,
     mode: &str,
     errors: &[String],
@@ -648,7 +713,10 @@ fn planner_round(
         ));
     }
     st.planner_rounds += 1;
-    Ok(verdict(st, vec![planner_action(st, mode, errors, pending)]))
+    Ok(verdict(
+        st,
+        vec![planner_action(ctx, st, mode, errors, pending)],
+    ))
 }
 
 fn record_check(
@@ -759,8 +827,45 @@ fn task_json(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Value {
     // The latest check row of this attempt, so a reviewer does not read the ledger for it.
     let start = st.tasks.get(id).and_then(|s| s.start);
     let check = last(&led, "task-check", id, start).map(row_brief);
-    json!({"task": t, "status": st.tasks.get(id), "requirements": reqs, "answers": st.answers,
-           "check": check, "last_failure": failure, "spec": format!("{WORK}/{}/spec.md", st.slug), "cli": CLI})
+    // Rules that limit the whole change. No task cites them, so every worker and reviewer is
+    // shown them here; the final checks and the FINAL review test them.
+    let constraints: Vec<&plan::Req> = plan.requirements.iter().filter(|r| r.global).collect();
+    // What the workers said when they finished: this task's own note for its reviewer (what it
+    // assumed, what it changed in its tests), and the notes of the tasks it builds on.
+    let depends_on: Vec<Value> = t
+        .depends_on
+        .iter()
+        .filter_map(|d| worker_report(&led, d, None).map(|r| json!({"task": d, "report": r})))
+        .collect();
+    json!({"task": t, "status": st.tasks.get(id), "requirements": reqs, "constraints": constraints,
+           "answers": st.answers, "check": check, "report": worker_report(&led, id, start),
+           "depends_on_reports": depends_on, "last_failure": failure,
+           "spec": format!("{WORK}/{}/spec.md", st.slug), "cli": CLI})
+}
+
+/// The final message of the worker that finished `task`, as the SubagentStop hook recorded it.
+fn worker_report(led: &[Value], task: &str, after: Option<u64>) -> Option<String> {
+    last(led, "task-report", task, after)
+        .and_then(|r| r["detail"].as_str())
+        .filter(|d| !d.is_empty())
+        .map(String::from)
+}
+
+/// Every file git reports as changed or new, by name, without lmc's own paths and the spec the
+/// human gave. A collapsed `dir/` entry is not a file, so untracked files are listed one by one.
+fn changed_files(ctx: &Ctx, st: &State) -> Vec<String> {
+    let spec = ctx.rel(std::path::Path::new(&st.spec));
+    ctx.dirty()
+        .into_iter()
+        .filter(|f| f != &spec && !own_path(f) && !ctx.root.join(f).is_dir())
+        .collect()
+}
+
+/// True for a path lmc or Claude Code owns, not the project: `.checkpoint/`, `lmc/`, `.claude/`.
+pub fn own_path(f: &str) -> bool {
+    [GATE, WORK, ".claude"]
+        .iter()
+        .any(|d| f == *d || f.starts_with(&format!("{d}/")))
 }
 
 /// A ledger row for a reviewer: what ran, when, on which code, and the end of its output.
@@ -778,14 +883,14 @@ fn final_json(ctx: &Ctx, st: &State, plan: &Plan, files: &[String]) -> Value {
         .iter()
         .map(|t| {
             json!({"id": t.id, "title": t.title, "req": t.req, "files": t.files, "check": t.check,
-                   "status": st.tasks.get(&t.id)})
+                   "status": st.tasks.get(&t.id), "report": worker_report(&led, &t.id, None)})
         })
         .collect();
     let verify = st
         .verify_seq
         .and_then(|seq| led.iter().find(|r| r["seq"].as_u64() == Some(seq)))
         .map(row_brief);
-    json!({"task": "FINAL", "title": plan.title, "tier": plan.tier(), "requirements": plan.requirements,
+    json!({"task": "FINAL", "title": st.title, "tier": plan.tier(), "requirements": plan.requirements,
            "tasks": tasks, "checks": plan.checks, "files": files, "verify": verify, "answers": st.answers,
            "spec": format!("{WORK}/{}/spec.md", st.slug)})
 }
@@ -853,21 +958,7 @@ fn reviewer_action(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Res<Value> {
             .flat_map(|t| t.files.iter().cloned())
             .collect();
         // Every untracked file by name: a collapsed `dir/` entry is not a file the reviewer can read.
-        if let Some(s) = ctx.git(&["status", "--porcelain", "--untracked-files=all"]) {
-            for l in s.lines() {
-                let f = l.get(3..).unwrap_or("").trim().to_string();
-                let spec = ctx.rel(std::path::Path::new(&st.spec));
-                if !f.is_empty()
-                    && f != spec
-                    && !f.starts_with(GATE)
-                    && !f.starts_with(WORK)
-                    && !f.starts_with(".claude")
-                    && !ctx.root.join(&f).is_dir()
-                {
-                    files.insert(f);
-                }
-            }
-        }
+        files.extend(changed_files(ctx, st));
         let files = files.into_iter().collect::<Vec<_>>();
         let body = final_json(ctx, st, plan, &files);
         (
@@ -894,7 +985,8 @@ fn reviewer_action(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Res<Value> {
     let patch = write_patch(ctx, st, id, &files)?;
     let p = format!(
         "Review {scope} of feature `{slug}`.\nTask: {task}\nChanges: {patch}\nSpec: {WORK}/{slug}/spec.md\n\
-         Reply with exactly one JSON object whose \"task\" is \"{id}\", and nothing else.",
+         Reply with exactly one JSON object whose \"task\" is \"{id}\", and nothing else: `passed` ids, failed \
+         `criteria`, `findings`. A hook refuses more than {REVIEWER_REPLY_MAX} characters.",
         slug = st.slug,
         task = ctx.rel(&path)
     );
@@ -1186,13 +1278,14 @@ fn signoff_brief(ctx: &Ctx, st: &State) -> String {
                 (Some(p), None) => format!(" {p}"),
                 _ => String::new(),
             };
+            // The finding as the hook stored it, in full: the human reads it before signing.
             s += &format!(
                 " [{} {}{at}] {}",
                 f["task"].as_str().unwrap_or("?"),
                 f["severity"].as_str().unwrap_or("finding"),
-                diagram::clip(f["problem"].as_str().unwrap_or("").trim(), 200)
+                f["problem"].as_str().unwrap_or("").trim()
             );
-            if !s.ends_with('.') {
+            if !s.ends_with(['.', '…', '!', '?']) {
                 s.push('.');
             }
         }
@@ -1210,10 +1303,23 @@ fn report(ctx: &Ctx, st: &State) -> Value {
         .filter(|r| r["gate"] == "review")
         .map(|r| json!({"task": r["task"], "result": r["result"]}))
         .collect();
+    // lmc commits nothing: the report names what is left in the working tree for the human.
+    let files = changed_files(ctx, st);
+    let commit = if ctx.git(&["rev-parse", "--git-dir"]).is_none() {
+        "This folder is not a git repository; nothing was committed.".to_string()
+    } else if files.is_empty() {
+        "The working tree has no uncommitted change.".to_string()
+    } else {
+        format!(
+            "Nothing is committed: lmc never commits. {} changed or new; review and commit them yourself.",
+            if files.len() == 1 { "1 file is".to_string() } else { format!("{} files are", files.len()) }
+        )
+    };
     json!({
         "title": st.title, "abandoned": st.abandoned,
         "tasks": st.tasks.iter().map(|(k, s)| json!({"id": k, "status": s.status, "returns": s.returns})).collect::<Vec<_>>(),
         "reviews": reviews, "findings": open_findings(&led, st), "signoffs": st.signoffs,
+        "files": files, "commit": commit,
         "ledger": ctx.rel(&ctx.ledger_path()),
         "diagram": ctx.rel(&ctx.work(st).join("plan.drawio")),
     })
@@ -1335,6 +1441,8 @@ fn add_change(ctx: &Ctx, st: &mut State, text: &str) -> String {
     st.revise = true;
     st.held = false;
     st.phase = "planning".into();
+    // The questions this change raises are counted from 1.
+    st.round_base = answered_questions(st);
     ctx.record(&st.slug, "change", "pass", text, json!({"question": id}));
     id
 }
@@ -1342,7 +1450,7 @@ fn add_change(ctx: &Ctx, st: &mut State, text: &str) -> String {
 fn summary(ctx: &Ctx, st: &State, plan: &Plan) -> Res<String> {
     let humans = ["no human", "1 human", "2 humans"][plan.tier().clamp(0, 2) as usize];
     let mut l = vec![
-        format!("{} — tier {} ({humans} at review)", plan.title, plan.tier()),
+        format!("{} — tier {} ({humans} at review)", st.title, plan.tier()),
         format!(
             "{}, {}, {}",
             n(plan.requirements.len(), "requirement"),
@@ -1385,13 +1493,46 @@ fn summary(ctx: &Ctx, st: &State, plan: &Plan) -> Res<String> {
 fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
     const TASKS: usize = 6;
     const FILES: usize = 4;
+    // One name throughout: the spec's heading, as in the status, the sign-off and the report.
     let mut s = format!(
         "{} (tier {}, {}, {}).",
-        plan.title,
+        st.title,
         plan.tier(),
         n(plan.requirements.len(), "requirement"),
         n(plan.tasks.len(), "task")
     );
+    // After a change request the question says where the change went, so the human can check it
+    // was applied without opening plan.md.
+    for (id, text) in changes(st) {
+        let word = Regex::new(&format!(r"\b{id}\b")).expect("an id is a valid pattern");
+        let cited: Vec<&str> = plan
+            .requirements
+            .iter()
+            .filter(|r| word.is_match(&r.spec) || word.is_match(&r.text))
+            .map(|r| r.id.as_str())
+            .collect();
+        let tasks: Vec<&str> = plan
+            .tasks
+            .iter()
+            .filter(|t| t.req.iter().any(|r| cited.contains(&r.as_str())))
+            .map(|t| t.id.as_str())
+            .collect();
+        // No double quote in the question: the text form of an answer event pairs on them.
+        let text = clip_words(text, 120).replace('"', "'");
+        s += &if cited.is_empty() {
+            format!(" Your change {id} ('{text}'): no requirement cites it; check plan.md before you approve.")
+        } else {
+            format!(
+                " Your change {id} ('{text}') is in {}{}.",
+                id_list(&cited),
+                if tasks.is_empty() {
+                    String::new()
+                } else {
+                    format!(", built by {}", id_list(&tasks))
+                }
+            )
+        };
+    }
     for t in plan.tasks.iter().take(TASKS) {
         let mut files = t
             .files
@@ -1403,12 +1544,14 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
         if t.files.len() > FILES {
             files += &format!(" +{} more", t.files.len() - FILES);
         }
-        s += &format!(
-            " {} {}: {files}; check `{}`.",
-            t.id,
-            t.title,
-            diagram::clip(&t.check, 80)
-        );
+        // A short check is shown whole. A long one is not clipped to a prefix that says nothing
+        // (five checks of one plan began `python3 -m unittest -v tests.test_… && python3 -c "…`):
+        // it is in plan.md, in full.
+        s += &format!(" {} {}: {files}", t.id, t.title);
+        if t.check.chars().count() <= BRIEF_CHECK_MAX && !t.check.contains('\n') {
+            s += &format!("; check `{}`", t.check);
+        }
+        s.push('.');
     }
     if plan.tasks.len() > TASKS {
         s += &format!(" And {} more.", n(plan.tasks.len() - TASKS, "task"));
@@ -1420,7 +1563,21 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
             a.rule.as_deref().unwrap_or("UNDECIDED")
         );
     }
-    s + &format!(" Full plan: {}.", ctx.rel(&ctx.work(st).join("plan.md")))
+    s + &format!(
+        " Full plan, with every check: {}.",
+        ctx.rel(&ctx.work(st).join("plan.md"))
+    )
+}
+
+/// `R1`, `R1 and R2`, `R1, R2 and 3 more`.
+fn id_list(ids: &[&str]) -> String {
+    match ids {
+        [a] => a.to_string(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, c] => format!("{a}, {b} and {c}"),
+        [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+        [] => String::new(),
+    }
 }
 
 pub fn cmd_summary(ctx: &Ctx, _args: &[String]) -> Res<Value> {
@@ -1480,10 +1637,7 @@ fn stop_ask(st: &mut State, why: &str) -> Value {
         &[
             ("Replan", "Withdraw approval and change the plan"),
             ("Abandon", "End the feature"),
-            (
-                "Not yet",
-                "Pause; fix it outside, then tell Claude to continue",
-            ),
+            ("Not yet", "Pause; fix it outside, then say continue"),
         ],
     );
     verdict(st, vec![a])
@@ -1536,6 +1690,7 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<()> {
             st.revise = true;
             st.held = true;
             st.diagram = DiagramState::default();
+            st.round_base = answered_questions(st);
             ctx.record(&st.slug, "replan", "pass", "approval withdrawn", json!({}));
         }
         (_, "Abandon") => abandon(ctx, st),
@@ -1631,6 +1786,16 @@ fn approve_plan(ctx: &Ctx, st: &mut State) -> Res<()> {
 /// The human asks to continue after "Not yet".
 pub fn cmd_resume(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     let mut st = ctx.state()?;
+    // The ledger shows that a pause ended and how; a resume with nothing paused is not a row.
+    if st.held {
+        ctx.record(
+            &st.slug,
+            "resume",
+            "pass",
+            "the pause ended with `lmc resume`",
+            json!({"phase": st.phase}),
+        );
+    }
     st.held = false;
     st.pending = None;
     ctx.save(&st)?;
@@ -1777,18 +1942,21 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
             );
         }
     }
+    // A final check is named by its number (`F1`, as in plan.md). Its command is printed only
+    // when it fails: a passing check's command is text nobody in the session needs again.
     let mut final_fail = vec![];
-    for c in &plan.checks {
+    for (i, c) in plan.checks.iter().enumerate() {
+        let fid = format!("F{}", i + 1);
         let (code, out) = run_shell(&ctx.root, c, 1800);
-        results.push(json!({"check": c, "exit": code}));
+        results.push(json!({"check": fid, "exit": code}));
         if code != 0 {
-            final_fail.push(json!({"check": c, "tail": tail(&out, 40)}));
+            final_fail.push(json!({"check": fid, "command": c, "tail": tail(&out, 40)}));
             ctx.record(
                 &st.slug,
                 "verify",
                 "fail",
                 &tail(&out, 20),
-                json!({"check": c}),
+                json!({"check": c, "id": fid}),
             );
         }
     }
@@ -1810,9 +1978,10 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
         .into();
         st.verify_escalated = reopened.is_empty();
         ctx.save(&st)?;
+        results.retain(|r| r["exit"] != 0);
         return fail_with(
             "verification failed",
-            json!({"results": results, "reopened": reopened, "final_failures": final_fail, "after": format!("run `{}`", next_cmd(&st))}),
+            json!({"failed": results, "reopened": reopened, "final_failures": final_fail, "after": format!("run `{}`", next_cmd(&st))}),
         );
     }
     st.verify_escalated = false;
@@ -1824,20 +1993,21 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let passed = format!(
+        "{} and {}",
+        n(plan.tasks.len(), "task check"),
+        n(plan.checks.len(), "final check")
+    );
     st.verify_seq = Some(ctx.record(
         &st.slug,
         "verify",
         "pass",
-        &format!(
-            "{} and {}",
-            n(plan.tasks.len(), "task check"),
-            n(plan.checks.len(), "final check")
-        ),
+        &passed,
         json!({"head": ctx.head(), "files_sha": files_hash(ctx, &all_files)}),
     ));
     ctx.save(&st)?;
     Ok(
-        json!({"ok": true, "results": results, "phase": "final_review", "after": format!("run `{}`", next_cmd(&st))}),
+        json!({"ok": true, "passed": passed, "phase": "final_review", "after": format!("run `{}`", next_cmd(&st))}),
     )
 }
 

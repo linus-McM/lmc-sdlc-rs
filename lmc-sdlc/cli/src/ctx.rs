@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -138,6 +138,13 @@ pub struct State {
     /// `lmc next`, the Stop hook lets the session end.
     #[serde(default)]
     pub handoff: bool,
+    /// Ids of the answers the plan already reflects. A planner prompt carries only the others.
+    #[serde(default)]
+    pub applied: BTreeSet<String>,
+    /// How many plan questions were answered before the current round of questions began (a round
+    /// starts at init and at every change the human asks for). The pop-up count starts after it.
+    #[serde(default)]
+    pub round_base: usize,
     /// The open, unanswered decision while `lmc next` runs: if the state machine asks the same
     /// kind again, it keeps this id, so a repeated `lmc next` re-issues the same question.
     #[serde(skip)]
@@ -335,6 +342,39 @@ impl Ctx {
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// Every path git reports as changed, deleted or new, relative to the project root, with
+    /// untracked files listed one by one. Empty when the project is not a git repository.
+    pub fn dirty(&self) -> Vec<String> {
+        let (Some(status), Some(prefix)) = (
+            self.git(&[
+                "-c",
+                "core.quotepath=false",
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+            ]),
+            self.git(&["rev-parse", "--show-prefix"]),
+        ) else {
+            return vec![];
+        };
+        // Porcelain paths are relative to the repository root, which can lie above the project.
+        let prefix = prefix.trim();
+        status
+            .lines()
+            .filter_map(|l| l.get(3..))
+            .map(|p| {
+                p.rsplit(" -> ")
+                    .next()
+                    .unwrap_or(p)
+                    .trim()
+                    .trim_matches('"')
+            })
+            .filter_map(|p| p.strip_prefix(prefix))
+            .filter(|p| !p.is_empty())
+            .map(String::from)
+            .collect()
+    }
+
     pub fn head(&self) -> Option<String> {
         self.git(&["rev-parse", "--short", "HEAD"])
             .map(|s| s.trim().to_string())
@@ -410,6 +450,24 @@ fn hex(b: &[u8]) -> String {
 pub fn tail(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// `text` in at most `max` characters: whole when it fits, or else cut at a word and ended with
+/// an ellipsis. Never cut inside a word when a word boundary exists.
+pub fn clip_words(text: &str, max: usize) -> String {
+    let t = text.trim();
+    let chars: Vec<char> = t.chars().collect();
+    if chars.len() <= max {
+        return t.to_string();
+    }
+    let head: String = chars[..max.saturating_sub(1)].iter().collect();
+    let cut = if chars[max.saturating_sub(1)].is_whitespace() {
+        head.len()
+    } else {
+        head.rfind(char::is_whitespace).unwrap_or(head.len())
+    };
+    let kept = head[..cut].trim_end_matches(|c: char| c.is_whitespace() || ",;:([".contains(c));
+    format!("{kept}…")
 }
 
 /// A slug of at most `max` characters, cut at a word boundary when one fits.

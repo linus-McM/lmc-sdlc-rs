@@ -104,7 +104,7 @@ pub fn render(p: &Plan, st: &State, open: &[Question]) -> String {
     let cur = PHASES.iter().position(|(k, _)| *k == st.phase).unwrap_or(0);
     d.vertex(
         "title",
-        &h(&format!("{} — tier {}", p.title, p.tier())),
+        &h(&format!("{} — tier {}", st.title, p.tier())),
         40,
         20,
         900,

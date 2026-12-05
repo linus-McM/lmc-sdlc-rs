@@ -15,6 +15,11 @@ pub struct Req {
     /// Where the spec states it: a section name or line numbers of `spec.md`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub spec: String,
+    /// A rule that limits the whole change (which files, tools or languages are allowed). No task
+    /// cites it: every worker is shown it, the final checks test it once, and the FINAL review
+    /// judges it once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub global: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -46,6 +51,9 @@ pub struct Irreversible {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct PlanQuestion {
     pub id: String,
+    /// What the human reads above the question: one or two words, 12 characters or fewer.
+    #[serde(default)]
+    pub header: Option<String>,
     #[serde(default)]
     pub text: String,
     #[serde(default)]
@@ -145,8 +153,33 @@ pub fn label(option: &str) -> String {
     format!("{}…", head[..cut].trim_end())
 }
 
-/// The planner's options as choices: a short label, the full option as its description, and the
-/// full option as the recorded answer. Labels are unique within a question.
+/// The longest header AskUserQuestion shows.
+const HEADER_MAX: usize = 12;
+
+/// The header of a planner question: the planner's own, cut to whole words that fit, or else
+/// `Question`. Never the id (`Q1`), which tells the human nothing.
+fn header(q: &PlanQuestion) -> String {
+    let mut out = String::new();
+    for word in q.header.as_deref().unwrap_or("").split_whitespace() {
+        let len = out.chars().count() + word.chars().count() + usize::from(!out.is_empty());
+        if len > HEADER_MAX {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    if out.is_empty() {
+        "Question".into()
+    } else {
+        out
+    }
+}
+
+/// The planner's options as choices: a short label, the full option as its description when the
+/// label had to be cut (a description that only repeats the label is left empty), and the full
+/// option as the recorded answer. Labels are unique within a question.
 fn choices(options: &[String]) -> Vec<Choice> {
     let mut seen = HashSet::new();
     options
@@ -159,10 +192,15 @@ fn choices(options: &[String]) -> Vec<Choice> {
                 l = format!("{short} ({})", i + 1);
                 seen.insert(l.clone());
             }
+            let full = o.trim().to_string();
             Choice {
+                description: if l == full {
+                    String::new()
+                } else {
+                    full.clone()
+                },
                 label: l,
-                description: o.trim().to_string(),
-                answer: o.trim().to_string(),
+                answer: full,
             }
         })
         .collect()
@@ -320,16 +358,18 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
         e.push(format!("dependency cycle through {hit}"));
     }
     // A requirement no task cites is the planner's to fix, never the human's to drop: every spec
-    // rule is a requirement, and a rule that limits the whole change belongs to every task it limits.
+    // rule is a requirement. A rule that limits the whole change is marked `global` instead of
+    // being cited (and tested) by every task: the final checks and the FINAL review cover it once.
     let cited: HashSet<&str> = p
         .tasks
         .iter()
         .flat_map(|t| t.req.iter().map(String::as_str))
         .collect();
     for r in &p.requirements {
-        if !cited.contains(r.id.as_str()) {
+        if !cited.contains(r.id.as_str()) && !r.global {
             e.push(format!(
-                "{}: no task cites it. Add it to the `req` of every task that must deliver or obey it; never drop a requirement",
+                "{}: no task cites it. Add it to the `req` of the task that delivers it, or set `\"global\": true` on it \
+                 when it limits the whole change; never drop a requirement",
                 r.id
             ));
         }
@@ -466,7 +506,7 @@ pub fn triage(
         let mut out = Question {
             id: q.id.clone(),
             kind: "planner".into(),
-            header: q.id.clone(),
+            header: header(q),
             text: q.text.trim().to_string(),
             options: choices(&q.options),
             answer: None,
@@ -525,9 +565,23 @@ pub fn levels(tasks: &[Task]) -> BTreeMap<String, usize> {
         .collect()
 }
 
-pub fn render_md(p: &Plan, answers: &BTreeMap<String, Answer>) -> String {
+/// `body` as a fenced code block. The fence is longer than any run of backticks in the body, so
+/// a command that holds `|` or backticks is shown as written.
+fn fenced(body: &str) -> Vec<String> {
+    let (mut run, mut longest) = (0, 0);
+    for c in body.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat(longest.max(2) + 1);
+    vec![format!("{fence}sh"), body.to_string(), fence, String::new()]
+}
+
+/// plan.md: the plan as the human reads it before approving. `title` is the feature's one name.
+/// Tasks are a list, not a table: a check command holds `|`, which splits a table row.
+pub fn render_md(p: &Plan, title: &str, answers: &BTreeMap<String, Answer>) -> String {
     let mut l = vec![
-        format!("# Plan: {}", p.title),
+        format!("# Plan: {title}"),
         String::new(),
         format!(
             "Tier {} · generated by lmc from plan.json — do not edit",
@@ -535,37 +589,55 @@ pub fn render_md(p: &Plan, answers: &BTreeMap<String, Answer>) -> String {
         ),
         String::new(),
         "## Requirements".into(),
+        String::new(),
     ];
     l.extend(p.requirements.iter().map(|r| {
-        if r.spec.is_empty() {
-            format!("- **{}** {}", r.id, r.text)
-        } else {
-            format!("- **{}** {} (spec: {})", r.id, r.text, r.spec)
+        let mut s = format!("- **{}** {}", r.id, r.text);
+        if r.global {
+            s += " (global)";
         }
+        if !r.spec.is_empty() {
+            s += &format!(" (spec: {})", r.spec);
+        }
+        s
     }));
-    l.extend(["".into(), "## Tasks".into(), "".into()]);
-    l.push("| ID | Task | Req | After | Files | Check |".into());
-    l.push("|---|---|---|---|---|---|".into());
-    for t in &p.tasks {
-        let after = if t.depends_on.is_empty() {
-            "—".to_string()
-        } else {
-            t.depends_on.join(", ")
-        };
-        l.push(format!(
-            "| {} | {} | {} | {} | {} | `{}` |",
-            t.id,
-            t.title,
-            t.req.join(", "),
-            after,
-            t.files.join("<br>"),
-            t.check
-        ));
+    if p.requirements.iter().any(|r| r.global) {
+        l.extend([
+            String::new(),
+            "A requirement marked (global) limits the whole change. No task cites it: every worker is shown it, \
+             and the final checks and the FINAL review test it."
+                .into(),
+        ]);
     }
-    l.extend(["".into(), "## Final checks".into()]);
-    l.extend(p.checks.iter().map(|c| format!("- `{c}`")));
+    l.extend(["".into(), "## Tasks".into(), "".into()]);
+    for t in &p.tasks {
+        l.extend([format!("### {} {}", t.id, t.title), String::new()]);
+        l.push(format!("- Requirements: {}", t.req.join(", ")));
+        if !t.depends_on.is_empty() {
+            l.push(format!("- After: {}", t.depends_on.join(", ")));
+        }
+        l.push(format!(
+            "- Files: {}",
+            t.files
+                .iter()
+                .map(|f| format!("`{f}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        if let Some(n) = t.notes.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            let n = n.split_whitespace().collect::<Vec<_>>().join(" ");
+            l.push(format!("- Notes for the worker: {n}"));
+        }
+        l.extend(["- Check:".into(), String::new()]);
+        l.extend(fenced(&t.check));
+    }
+    l.extend(["## Final checks".into(), String::new()]);
+    for (i, c) in p.checks.iter().enumerate() {
+        l.extend([format!("F{}:", i + 1), String::new()]);
+        l.extend(fenced(c));
+    }
     if !p.irreversible.is_empty() {
-        l.extend(["".into(), "## Irreversible actions".into()]);
+        l.extend(["## Irreversible actions".into(), String::new()]);
         l.extend(p.irreversible.iter().map(|a| {
             format!(
                 "- {} → {}",
@@ -573,18 +645,21 @@ pub fn render_md(p: &Plan, answers: &BTreeMap<String, Answer>) -> String {
                 a.rule.as_deref().unwrap_or("UNDECIDED")
             )
         }));
+        l.push(String::new());
     }
     if !p.assumptions.is_empty() {
-        l.extend(["".into(), "## Assumptions".into()]);
+        l.extend(["## Assumptions".into(), String::new()]);
         l.extend(p.assumptions.iter().map(|a| format!("- {a}")));
+        l.push(String::new());
     }
     if !answers.is_empty() {
-        l.extend(["".into(), "## Answers".into()]);
+        l.extend(["## Answers".into(), String::new()]);
         l.extend(
             answers
                 .iter()
                 .map(|(k, a)| format!("- **{k}** {} → {}", a.question, a.text)),
         );
+        l.push(String::new());
     }
-    l.join("\n") + "\n"
+    l.join("\n").trim_end().to_string() + "\n"
 }

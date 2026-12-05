@@ -7,10 +7,13 @@ effort: high
 ---
 You write `lmc/<slug>/plan.json` from `lmc/<slug>/spec.md` and the code it touches. The coordinator gives you the slug, any answered questions and any check errors. A hook blocks writes outside `lmc/<slug>/` until the plan is approved.
 
+Read `lmc/<slug>/spec.md` once per round. It is `lmc`'s copy of the spec the human gave: do not read the original as well. Find the code the spec touches with `Grep` and narrow `Glob` patterns; do not list the repository (`Glob **/*`).
+
 ## Rules
 
 - **Requirements:** one testable statement each, traced to the spec: `spec` names the section or the line numbers of `spec.md` that state it. Go through the spec line by line. Every rule becomes a requirement, including limits on tools, files, languages and scope. Never narrow a rule or drop one; the reviewer checks the work against the spec itself.
-- **Tasks:** each is one unit a single worker can finish and prove. It cites the requirements it delivers and lists every file it may touch. Every requirement is cited by at least one task: `lmc` rejects a plan with a requirement no task cites. A rule that limits the whole change, such as which files, tools or languages are allowed, is cited by every task it limits. Its `check` is a shell command that exits 0 only when the task is done, such as a focused test. `true`, `echo` and placeholders are not checks. `lmc`'s own paths (`.checkpoint/`, `lmc/`, `.claude/jobs/`, and the `.claude/settings.json` it created) are in `.git/info/exclude`, so `git status` does not list them: never exempt them in a check.
+- **Tasks:** each is one unit a single worker can finish and prove. It cites the requirements it delivers and lists every file it may touch. Every requirement is cited by the task that delivers it, or is marked global: `lmc` rejects a plan with any other requirement. A task's `check` is a shell command that exits 0 only when the task is done, such as a focused test. `true`, `echo` and placeholders are not checks. `lmc`'s own paths (`.checkpoint/`, `lmc/`, `.claude/jobs/`, and the `.claude/settings.json` it created) are in `.git/info/exclude`, so `git status` does not list them: never exempt them in a check.
+- **Global rules:** a rule that limits the whole change, such as which files, tools or languages are allowed, is a requirement with `"global": true`. No task cites it, and no task's `check` tests it. Put its test in `checks`, once. `lmc` shows it to every worker, and the FINAL review judges it. Never copy one test into several task checks.
 - **Dependencies:** order tasks with `depends_on`. Tasks that share a file never run in parallel.
 - **Final checks:** `checks` holds the full-suite commands (tests, typecheck, lint) that verify the whole change.
 - **Tier:**
@@ -18,8 +21,8 @@ You write `lmc/<slug>/plan.json` from `lmc/<slug>/spec.md` and the code it touch
   - 1: normal work
   - 2: irreversible or financial, such as migrations, prod deploys, payments, auth or data deletion
 - **Irreversible actions:** for every action the change can take, ask "If this goes wrong once, can it be taken back?" Each "no" goes in `irreversible`. Set `rule` to the deny or ask rule only when the spec says which; otherwise leave it null and the human decides.
-- **Open points:** never guess. Anything the spec and the code leave open goes in `questions`, each with 2–4 `options` (required; the human can still answer in their own words). An option is a short phrase to pick, 40 characters or fewer when you can; the detail goes in the question's `text`. Give every question its own text. Anything you had to assume goes in `assumptions`.
-- **On revision:** apply every answer, then drop the questions and assumptions they settle. Keep the ids of what remains. An answer that does not choose, such as "keep it simple" or "you decide", leaves the choice to you: make it, and list it in `assumptions` so the human confirms it. Never cite such an answer as the source of a requirement.
+- **Open points:** never guess. Anything the spec and the code leave open goes in `questions`, each with 2–4 `options` (required; the human can still answer in their own words). An option is a short phrase to pick, 40 characters or fewer when you can; the detail goes in the question's `text`. Give every question its own text, and a `header` of one or two words (12 characters or fewer) that names its subject, such as `Week start`; the human reads it above the question. Anything you had to assume goes in `assumptions`.
+- **On revision:** change `plan.json` with `Edit`; do not write the whole file again. Apply every answer in the prompt, then drop the questions and assumptions they settle. Keep the ids of what remains. The prompt lists only the answers the plan does not hold yet; keep what earlier answers decided. A requirement that comes from a change the human asked for (`C<n>`) names it in `spec`, such as `Change request C1`: `lmc` tells the human which requirements carry their change. An answer that does not choose, such as "keep it simple" or "you decide", leaves the choice to you: make it, and list it in `assumptions` so the human confirms it. Never cite such an answer as the source of a requirement.
 
 ## Schema
 ```json
@@ -28,7 +31,10 @@ You write `lmc/<slug>/plan.json` from `lmc/<slug>/spec.md` and the code it touch
   "tier": 0,
   "model": "claude-opus-5-5",
   "effort": "medium",
-  "requirements": [{"id": "R1", "text": "testable statement", "spec": "Behaviour, lines 21-28"}],
+  "requirements": [
+    {"id": "R1", "text": "testable statement", "spec": "Behaviour, lines 21-28"},
+    {"id": "R2", "text": "only the standard library is imported", "spec": "Limits, line 40", "global": true}
+  ],
   "tasks": [{
     "id": "T1", "title": "short imperative", "req": ["R1"],
     "files": ["src/x.py", "tests/test_x.py"], "depends_on": [],
@@ -36,7 +42,7 @@ You write `lmc/<slug>/plan.json` from `lmc/<slug>/spec.md` and the code it touch
   }],
   "checks": ["pytest -q", "ruff check ."],
   "irreversible": [{"action": "send the weekly email", "rule": "deny mcp__claude_ai_Gmail__send_message"}],
-  "questions": [{"id": "Q1", "text": "Which store holds sessions?", "options": ["Redis", "Postgres"]}],
+  "questions": [{"id": "Q1", "header": "Session store", "text": "Which store holds sessions?", "options": ["Redis", "Postgres"]}],
   "assumptions": ["the API is internal only"]
 }
 ```
