@@ -760,6 +760,12 @@ fn stop(ctx: &Ctx, _ev: &Value) -> Res<i32> {
 pub fn run(name: &str) -> i32 {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
+    // With the project named in the environment the payload cannot change where the state is,
+    // so a project without a feature skips parsing it (a Write payload can be megabytes).
+    let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty());
+    if (set("LMC_ROOT") || set("CLAUDE_PROJECT_DIR")) && !Ctx::discover().has_state() {
+        return 0;
+    }
     let ev: Value = serde_json::from_str(&input).unwrap_or(json!({}));
     if std::env::var("CLAUDE_PROJECT_DIR").map_or(true, |v| v.is_empty()) {
         if let Some(cwd) = ev["cwd"].as_str() {

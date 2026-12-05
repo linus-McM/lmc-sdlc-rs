@@ -4878,3 +4878,247 @@ fn a_human_step_outside_the_repo_needs_no_files() {
     let p = action(&v, "agent")["prompt"].as_str().unwrap().to_string();
     assert!(p.contains("T1: files is empty"), "{p}");
 }
+
+// ------------------------------------------------------------------ the launcher and hooks.json
+
+const HOOKS: [&str; 7] = [
+    "prompt",
+    "pre-tool",
+    "post-edit",
+    "post-bash",
+    "post-ask",
+    "subagent-stop",
+    "stop",
+];
+
+/// A copy of the plugin's launcher in a folder whose path has a space, with stale `cli/`
+/// sources, a stand-in `lmc-bin` that prints its arguments, and stand-in `cargo` and `dirname`
+/// on PATH that record each call in `calls`.
+struct Plugin {
+    tmp: TempDir,
+    root: PathBuf,
+    project: PathBuf,
+    path: String,
+}
+
+impl Plugin {
+    fn new() -> Plugin {
+        let tmp = tempdir();
+        let root = tmp.0.join("my plugin");
+        let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        fs::create_dir_all(root.join("cli/src")).unwrap();
+        fs::copy(real.join("scripts/lmc"), root.join("scripts/lmc")).unwrap();
+        fs::write(root.join("cli/src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(root.join("cli/Cargo.toml"), "[package]\n").unwrap();
+        let fake = tmp.0.join("fakebin");
+        fs::create_dir_all(&fake).unwrap();
+        let calls = tmp.0.join("calls");
+        let exe = |p: &Path, body: &str| {
+            fs::write(p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            Command::new("chmod").arg("755").arg(p).status().unwrap();
+        };
+        let rec = |name: &str| format!("echo {name} >> '{}'", calls.display());
+        exe(&fake.join("cargo"), &format!("{}\nexit 1", rec("cargo")));
+        exe(
+            &fake.join("dirname"),
+            &format!("{}\nexec /usr/bin/dirname \"$@\"", rec("dirname")),
+        );
+        let project = tmp.0.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let p = Plugin {
+            path: format!("{}:/usr/bin:/bin", fake.display()),
+            tmp,
+            root,
+            project,
+        };
+        p.bin(true);
+        p
+    }
+
+    fn bin(&self, present: bool) {
+        let b = self.root.join("scripts/lmc-bin");
+        if present {
+            fs::write(&b, "#!/bin/sh\necho \"stand-in $*\"\n").unwrap();
+            Command::new("chmod").arg("755").arg(&b).status().unwrap();
+        } else {
+            let _ = fs::remove_file(&b);
+        }
+    }
+
+    fn feature(&self, on: bool) {
+        let gate = self.project.join(".checkpoint");
+        if on {
+            fs::create_dir_all(&gate).unwrap();
+            fs::write(gate.join("state.json"), "{}").unwrap();
+        } else {
+            let _ = fs::remove_dir_all(&gate);
+        }
+    }
+
+    /// The stand-ins called since the last `run`.
+    fn calls(&self) -> String {
+        let f = self.tmp.0.join("calls");
+        let s = fs::read_to_string(&f).unwrap_or_default();
+        let _ = fs::remove_file(&f);
+        s
+    }
+
+    /// Runs `args` under the stand-ins; returns the exit code, stdout and stderr.
+    fn run(&self, args: &[&str], dir: &Path) -> (i32, String, String) {
+        self.calls();
+        let out = Command::new(args[0])
+            .args(&args[1..])
+            .current_dir(dir)
+            .env("PATH", &self.path)
+            .env("CLAUDE_PLUGIN_ROOT", &self.root)
+            .env("CLAUDE_PROJECT_DIR", &self.project)
+            .env_remove("LMC_ROOT")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+}
+
+/// H-01: with `lmc-bin` in place, a hook through the launcher starts it before anything forks.
+/// A `$0` without a slash skips the fast path and still runs the binary.
+#[test]
+fn launcher_runs_a_hook_without_forking_first() {
+    let p = Plugin::new();
+    let lmc = p.root.join("scripts/lmc");
+    let r = p.run(&["sh", lmc.to_str().unwrap(), "hook", "pre-tool"], &p.project);
+    assert_eq!(r, (0, "stand-in hook pre-tool\n".into(), String::new()));
+    assert_eq!(p.calls(), "", "the launcher forked before the hook ran");
+
+    let r = p.run(&["sh", "lmc", "hook", "stop"], &p.root.join("scripts"));
+    assert_eq!(r, (0, "stand-in hook stop\n".into(), String::new()));
+}
+
+/// H-02: with no `lmc-bin`, a hook never builds. A project without a feature is left alone; with
+/// one, PreToolUse fails closed and the rest report a non-blocking error. A session start builds.
+#[test]
+fn a_hook_never_builds() {
+    let p = Plugin::new();
+    p.bin(false);
+    let lmc = p.root.join("scripts/lmc");
+    let lmc = lmc.to_str().unwrap();
+    for h in HOOKS {
+        p.feature(false);
+        let r = p.run(&[lmc, "hook", h], &p.project);
+        assert_eq!(r, (0, String::new(), String::new()), "{h}");
+        assert!(!p.calls().contains("cargo"), "{h} started a build");
+        p.feature(true);
+        let (code, out, err) = p.run(&[lmc, "hook", h], &p.project);
+        assert_eq!(code, if h == "pre-tool" { 2 } else { 1 }, "{h}: {err}");
+        assert_eq!(out, "", "{h}");
+        assert_eq!(
+            err,
+            "lmc-sdlc: lmc is not built, so its gates cannot run; a new Claude Code session builds it.\n",
+            "{h}"
+        );
+        assert!(!p.calls().contains("cargo"), "{h} started a build");
+    }
+    p.run(&[lmc, "--version"], &p.project);
+    assert!(p.calls().contains("cargo"), "a session start builds");
+}
+
+/// H-01/H-02: every hook command in the real hooks.json, run as Claude Code runs it (`sh -c`,
+/// plugin path with a space), starts `lmc-bin` itself, falls back to the launcher without it,
+/// and is still a forged hook call to the Bash gate.
+#[test]
+fn hooks_json_commands_start_the_binary_and_fall_back_to_the_launcher() {
+    let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hooks/hooks.json");
+    let cfg: Value = serde_json::from_str(&fs::read_to_string(real).unwrap()).unwrap();
+    let mut seen = Vec::new();
+    for groups in cfg["hooks"].as_object().unwrap().values() {
+        for g in groups.as_array().unwrap() {
+            for h in g["hooks"].as_array().unwrap() {
+                let cmd = h["command"].as_str().unwrap();
+                let Some(name) = cmd.rsplit(" hook ").next().filter(|_| cmd.contains(" hook "))
+                else {
+                    continue;
+                };
+                seen.push(name.to_string());
+                let p = Plugin::new();
+                let r = p.run(&["sh", "-c", cmd], &p.project);
+                assert_eq!(r, (0, format!("stand-in hook {name}\n"), String::new()), "{cmd}");
+                assert_eq!(p.calls(), "", "{cmd} went through the launcher");
+                // Claude Code also puts the path into the command as text.
+                let text = cmd.replace("${CLAUDE_PLUGIN_ROOT}", p.root.to_str().unwrap());
+                let r = p.run(&["sh", "-c", &text], &p.project);
+                assert_eq!(r, (0, format!("stand-in hook {name}\n"), String::new()), "{text}");
+
+                p.bin(false);
+                let r = p.run(&["sh", "-c", cmd], &p.project);
+                assert_eq!(r, (0, String::new(), String::new()), "{cmd}");
+                p.feature(true);
+                let (code, _, err) = p.run(&["sh", "-c", cmd], &p.project);
+                assert_eq!(code, if name == "pre-tool" { 2 } else { 1 }, "{cmd}: {err}");
+                assert!(err.contains("lmc is not built"), "{cmd}: {err}");
+                assert!(!p.calls().contains("cargo"), "{cmd} started a build");
+
+                let repo = Repo::new();
+                repo.lmc(&["init", "spec.md"]);
+                let v = repo.hook(
+                    "pre-tool",
+                    json!({"tool_name": "Bash", "tool_input": {"command": cmd}}),
+                );
+                assert_eq!(deny_of(&v), "deny", "{cmd}: {v}");
+            }
+        }
+    }
+    seen.sort();
+    let mut want: Vec<String> = HOOKS.iter().map(|h| h.to_string()).collect();
+    want.sort();
+    assert_eq!(seen, want);
+}
+
+/// H-03: with the project named in the environment and no feature, every hook exits 0 at once,
+/// whatever the payload; without it, the payload's cwd still finds the feature.
+#[test]
+fn hooks_without_a_feature_ignore_the_payload() {
+    let r = Repo::new();
+    let big = json!({"tool_name": "Write", "cwd": "/",
+        "tool_input": {"file_path": r.path("x"), "content": "x".repeat(1 << 20)}})
+    .to_string();
+    for h in HOOKS.iter().copied().chain(["no-such-hook"]) {
+        for payload in [big.as_str(), "not json"] {
+            let mut child = r
+                .cmd()
+                .env_remove("LMC_ROOT")
+                .env("CLAUDE_PROJECT_DIR", &r.root)
+                .args(["hook", h])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(0), "{h}");
+            assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{h}");
+        }
+    }
+    r.lmc(&["init", "spec.md"]);
+    let mut child = Command::new(LMC)
+        .current_dir("/")
+        .env_remove("LMC_ROOT")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .env("HOME", r._tmp.0.join("home"))
+        .args(["hook", "pre-tool"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ev = json!({"cwd": r.root, "tool_name": "Write",
+        "tool_input": {"file_path": r.path("src.rs"), "content": "x"}});
+    child.stdin.take().unwrap().write_all(ev.to_string().as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(deny_of(&v), "deny", "{v}");
+}
