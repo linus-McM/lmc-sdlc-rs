@@ -17,6 +17,8 @@ pub const PLANNER_CAP: u32 = 3;
 pub const DIAGRAM_TRIES: u32 = 2;
 /// Under $HOME: the tamper seals, one per project.
 pub const SEAL_DIR: &str = ".lmc/seals";
+/// The seal line that keeps why a broken seal broke.
+const BROKEN: &str = "broken\t";
 
 /// An expected refusal. `main` turns it into `{"ok": false, "reason": ..., ...extra}`.
 #[derive(Debug)]
@@ -76,6 +78,10 @@ pub struct Answer {
     /// later one (a change the human asked for, above all) is the decision in force.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub seq: u64,
+    /// For a change before approval: task id → `flow::task_print` of the plan it changed, so the
+    /// approval question can show a change that moved tasks and cites no requirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<BTreeMap<String, String>>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -99,6 +105,12 @@ pub struct Approved {
     pub tier: i64,
     #[serde(default)]
     pub head: Option<String>,
+    /// The approved plan.json and spec.md themselves, so the human can restore them after a
+    /// change and the question can say what changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_text: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -198,6 +210,10 @@ pub struct State {
     /// session runs `lmc`, the ledger gets a `session` row: what ran in the session before is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The change outside lmc the ledger last recorded (a broken seal or a changed approved
+    /// plan): one row when it is found, one when it is resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alarm: Option<String>,
     /// The files that were changed or new, and not committed, when the feature began.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<String>,
@@ -295,7 +311,7 @@ impl Ctx {
     pub fn save(&self, st: &State) -> Res<()> {
         io("create .checkpoint", fs::create_dir_all(&self.gate))?;
         let _lock = self.lock();
-        let intact = self.seal_problem().is_none();
+        let intact = self.hold_seal();
         let tmp = self.gate.join("state.json.tmp");
         let body = serde_json::to_string_pretty(st).expect("state serialises") + "\n";
         io("write state", fs::write(&tmp, body))?;
@@ -342,7 +358,7 @@ impl Ctx {
     pub fn record(&self, job: &str, gate: &str, result: &str, detail: &str, extra: Value) -> u64 {
         let _ = fs::create_dir_all(&self.gate);
         let _lock = self.lock();
-        let intact = self.seal_problem().is_none();
+        let intact = self.hold_seal();
         let seq = self.ledger().len() as u64;
         let mut row = json!({"ts": now(), "job": job, "gate": gate, "result": result, "detail": detail, "seq": seq});
         if let (Value::Object(r), Value::Object(e)) = (&mut row, extra) {
@@ -384,13 +400,21 @@ impl Ctx {
         hex(&h.finalize())
     }
 
-    /// Record the current state and ledger as lmc's own writes.
+    /// Record the current state and ledger as lmc's own writes. The seal holds the digest of
+    /// both, then the hash of the state and of each ledger row, so a broken seal can name what
+    /// changed.
     pub fn reseal(&self) {
         let p = self.seal_path();
         if let Some(d) = p.parent() {
             let _ = fs::create_dir_all(d);
         }
-        let _ = fs::write(p, self.digest());
+        let mut seal = vec![
+            self.digest(),
+            sha_file(&self.state_path()).unwrap_or_default(),
+        ];
+        let ledger = fs::read_to_string(self.ledger_path()).unwrap_or_default();
+        seal.extend(ledger.lines().map(sha_str));
+        let _ = fs::write(p, seal.join("\n") + "\n");
     }
 
     /// `Some(reason)` when state or ledger changed outside lmc. A broken seal stays broken (lmc's
@@ -400,19 +424,89 @@ impl Ctx {
         self.seal_problem()
     }
 
+    /// `true` when the seal is intact. A broken seal keeps the reason it was found with: lmc's
+    /// own writes after it must not show up as changes outside lmc.
+    fn hold_seal(&self) -> bool {
+        let Some(why) = self.seal_problem() else {
+            return true;
+        };
+        let p = self.seal_path();
+        let seal = fs::read_to_string(&p).unwrap_or_default();
+        if !seal.lines().any(|l| l.starts_with(BROKEN)) {
+            let first = seal.lines().next().unwrap_or_default();
+            if let Some(d) = p.parent() {
+                let _ = fs::create_dir_all(d);
+            }
+            let _ = fs::write(&p, format!("{first}\n{BROKEN}{why}\n"));
+        }
+        false
+    }
+
     fn seal_problem(&self) -> Option<String> {
         if !self.has_state() {
             return None;
         }
-        match fs::read_to_string(self.seal_path()) {
-            Ok(s) if s.trim() == self.digest() => None,
-            Ok(_) => Some(
-                ".checkpoint/ changed outside lmc (state or ledger edited by hand or by a tool)"
-                    .into(),
-            ),
+        let seal = match fs::read_to_string(self.seal_path()) {
+            Ok(s) => s,
             Err(_) => {
-                Some(".checkpoint/ has no seal: it was created or restored outside lmc".into())
+                return Some(
+                    ".checkpoint/ has no seal: it was created or restored outside lmc".into(),
+                )
             }
+        };
+        let mut lines = seal.lines();
+        if lines.next().map(str::trim) == Some(self.digest().as_str()) {
+            return None;
+        }
+        if let Some(why) = seal.lines().find_map(|l| l.strip_prefix(BROKEN)) {
+            return Some(why.to_string());
+        }
+        let what = match lines.next() {
+            Some(state) => self.seal_diff(state, lines.collect()),
+            None => "state or ledger edited by hand or by a tool".into(),
+        };
+        Some(format!(".checkpoint/ changed outside lmc: {what}"))
+    }
+
+    /// What differs from the sealed state and ledger: the state, the first edited ledger row,
+    /// rows added at the end or rows removed.
+    fn seal_diff(&self, state: &str, rows: Vec<&str>) -> String {
+        let mut what = vec![];
+        if sha_file(&self.state_path()).as_deref() != Some(state) {
+            what.push("state.json was edited".to_string());
+        }
+        let ledger = fs::read_to_string(self.ledger_path()).unwrap_or_default();
+        let now: Vec<&str> = ledger.lines().collect();
+        let name = |i: usize| {
+            let r: Value = serde_json::from_str(now[i]).unwrap_or(Value::Null);
+            let seq = r["seq"]
+                .as_u64()
+                .map_or(format!("{}", i + 1), |s| s.to_string());
+            match r["gate"].as_str() {
+                Some(g) => format!("seq {seq} ({g})"),
+                None => format!("line {}", i + 1),
+            }
+        };
+        if let Some(i) = (0..now.len().min(rows.len())).find(|&i| sha_str(now[i]) != rows[i]) {
+            what.push(format!("ledger row {} was edited", name(i)));
+        } else if now.len() > rows.len() {
+            let added = now.len() - rows.len();
+            what.push(format!(
+                "{added} ledger {} added, from {}",
+                if added == 1 { "row was" } else { "rows were" },
+                name(rows.len())
+            ));
+        } else if now.len() < rows.len() {
+            let gone = rows.len() - now.len();
+            what.push(format!(
+                "{gone} ledger {} removed from the end",
+                if gone == 1 { "row was" } else { "rows were" }
+            ));
+        }
+        if what.is_empty() {
+            "state or ledger edited by hand or by a tool".into()
+        } else {
+            what.join("; ")
         }
     }
     pub fn git(&self, args: &[&str]) -> Option<String> {

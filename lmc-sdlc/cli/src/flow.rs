@@ -77,7 +77,104 @@ fn tampered(ctx: &Ctx, st: &State) -> Option<String> {
     if sha_file(&w.join("spec.md")).as_deref() != Some(a.spec.as_str()) {
         bad.push("spec.md");
     }
-    (!bad.is_empty()).then(|| format!("approved {} changed after approval", bad.join(" and ")))
+    if bad.is_empty() {
+        return None;
+    }
+    // The question names what changed in the plan, so the human need not hunt for it.
+    let mut fields = vec![];
+    if bad.contains(&"plan.json") {
+        let now = fs::read_to_string(w.join("plan.json")).ok();
+        let parse = |t: &str| serde_json::from_str::<Value>(t).ok();
+        match (
+            a.plan_text.as_deref().and_then(parse),
+            now.as_deref().and_then(parse),
+        ) {
+            (Some(was), Some(is)) => json_diff(&was, &is, String::new(), &mut fields),
+            (_, None) => fields.push("plan.json is missing or not JSON".to_string()),
+            _ => {}
+        }
+    }
+    let mut r = format!("approved {} changed after approval", bad.join(" and "));
+    if !fields.is_empty() {
+        const MAX: usize = 5;
+        let more = fields.len().saturating_sub(MAX);
+        fields.truncate(MAX);
+        r += &format!(" (changed: {}", fields.join(", "));
+        if more > 0 {
+            r += &format!(" and {more} more");
+        }
+        r.push(')');
+    }
+    Some(r)
+}
+
+/// The paths at which two JSON values differ. A list of objects with an `id` pairs them by id.
+fn json_diff(was: &Value, is: &Value, at: String, out: &mut Vec<String>) {
+    let join = |k: &str| {
+        if at.is_empty() {
+            k.to_string()
+        } else {
+            format!("{at}.{k}")
+        }
+    };
+    match (was, is) {
+        (Value::Object(a), Value::Object(b)) => {
+            let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+            for k in keys {
+                let n = Value::Null;
+                json_diff(a.get(k).unwrap_or(&n), b.get(k).unwrap_or(&n), join(k), out);
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            let id = |v: &Value| v["id"].as_str().map(str::to_string);
+            if a.iter().chain(b).all(|v| id(v).is_some()) {
+                let mut ids: Vec<String> = a.iter().filter_map(id).collect();
+                ids.extend(
+                    b.iter()
+                        .filter_map(id)
+                        .filter(|i| !a.iter().any(|v| id(v).as_ref() == Some(i))),
+                );
+                for i in ids {
+                    let find =
+                        |l: &Vec<Value>| l.iter().find(|v| id(v).as_deref() == Some(&i)).cloned();
+                    match (find(a), find(b)) {
+                        (Some(x), Some(y)) => json_diff(&x, &y, format!("{at} {i}"), out),
+                        (Some(_), None) => out.push(format!("{at} {i} removed")),
+                        (None, _) => out.push(format!("{at} {i} added")),
+                    }
+                }
+            } else if a != b {
+                out.push(at);
+            }
+        }
+        _ if was != is => out.push(at),
+        _ => {}
+    }
+}
+
+/// Put back the approved plan.json and spec.md, as the human chose.
+fn restore_approved(ctx: &Ctx, st: &mut State) {
+    let Some(a) = st.approved.clone() else { return };
+    let w = ctx.work(st);
+    let mut put = vec![];
+    for (file, text) in [("plan.json", &a.plan_text), ("spec.md", &a.spec_text)] {
+        if let Some(t) = text {
+            if fs::write(w.join(file), t).is_ok() {
+                put.push(file);
+            }
+        }
+    }
+    let back = tampered(ctx, st).is_none();
+    if back {
+        st.alarm = None;
+    }
+    ctx.record(
+        &st.slug,
+        "restore",
+        if back { "pass" } else { "fail" },
+        &format!("the human restored the approved {}", put.join(" and ")),
+        json!({"files": put}),
+    );
 }
 
 fn guard_tamper(ctx: &Ctx, st: &State) -> Res<()> {
@@ -500,6 +597,16 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
     let mut decision_seq = 0;
     if ctx.has_state() {
         let mut st = ctx.state()?;
+        // The active feature's own spec is no other feature: the plan loop goes on.
+        let same = |a: &str| {
+            let a = PathBuf::from(a);
+            a == spec
+                || fs::canonicalize(&a).is_ok_and(|c| fs::canonicalize(&spec).is_ok_and(|d| c == d))
+        };
+        if st.phase != "done" && same(&st.spec) {
+            return Ok(json!({"ok": true, "slug": st.slug, "resumed": true,
+                "message": format!("{} is the active feature; its plan loop goes on.", st.title)}));
+        }
         if st.phase != "done" {
             // The human asked for another spec, not for this build: the turn ends at the refusal,
             // as after a handoff, and the Stop hook does not send it into the active feature.
@@ -691,17 +798,22 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
         None => false,
     };
     if let Some(why) = ctx.broken_seal() {
+        raise_alarm(ctx, &mut st, "seal", &why);
+        // The question names the edited file or row: the human must see what they accept.
         let a = decide::ask(
-                &mut st,
-                "seal",
-                "Tampering",
-                format!("{why}. Look at .checkpoint/state.json and .checkpoint/log.jsonl before you answer."),
-                ".checkpoint/ was changed outside lmc. Accept it as it is now?",
-                &[
-                    ("Accept it", "Treat the current state and ledger as genuine and continue"),
-                    ("Abandon", "End the feature"),
-                ],
-            );
+            &mut st,
+            "seal",
+            "Tampering",
+            "Look at .checkpoint/state.json and .checkpoint/log.jsonl before you answer.".into(),
+            &format!("{why}. Accept it as it is now?"),
+            &[
+                (
+                    "Accept it",
+                    "Treat the current state and ledger as genuine and continue",
+                ),
+                ("Abandon", "End the feature"),
+            ],
+        );
         let v = verdict(&st, vec![a]);
         ctx.save(&st)?;
         return Ok(v);
@@ -1477,14 +1589,28 @@ fn review_or_pause(ctx: &Ctx, st: &mut State, plan: &Plan, id: &str) -> Res<Valu
 
 fn next_build(ctx: &Ctx, st: &mut State) -> Res<Value> {
     if let Some(r) = tampered(ctx, st) {
-        return Ok(stop_ask(st, &format!("{r}. Restore it, or replan.")));
+        raise_alarm(ctx, st, "tamper", &r);
+        let restore = st.approved.as_ref().is_some_and(|a| a.plan_text.is_some());
+        let what = if restore {
+            "Restore the approved version, or replan."
+        } else {
+            "Restore it by hand, or replan."
+        };
+        return Ok(stop_ask(st, &format!("{r}. {what}"), restore));
     }
+    clear_alarm(
+        ctx,
+        st,
+        "tamper",
+        "the approved plan.json and spec.md are in place again",
+    );
     let plan = load_plan(ctx, st)?;
     match st.phase.as_str() {
         "building" => next_building(ctx, st, &plan),
         "verifying" if st.verify_escalated => Ok(stop_ask(
             st,
             "A final check fails while every task check passes. Fix the plan's final checks (replan) or the environment.",
+            false,
         )),
         "verifying" => Ok(verdict(st, vec![run(format!("{CLI} verify"), 600_000)])),
         "final_review" => next_final(ctx, st, &plan),
@@ -2106,6 +2232,7 @@ fn next_final(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                 "The final review failed without naming a task to reopen: {}",
                 why_text(&detail)
             ),
+            false,
         ));
     }
     for id in &reopen {
@@ -2419,6 +2546,7 @@ fn record_plan_answers(ctx: &Ctx, st: &mut State, ev: &Value) -> (bool, Option<S
                 text: text.clone(),
                 question: q.text.clone(),
                 seq,
+                tasks: None,
             },
         );
         changed = true;
@@ -2487,6 +2615,7 @@ fn add_change(ctx: &Ctx, st: &mut State, text: &str) -> String {
             text: text.to_string(),
             question: "Change the human asked for before approval".into(),
             seq,
+            tasks: load_plan(ctx, st).ok().map(|p| baseline_of(&p).tasks),
         },
     );
     st.revise = true;
@@ -2569,7 +2698,30 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
             .collect();
         // No double quote in the question: the text form of an answer event pairs on them.
         let text = clip_words(text, 120).replace('"', "'");
-        s += &if cited.is_empty() {
+        // A change that moves tasks (a split, a merge) need cite no requirement: the tasks it
+        // changed show it was applied.
+        let moved: Vec<String> = st
+            .answers
+            .get(id)
+            .and_then(|a| a.tasks.as_ref())
+            .map(|was| {
+                let now = baseline_of(plan).tasks;
+                let ids: BTreeSet<&String> = was.keys().chain(now.keys()).collect();
+                by_number(
+                    ids.into_iter()
+                        .filter(|k| was.get(*k) != now.get(*k))
+                        .map(|k| k.as_str())
+                        .collect(),
+                )
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+            })
+            .unwrap_or_default();
+        s += &if cited.is_empty() && !moved.is_empty() {
+            let moved: Vec<&str> = moved.iter().map(String::as_str).collect();
+            format!(" Your change {id} ('{text}') changed {}.", id_list(&moved))
+        } else if cited.is_empty() {
             format!(" Your change {id} ('{text}'): no requirement cites it; check plan.md before you approve.")
         } else {
             format!(
@@ -2684,25 +2836,46 @@ pub fn cmd_diagram(ctx: &Ctx, args: &[String]) -> Res<Value> {
 // ------------------------------------------------------------------ human decisions
 
 /// A blocking problem: the human picks replan or abandon.
-fn stop_ask(st: &mut State, why: &str) -> Value {
+/// The stop option that puts back the approved plan.
+const RESTORE: &str = "Restore the approved plan";
+
+/// A change outside lmc gets one failed row when lmc finds it, not one per `lmc next`.
+fn raise_alarm(ctx: &Ctx, st: &mut State, gate: &str, why: &str) {
+    if st.alarm.as_deref() != Some(why) {
+        ctx.record(&st.slug, gate, "fail", why, json!({}));
+        st.alarm = Some(why.to_string());
+    }
+}
+
+/// The change outside lmc is resolved: one passing row says so.
+fn clear_alarm(ctx: &Ctx, st: &mut State, gate: &str, how: &str) {
+    if st.alarm.take().is_some() {
+        ctx.record(&st.slug, gate, "pass", how, json!({}));
+    }
+}
+
+/// A blocking problem: the human picks replan or abandon, or restores the approved plan when
+/// `restore` is set.
+fn stop_ask(st: &mut State, why: &str, restore: bool) -> Value {
     // The reason is in the question: the human must see it, whatever the session printed first.
     let mut question = sentences(why, 1400);
     if !question.ends_with(['.', '…', '!', '?']) {
         question.push('.');
     }
     question += " The build cannot continue as approved. What now?";
-    let a = decide::ask(
-        st,
-        "stop",
-        "Blocked",
-        String::new(),
-        &question,
-        &[
-            ("Replan", "Withdraw approval and change the plan"),
-            ("Abandon", "End the feature"),
-            ("Not yet", "Pause; fix it outside, then say continue"),
-        ],
-    );
+    let mut options = vec![];
+    if restore {
+        options.push((
+            RESTORE,
+            "Put back the approved plan.json and spec.md and go on building",
+        ));
+    }
+    options.extend([
+        ("Replan", "Withdraw approval and change the plan"),
+        ("Abandon", "End the feature"),
+        ("Not yet", "Pause; fix it outside, then say continue"),
+    ]);
+    let a = decide::ask(st, "stop", "Blocked", String::new(), &question, &options);
     verdict(st, vec![a])
 }
 
@@ -2719,14 +2892,16 @@ pub fn on_answer(ctx: &Ctx, ev: &Value) -> Res<Option<String>> {
         note = note.or(unmatched);
     }
     if let Some((kind, answer)) = decide::take(ctx, &mut st) {
-        apply(ctx, &mut st, &kind, &answer)?;
+        let unused = apply(ctx, &mut st, &kind, &answer)?;
         ctx.save(&st)?;
+        note = note.or(unused);
     }
     Ok(note)
 }
 
-/// Act on the human's answer to a decision.
-fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<()> {
+/// Act on the human's answer to a decision. Returns what Claude must be told when lmc could not
+/// act on it.
+fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<Option<String>> {
     if kind == "signoff" {
         // The human has seen the brief; a refusal is said once, in the question that follows it.
         st.briefed = true;
@@ -2745,19 +2920,29 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<()> {
             add_change(ctx, st, text);
         }
         ("seal", "Accept it") => {
+            // The row says what the human accepted, so an edited row is not accepted blind.
+            let what = ctx
+                .broken_seal()
+                .and_then(|w| w.split_once(": ").map(|(_, w)| w.to_string()));
             ctx.reseal();
+            st.alarm = None;
             ctx.record(
                 &st.slug,
                 "reseal",
                 "pass",
-                "the human accepted .checkpoint/ as it is",
+                &match what {
+                    Some(w) => format!("the human accepted .checkpoint/ as it is: {w}"),
+                    None => "the human accepted .checkpoint/ as it is".into(),
+                },
                 json!({}),
             );
         }
         ("seal", "Abandon") => {
             ctx.reseal();
+            st.alarm = None;
             abandon(ctx, st);
         }
+        ("stop", RESTORE) => restore_approved(ctx, st),
         (_, "Replan") if !is_pre(st) => withdraw(ctx, st),
         // The typed words are the change: the planner revises at once, with no pause that asks
         // for them again.
@@ -2823,9 +3008,19 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<()> {
             }
         }
         ("resume", _) => {}
+        // Typed words in place of an option: lmc cannot act on them, and Claude must not guess.
+        ("stop" | "seal", text) if !text.is_empty() => {
+            st.held = true;
+            return Ok(Some(format!(
+                "lmc did not use the human's typed answer {text:?}: only the question's options act on it. \
+                 Nothing changed and the feature is paused. Tell the human so, and that saying continue asks \
+                 the question again with its options. Then end your turn: do not edit files, read .checkpoint/ \
+                 or run other commands to act on the words."
+            )));
+        }
         _ => st.held = true, // an answer lmc cannot act on: wait for the human
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The human withdraws the approval: the plan can change, and nothing runs until it is approved
@@ -2889,9 +3084,24 @@ fn retry_stuck(ctx: &Ctx, st: &mut State, decision: Option<String>) {
 }
 
 fn abandon(ctx: &Ctx, st: &mut State) {
+    // The row says where the feature stood: the phase and how far each task got.
+    let passed = st.tasks.values().filter(|t| t.status == "passed").count();
+    let detail = format!(
+        "abandoned while {}; {passed} of {} passed",
+        st.phase,
+        n(st.tasks.len(), "task")
+    );
+    let tasks: BTreeMap<&String, &String> =
+        st.tasks.iter().map(|(id, t)| (id, &t.status)).collect();
+    ctx.record(
+        &st.slug,
+        "abandon",
+        "pass",
+        &detail,
+        json!({"phase": st.phase, "tasks": tasks}),
+    );
     st.phase = "done".into();
     st.abandoned = true;
-    ctx.record(&st.slug, "abandon", "pass", "", json!({}));
     release_rules(ctx, st);
     drop_patches(ctx, st, None);
 }
@@ -3013,6 +3223,8 @@ fn approve_plan(ctx: &Ctx, st: &mut State) -> Res<()> {
         spec: sha_file(&w.join("spec.md")).unwrap_or_default(),
         tier: plan.tier(),
         head: ctx.head(),
+        plan_text: fs::read_to_string(w.join("plan.json")).ok(),
+        spec_text: fs::read_to_string(w.join("spec.md")).ok(),
     });
     // After a replan: a passed task the new plan leaves as it was stays passed. Every other pass
     // is discarded, and the ledger says so.
@@ -3100,7 +3312,7 @@ const CONFIRM: [(&str, &str, &str, &str); 2] = [
     ),
     (
         "abandon",
-        "Abandon this feature?",
+        "Abandon this feature? lmc ends it and commits nothing: the files it built stay as they are, uncommitted, in the working tree, for you to keep or discard.",
         "Abandon",
         "End the feature now",
     ),

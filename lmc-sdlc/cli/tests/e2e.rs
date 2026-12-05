@@ -4597,3 +4597,172 @@ fn a_failed_final_check_prints_only_the_end_of_its_output() {
     let row = rows(&led, "verify")[0];
     assert_eq!(row["detail"].as_str().unwrap().lines().count(), 20, "{row}");
 }
+
+#[test]
+fn a_changed_approved_plan_names_the_change_and_can_be_restored() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    let p = r.root.join("lmc/add-greeting/plan.json");
+    let approved = fs::read_to_string(&p).unwrap();
+    fs::write(&p, approved.replace("write greet", "write greeting")).unwrap();
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    // I9-01: the question names the changed field and offers to restore the approved plan.
+    assert!(q.contains("changed: tasks T1.title"), "{q}");
+    let labels: Vec<&str> = action(&v, "ask")["questions"][0]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["label"].as_str().unwrap())
+        .collect();
+    assert!(labels.contains(&"Restore the approved plan"), "{labels:?}");
+    // I9-03: one failed row when lmc finds the change, however often `lmc next` runs.
+    r.lmc(&["next"]);
+    let led = ledger(&r);
+    let tamper = rows(&led, "tamper");
+    assert_eq!(tamper.len(), 1, "{led:?}");
+    assert_eq!(tamper[0]["result"], "fail");
+    assert!(tamper[0]["detail"].as_str().unwrap().contains("plan.json"));
+    r.answer(&v, "Restore the approved plan");
+    assert_eq!(fs::read_to_string(&p).unwrap(), approved);
+    assert_eq!(rows(&ledger(&r), "restore")[0]["result"], "pass");
+    assert_eq!(
+        action(&r.lmc(&["next"]), "agent")["agent"],
+        "lmc-sdlc:worker"
+    );
+}
+
+#[test]
+fn a_plan_put_back_by_hand_gets_a_passing_row() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    let p = r.root.join("lmc/add-greeting/plan.json");
+    let approved = fs::read_to_string(&p).unwrap();
+    fs::write(&p, approved.replace("write greet", "write greeting")).unwrap();
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "Not yet");
+    fs::write(&p, &approved).unwrap();
+    r.lmc(&["resume"]);
+    r.lmc(&["next"]);
+    let led = ledger(&r);
+    let results: Vec<&Value> = rows(&led, "tamper").iter().map(|r| &r["result"]).collect();
+    assert_eq!(results, [&json!("fail"), &json!("pass")], "{led:?}");
+}
+
+#[test]
+fn typed_words_for_the_stop_question_are_reported_unused() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    let p = r.root.join("lmc/add-greeting/plan.json");
+    let text = fs::read_to_string(&p).unwrap();
+    fs::write(&p, text.replace("write greet", "write greeting")).unwrap();
+    let v = r.lmc(&["next"]);
+    let out = r.answer(&v, "put the old title back please");
+    // I9-02: Claude is told the words were not used, instead of a silent pause.
+    assert_eq!(out["decision"], "block", "{out}");
+    assert!(
+        out["reason"]
+            .as_str()
+            .unwrap()
+            .contains("did not use the human's typed answer"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_broken_seal_names_the_edited_row_once() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    let log = r.root.join(".checkpoint/log.jsonl");
+    let body = fs::read_to_string(&log).unwrap();
+    let approve = ledger(&r)
+        .iter()
+        .find(|row| row["gate"] == "approve")
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    let edited: Vec<String> = body
+        .lines()
+        .map(|l| {
+            let mut row: Value = serde_json::from_str(l).unwrap();
+            if row["gate"] == "approve" {
+                row["detail"] = json!("approved by Mara, thursday");
+            }
+            row.to_string()
+        })
+        .collect();
+    fs::write(&log, edited.join("\n") + "\n").unwrap();
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    // I9-04: the question names the edited row; lmc's own writes after it do not change that.
+    let named = format!("ledger row seq {approve} (approve) was edited");
+    assert!(q.contains(&named), "{q}");
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains(&named), "{v}");
+    // I9-03: one failed seal row, not one per `lmc next`.
+    assert_eq!(rows(&ledger(&r), "seal").len(), 1);
+    r.answer(&v, "Accept it");
+    let led = ledger(&r);
+    let reseal = rows(&led, "reseal");
+    assert!(
+        reseal[0]["detail"].as_str().unwrap().contains(&named),
+        "{reseal:?}"
+    );
+}
+
+#[test]
+fn plan_with_the_active_spec_goes_on() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let v = r.lmc(&["init", "spec.md"]);
+    // I9-05: the active feature's own spec is not another feature.
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["resumed"], true, "{v}");
+    r.write("other.md", "# Other thing\n\nDo it.\n");
+    assert_eq!(r.lmc(&["init", "other.md"])["ok"], false);
+}
+
+#[test]
+fn abandon_says_what_stays_and_records_where_it_stood() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    let v = r.lmc(&["abandon"]);
+    // I9-06: the consequence is in the confirmation, and the row says where the feature stood.
+    assert!(
+        question(&v).contains("uncommitted, in the working tree"),
+        "{v}"
+    );
+    r.answer(&v, "Abandon");
+    let led = ledger(&r);
+    let row = rows(&led, "abandon")[0];
+    assert_eq!(
+        row["detail"], "abandoned while building; 0 of 2 tasks passed",
+        "{row}"
+    );
+    assert_eq!(row["tasks"]["T1"], "pending", "{row}");
+}
+
+#[test]
+fn a_change_that_splits_a_task_shows_the_tasks_it_changed() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({}));
+    let v = r.to_ready();
+    assert!(is_decision(&v), "{v}");
+    r.answer(&v, "split T1 into two tasks");
+    r.lmc(&["next"]);
+    r.plan(json!({"tasks": [
+        {"id": "T1", "title": "write greet", "req": ["R1"], "files": ["greet.sh"], "check": "test -f greet.sh"},
+        {"id": "T3", "title": "make it run", "req": ["R1"], "files": ["greet.sh"], "depends_on": ["T1"], "check": "test -f greet.sh"},
+        {"id": "T2", "title": "check output", "req": ["R2"], "files": ["greet.sh"], "depends_on": ["T3"],
+         "check": "sh greet.sh | grep -q hello"}
+    ]}));
+    let v = r.to_ready();
+    let q = question(&v);
+    // I9-07: a split cites no requirement, and the question shows it was applied.
+    assert!(
+        q.contains("Your change C1 ('split T1 into two tasks') changed T2 and T3."),
+        "{q}"
+    );
+    assert!(!q.contains("no requirement cites it"), "{q}");
+}
