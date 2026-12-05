@@ -102,6 +102,23 @@
 - I8-08 | The slug drops non-ASCII letters: 'überblick spec.md' becomes 'berblick-spec'
 - I8-09 | The refusal of a second spec tells the human to run the internal `lmc abandon` command
 - I8-14 (part: verify output) | Nested session context grew about 10 points in the TUI leg for one small build round
+- I9-01 | Approved-plan drift block says 'Restore it' but offers no restore and does not say what changed
+- I9-02 | Typed answer to the stop question becomes a silent pause; coordinator improvises
+- I9-03 | No ledger row records seal break or approved-plan drift detection
+- I9-04 | Seal question cannot say what changed; forged approve-row detail accepted blind
+- I9-05 | /lmc-sdlc:plan with the active spec is refused as if it were another feature
+- I9-06 | Abandon confirmation does not say what happens to built code; abandon row empty
+- I9-07 | Structural change request warned as 'no requirement cites it'
+- I10-01 | A human-only rollout step that touches no repo file cannot be planned
+- I10-02 | The planner round cap is not reset by lmc change or by answers; wait_human has no commands, so the coordinator dispatched the planner itself
+- I10-03 | Dead-end message tells the human to run an internal lmc command and to 'answer differently' when no question was asked
+- I10-04 | The coordinator tried to Edit the human's spec, which the dead-end text invited
+- I10-06 | Deny rules are literal command prefixes; other spellings of the same prune are not stopped (runner, ./ and absolute-path spellings; a different config file is out of reach of a command rule)
+- I10-07 | Approval questions say C1 'changed T3, T4 and T7' after T7 was removed
+- I10-08 | The pause after sign-off 'Not yet' does not say where the plan is
+- H-01 | Wrapper forks before its hook fast path
+- H-02 | A hook can start a build
+- H-03 | hooks::run parses the whole payload before the has_state check
 
 # Deferred (needs the owner)
 - I2-03 (part: signer identity) |  | Needs a product decision. Any typed text is accepted as a signer's name, and tier 2 "distinct" is string inequality. lmc has no identity source to check against. The rest of I2-03 (what the sign-off question shows) is fixed.
@@ -111,3 +128,4 @@
 - I8-06 | Planner wrote a final check that cannot pass; approval did not catch it and a full build was spent before the Blocked pop-up | The same as I7-04: needs the owner's decision on running planner-written commands before approval. The cheaper steps suggested (run only checks that name no file of the feature, or compare with the README's test command) guess at what a command touches or at the README's wording
 - I8-10 | Decision pop-ups show the internal tag and sign-off offers only 'Not yet' and 'Replan' | By design: the hook matches an answer by the tag in the question text, in the `answers` object and in the text form of the tool result. Moving the tag elsewhere needs a live check that every form still carries it. A sign-off is a typed name, so no option can stand for it
 - I8-14 (part: context growth) | Nested session context grew about 10 points in the TUI leg for one small build round | Rests on the runner's report only (status line 25% to 35%); no evidence file confirms it. The improvised steps that I8-02 forced are the likely cause; measure again in a live run with foreground agents
+- I10-09 | 13 assumption confirmations, all answered Confirm | Owner decision, same as deferred I5-09

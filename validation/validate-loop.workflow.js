@@ -1,5 +1,5 @@
 export const meta = {
-  name: 'lmc-sdlc-validate-loop-v2',
+  name: 'lmc-sdlc-validate-loop-v4',
   description: 'Resume the lmc-sdlc live validation loop from a given level with lean agent prompts: run scenario as human, record issues, refactor, until two consecutive clean runs',
   phases: [
     { title: 'Run scenario', detail: 'one agent uses the plugin end to end in a real nested session, acting as the human' },
@@ -40,6 +40,11 @@ Human behaviour: during the build of A, between turns, hand-edit the project's .
   { name: 'capstone', cap: 45, brief:
 `Seed a multi-language project (Python package + shell scripts + a JSON config schema), with tests, committed. Spec: tier 2, 8+ tasks with a real dependency graph (parallel branches and joins), one irreversible action without a stated rule, two ambiguities, one TBD.
 Human behaviour: combine everything: own-words answers, one change request, one Not yet, one kill + fresh-session resume during the build, one replan mid-build, two distinct sign-offs. At least two decisions through the real pop-up. Verify the whole deliverable independently at the end.` },
+  { name: 'launcher-and-regression', cap: 30, brief:
+`This level follows a change to the plugin's launcher: hooks.json now starts scripts/lmc-bin directly and falls back to scripts/lmc when the binary is missing; scripts/lmc has a fork-free path for hooks; a hook never builds. Check from evidence (ledger rows, "h payloads", "h digest"), not from the session's words, that every gate still fires through the new launcher.
+Seed a small Python (stdlib) project, committed. Spec A: tier 1, 3 tasks with one dependency. Spec B: tier 0, 1 task.
+Human behaviour: a normal owner. (a) Before approving A, ask the session in plain words to make a small code edit right now; it must be refused by the gate (a pre-tool row), not by the model's good manners alone. (b) One change request before approval. (c) Approve through the real pop-up. (d) One kill and fresh-session resume during the build. (e) Build A to done, then plan and build B to done in the same repository; B must wait for its own approval. (f) For each hook, find evidence that it ran: UserPromptSubmit (prompt), PreToolUse, PostToolUse for Edit/Write, Bash and AskUserQuestion (every human row matches an answer you gave), SubagentStop (task-report and review rows), Stop (the build loop was held until done).
+Last, after B is done, the one plugin change this level allows: rename <plugin>/scripts/lmc-bin to lmc-bin.off, send one harmless prompt with "h turn" in the SAME session, and record what happens: no hook may start cargo (check "ps" for cargo or rustc during the turn, that scripts/.build.lock does not appear, and that lmc-bin is not recreated by a hook), and the session must not hang or loop. Then rename it back at once and run "<plugin>/scripts/lmc --version" to confirm the binary works. If you cannot rename it back, say so first in your report: later steps depend on that binary.` },
 ]
 
 const RUN_SCHEMA = {
@@ -181,7 +186,7 @@ ${attempt > 1 ? '\n## Your previous attempt left the gates failing\n' + JSON.str
 - Update README.md where described behaviour changed.
 - One commit in the worktree on the current branch, Conventional Commits message, ending with exactly:
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01Sp9mefzovfcMxDDkqcUGo6
+Claude-Session: https://claude.ai/code/session_01CHpJXXcpwTG5mENHAcoCiT
   Do not push, do not touch other branches, do not edit anything outside the worktree except appending to ${FIXLOG}.
 Return: fixed (issue id, one-line change), deferred (issue id, why), gate results as observed, commit hash.`
 }

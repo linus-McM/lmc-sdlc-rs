@@ -45,13 +45,13 @@ and must not be resumed. A `/clear` in that session at 07:06 interrupted its "re
 script skipped the L8 record and the L8 refactor. L8 was then recorded and fixed by hand, outside the
 workflow, and merged before L9.
 
-L9 and L10 run in a **new workflow run**: run id `wf_a9c9257a-ceb`, task id `wuq9eqlxi`, started
-from the second session. Script: `validation/validate-loop.workflow.js` with two edits (name
-`lmc-sdlc-validate-loop-v3`, the `Claude-Session:` line). Args: `stamp: "v3"`, `order: [9, 10]`,
-`startLevel: 9`, `priorNestedUsd: 42.48`, `maxFails: 3`, the same harness, runs, worktree, plugin and
-fix-log paths as before, and `prior` holding L1 to L8 as not clean. Run directories are named
-`v3-L09-...` and `v3-L10-...`. Journal:
-`/Users/linus/.claude/projects/-Users-linus/f35d9376-4d4c-4fbd-b328-16717f38664a/subagents/workflows/wf_a9c9257a-ceb/journal.jsonl`.
+L9 and L10 ran in workflow run `wf_a9c9257a-ceb` (finished, not validated). The launcher fix was
+then made by hand (`f132d13`), and iteration 11 runs in workflow run `wf_6b80d65a-f00`, task id
+`w9ak313ur`, started from the second session. Script: `validation/validate-loop.workflow.js` (now
+with an eleventh level, `launcher-and-regression`). Args: `stamp: "v4"`, `order: [11]`,
+`startLevel: 11`, `maxIter: 11`, `priorNestedUsd: 49.51`, `maxFails: 3`, the same paths as before,
+and `prior` holding L1 to L10 as not clean. Journal:
+`/Users/linus/.claude/projects/-Users-linus/f35d9376-4d4c-4fbd-b328-16717f38664a/subagents/workflows/wf_6b80d65a-f00/journal.jsonl`.
 Resume works from that session only.
 
 | Level | Scenario | Run dir | Result | Commit |
@@ -64,13 +64,17 @@ Resume works from that session only.
 | L7 | review-failure-and-escalation | `v2-L07-...` | done, 6 fixed, 1 deferred | `44ae802` |
 | L8 | hostile-inputs-second-feature | `v2-L08-...` | done, 2 blockers and 2 majors found; 9 fixed (2 in part), 4 deferred | `39ee10d` |
 | L5 | interruption-and-resume | `v2-L05-...` | done, 6 fixed, 1 deferred | `ceb1485` |
-| L9 | tamper-and-abandon | `v3-L09-...` | running | |
-| L10 | capstone | `v3-L10-...` | pending | |
+| L9 | tamper-and-abandon | `v3-L09-...` | done, 7 fixed | `42984da` |
+| L10 | capstone | `v3-L10-...` | done, 7 fixed, 1 deferred | `c103385` |
+| (launcher) | hook review findings H-01 to H-03 | none | 3 fixed, no live run yet | `f132d13` |
+| L11 | launcher-and-regression | `v4-L11-...` | running | |
 
-No run has been clean yet, so the plugin is **not validated**. L9 and L10 are iterations 9 and 10 of
-the ten allowed; validation needs both to be clean. 103 issues are fixed (listed by id and title in
-the fixed-issue log). At `39ee10d` in this worktree: `cargo test` 103 passed, clippy with
-`-D warnings` clean, `scripts/lmc-bin` rebuilt, `claude plugin validate` passed.
+No run has been clean, so the plugin is **not validated**: the ten-iteration limit was reached
+with L10. Functional or major plugin issues per run, in the order run: 15, 16, 20, 17, 14, 6, 6
+(L8), 6 (L5), 4 (L9), 5 (L10). Iteration 11 is extra, asked for by the owner to cover the launcher
+fix; one run cannot give two clean runs in a row. 120 issues are fixed (fixed-issue log). At
+`f132d13`: `cargo test` 118 passed, clippy with `-D warnings` clean, `scripts/lmc-bin` rebuilt,
+`claude plugin validate` passed (as reported by the refactor step).
 
 The L8 fix was made on branch `lmc-l8-fix` (worktree `.claude/worktrees/lmc-l8-fix`), rebased onto
 the L5 fix and fast-forwarded into this branch. The L8 issue list is in
@@ -100,7 +104,7 @@ Ignore these run directories: `v1-L06-replan-mid-build` (aborted) and `v2-L09-ta
 - **I8-06.** The same as I7-04.
 - **I8-10.** Decision pop-ups show the internal tag (`[lmc approve-1]`); the hook matches on it.
 
-## Open: launcher findings from the hook review (apply after L10, not during a live run)
+## Done in `f132d13`: launcher findings from the hook review
 
 Reported 2026-12-06 by another session that ran `/rust-hooks` (it changed nothing here). Findings 1
 and 2 were checked against `lmc-sdlc/scripts/lmc` at `4415036` and hold. Timings are that session's.
@@ -121,8 +125,9 @@ and 2 were checked against `lmc-sdlc/scripts/lmc` at `4415036` and hold. Timings
 3. **Small:** `hooks::run` parses the whole payload before the `has_state` check (about 3.4 ms on a
    1 MB Write payload). The path with an active feature was not timed.
 
-These change the launcher that every live run uses, so they wait until the loop has finished, and
-need gates plus at least one live run afterwards.
+Fixed as H-01, H-02 and H-03: hooks.json starts `lmc-bin` directly and falls back to `scripts/lmc`
+(9.4 ms to 4.7 ms per hook, measured); a hook never builds (no state: exit 0; state: `pre-tool` exits
+2, other hooks exit 1). L11 is the live run for it.
 
 ## How to continue
 
