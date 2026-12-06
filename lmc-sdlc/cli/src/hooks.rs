@@ -40,7 +40,8 @@ fn deny(reason: &str) -> i32 {
 
 /// How to take back what a shell command wrote. Reverting the whole file to HEAD would also drop
 /// the human's own uncommitted edits in it.
-const UNDO: &str = "Do not run `git checkout`, `git restore` or `git stash` on it: that also drops \
+const UNDO: &str =
+    "Do not run `git checkout`, `git restore` or `git stash` on it: that also drops \
                     uncommitted edits the human made in the file.";
 
 fn block(reason: &str) -> i32 {
@@ -810,17 +811,23 @@ fn oversize(ctx: &Ctx, st: &State, ev: &Value, max: usize, want: &str) -> Option
 }
 
 fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
-    let st = ctx.state()?;
+    let mut st = ctx.state()?;
     if !actionable(ctx, &st) {
         return Ok(0);
     }
     let done = st.tasks.values().filter(|s| s.status == "passed").count();
     let state = format!("{done}/{} tasks, phase {}", st.tasks.len(), st.phase);
     let agents = crate::flow::in_flight(ctx, &st);
-    // The turn goes on because this hook blocked it once already: the human asked to stop, or an
-    // agent runs in the background. A second block would only repeat itself until Claude Code
-    // overrides it; the ledger records that the turn ended here instead.
-    if ev["stop_hook_active"].as_bool() == Some(true) {
+    // An agent in the background is still at work: `lmc next` now would start it a second time.
+    let waiting = !agents.is_empty() || !st.review_sent.is_empty();
+    let seq = ctx.ledger().len() as u64;
+    // The turn goes on because this hook blocked it already, and it tries to end again with
+    // nothing recorded in between (the ledger has no new row): the human asked to stop, or the
+    // coordinator waits for an agent in the background. Another block would only repeat itself
+    // until Claude Code overrides it; the ledger records that the turn ended here instead. A turn
+    // that did build since the last block is held again: a task stays `in_progress` after its
+    // worker has ended, so the task states alone do not say that an agent still runs.
+    if ev["stop_hook_active"].as_bool() == Some(true) && st.stop_seq == Some(seq) {
         let agents = Some(&agents).filter(|a| !a.is_empty());
         ctx.record(
             &st.slug,
@@ -831,8 +838,9 @@ fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
         );
         return Ok(0);
     }
-    // An agent in the background is still at work: `lmc next` now would start it a second time.
-    let wait = if agents.is_empty() && st.review_sent.is_empty() {
+    st.stop_seq = Some(seq);
+    ctx.save(&st)?;
+    let wait = if !waiting {
         ""
     } else {
         " If an agent you started is still running in the background, end your turn now and run nothing: its \

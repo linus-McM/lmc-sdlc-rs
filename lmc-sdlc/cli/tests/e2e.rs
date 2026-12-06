@@ -589,8 +589,9 @@ fn stop_blocks_while_the_build_has_work() {
 }
 
 /// I13-01: the Stop hook blocks once. When the turn goes on because of that block
-/// (`stop_hook_active`), it lets the turn end and the ledger records where the build stood; it
-/// does not block again until Claude Code overrides it.
+/// (`stop_hook_active`) and tries to end again with nothing built in between, it lets the turn
+/// end and the ledger records where the build stood; it does not block again until Claude Code
+/// overrides it.
 #[test]
 fn stop_blocks_once_and_records_the_pause() {
     let r = Repo::new();
@@ -604,7 +605,10 @@ fn stop_blocks_once_and_records_the_pause() {
         !ledger(&r).iter().any(|l| l["gate"] == "stop"),
         "a block is no pause"
     );
-    let h = r.hook("stop", json!({"session_id": "s1", "stop_hook_active": true}));
+    let h = r.hook(
+        "stop",
+        json!({"session_id": "s1", "stop_hook_active": true}),
+    );
     assert_eq!(h, json!({}), "the second stop ends the turn");
     let rows: Vec<Value> = ledger(&r)
         .into_iter()
@@ -618,6 +622,38 @@ fn stop_blocks_once_and_records_the_pause() {
     );
     // A new turn blocks again: the build still has work.
     assert_eq!(r.hook("stop", json!({}))["decision"], "block");
+}
+
+/// The Stop hook holds the loop for as long as the turn builds: a turn that went on after a
+/// block and did work is blocked again when it tries to end, and let go only when it tries
+/// once more with no new ledger row.
+#[test]
+fn stop_holds_again_after_work_since_its_last_block() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    assert_eq!(r.hook("stop", json!({}))["decision"], "block");
+    // The turn goes on and builds: the worker of T1 runs and its check passes.
+    r.lmc(&["next"]);
+    r.write("greet.sh", "echo hello\n");
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    let w = r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:worker", "last_assistant_message": "done\nTASK: T1"}),
+    );
+    assert_eq!(w, json!({}));
+    let active = json!({"session_id": "s1", "stop_hook_active": true});
+    let h = r.hook("stop", active.clone());
+    assert_eq!(h["decision"], "block", "work was done since the last block");
+    assert!(
+        !ledger(&r).iter().any(|l| l["gate"] == "stop"),
+        "a block is no pause"
+    );
+    assert_eq!(r.hook("stop", active), json!({}), "nothing was done since");
+    let holds = ledger(&r)
+        .into_iter()
+        .filter(|l| l["gate"] == "stop" && l["result"] == "hold")
+        .count();
+    assert_eq!(holds, 1);
 }
 
 #[test]

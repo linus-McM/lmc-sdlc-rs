@@ -229,6 +229,10 @@ pub struct State {
     /// since. A reviewer that runs in the background, or ends without its JSON object, leaves none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub review_sent: BTreeMap<String, u32>,
+    /// How many rows the ledger held when the Stop hook last blocked the end of a turn. When the
+    /// turn tries to end again and the ledger has no row more, nothing was built in between.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_seq: Option<u64>,
     /// The open, unanswered decision while `lmc next` runs: if the state machine asks the same
     /// kind again, it keeps this id, so a repeated `lmc next` re-issues the same question.
     #[serde(skip)]
