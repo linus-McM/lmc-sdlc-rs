@@ -68,7 +68,7 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
     (
         "replan",
         flow::cmd_replan,
-        "replan                        ask the human to withdraw approval",
+        "replan [<change>]             ask the human to withdraw approval (and make the change)",
     ),
     (
         "abandon",

@@ -23,6 +23,8 @@ Run `.checkpoint/lmc next --stage plan`. It prints one JSON verdict. Do every en
 | `handoff` | Show `message` verbatim and end your turn. Do not start the build: the human runs `command`. |
 | `done` | Report `report`: tasks, returns, `replans` and `changes` when present (how often the plan was changed after approval, and by which changes), reviews, every entry of `findings` (what the reviews left open), sign-offs, every entry of `files` (what changed or is new), of `deleted` (what the change removed) and of `other_files` when present (changed or new files no task lists, such as what a check wrote), of `earlier_files` when present (files that were already uncommitted when this feature began: not its work), `commit` verbatim (nothing is committed for the human), the ledger and the diagram path. Then end your turn: start nothing else, and never run `lmc init` in the turn that reached `done`. |
 
+When the plan is approved and the human asks to change it, run `.checkpoint/lmc replan '<what they want changed, in their words>'`, or `.checkpoint/lmc replan` when they did not say what. It asks them to confirm. Then do what its `after` says.
+
 When `ok` is false, show `reason` and end your turn. A refused `init` means another feature is active: do not plan, build or finish anything in this turn. Only when the human then says to abandon that feature, run the refusal's `abandon` command; it asks them to confirm.
 
 Rules:

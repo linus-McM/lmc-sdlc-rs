@@ -1027,7 +1027,11 @@ fn next_is_idempotent_while_a_decision_is_open() {
         .collect();
     assert_eq!(
         results,
-        [r#""Not yet" "hold""#, r#""Approve" "pass""#, r#""Replan" "pass""#]
+        [
+            r#""Not yet" "hold""#,
+            r#""Approve" "pass""#,
+            r#""Replan" "pass""#
+        ]
     );
 }
 
@@ -1285,7 +1289,7 @@ fn status_has_a_readable_message() {
     let m = r.lmc(&["status"])["message"].as_str().unwrap().to_string();
     assert_eq!(
         m,
-        "Add greeting (add-greeting): phase building. 0 of 2 tasks passed (T1 in progress). Continue with /lmc-sdlc:run."
+        "Add greeting (add-greeting): phase building. 0 of 2 tasks passed (T1 in progress). Continue with /lmc-sdlc:run, or say what to change in the plan."
     );
 }
 
@@ -5001,7 +5005,10 @@ impl Plugin {
 fn launcher_runs_a_hook_without_forking_first() {
     let p = Plugin::new();
     let lmc = p.root.join("scripts/lmc");
-    let r = p.run(&["sh", lmc.to_str().unwrap(), "hook", "pre-tool"], &p.project);
+    let r = p.run(
+        &["sh", lmc.to_str().unwrap(), "hook", "pre-tool"],
+        &p.project,
+    );
     assert_eq!(r, (0, "stand-in hook pre-tool\n".into(), String::new()));
     assert_eq!(p.calls(), "", "the launcher forked before the hook ran");
 
@@ -5053,7 +5060,11 @@ fn a_missing_binary_leaves_a_finished_feature_alone() {
         fs::write(&state, serde_json::to_string_pretty(&body).unwrap() + "\n").unwrap();
         for h in HOOKS {
             let r = p.run(&[lmc, "hook", h], &p.project);
-            assert_eq!(r, (0, String::new(), String::new()), "{h} {phase} {abandoned}");
+            assert_eq!(
+                r,
+                (0, String::new(), String::new()),
+                "{h} {phase} {abandoned}"
+            );
         }
     }
     let body = json!({"phase": "build", "held": false, "abandoned": false});
@@ -5075,19 +5086,30 @@ fn hooks_json_commands_start_the_binary_and_fall_back_to_the_launcher() {
         for g in groups.as_array().unwrap() {
             for h in g["hooks"].as_array().unwrap() {
                 let cmd = h["command"].as_str().unwrap();
-                let Some(name) = cmd.rsplit(" hook ").next().filter(|_| cmd.contains(" hook "))
+                let Some(name) = cmd
+                    .rsplit(" hook ")
+                    .next()
+                    .filter(|_| cmd.contains(" hook "))
                 else {
                     continue;
                 };
                 seen.push(name.to_string());
                 let p = Plugin::new();
                 let r = p.run(&["sh", "-c", cmd], &p.project);
-                assert_eq!(r, (0, format!("stand-in hook {name}\n"), String::new()), "{cmd}");
+                assert_eq!(
+                    r,
+                    (0, format!("stand-in hook {name}\n"), String::new()),
+                    "{cmd}"
+                );
                 assert_eq!(p.calls(), "", "{cmd} went through the launcher");
                 // Claude Code also puts the path into the command as text.
                 let text = cmd.replace("${CLAUDE_PLUGIN_ROOT}", p.root.to_str().unwrap());
                 let r = p.run(&["sh", "-c", &text], &p.project);
-                assert_eq!(r, (0, format!("stand-in hook {name}\n"), String::new()), "{text}");
+                assert_eq!(
+                    r,
+                    (0, format!("stand-in hook {name}\n"), String::new()),
+                    "{text}"
+                );
 
                 p.bin(false);
                 let r = p.run(&["sh", "-c", cmd], &p.project);
@@ -5134,7 +5156,12 @@ fn hooks_without_a_feature_ignore_the_payload() {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload.as_bytes())
+                .unwrap();
             let out = child.wait_with_output().unwrap();
             assert_eq!(out.status.code(), Some(0), "{h}");
             assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{h}");
@@ -5153,8 +5180,229 @@ fn hooks_without_a_feature_ignore_the_payload() {
         .unwrap();
     let ev = json!({"cwd": r.root, "tool_name": "Write",
         "tool_input": {"file_path": r.path("src.rs"), "content": "x"}});
-    child.stdin.take().unwrap().write_all(ev.to_string().as_bytes()).unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(ev.to_string().as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(deny_of(&v), "deny", "{v}");
+}
+
+/// A subagent transcript line in which the agent hands its result back through SubagentHandback,
+/// as Claude Code writes it for an agent it runs in the background.
+fn handback_line(message: &str) -> String {
+    json!({"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": "toolu_1", "name": "SubagentHandback", "input": {"message": message}}
+    ]}})
+    .to_string()
+}
+
+/// I12-01: a background reviewer and worker hand their result back through SubagentHandback. The
+/// SubagentStop hook reads it from the agent's transcript and records the verdict and the report.
+#[test]
+fn a_handback_from_a_background_agent_is_recorded() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    // The worker's transcript, at the path the event names.
+    let worker = r.root.join("agent-w1.jsonl");
+    fs::write(&worker, handback_line("I wrote greet.sh.\nTASK: T1") + "\n").unwrap();
+    let h = r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:worker", "agent_id": "w1", "last_assistant_message": "",
+               "agent_transcript_path": worker.display().to_string()}),
+    );
+    assert_eq!(h, json!({}), "{h}");
+    let led = ledger(&r);
+    let report = rows(&led, "task-report");
+    assert_eq!(report.len(), 1, "{led:?}");
+    assert_eq!(report[0]["detail"], "I wrote greet.sh.");
+
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:reviewer", "{v}");
+    // The reviewer's transcript, beside the session transcript where Claude Code keeps it.
+    let session = r.root.join("sess.jsonl");
+    fs::create_dir_all(r.root.join("sess/subagents")).unwrap();
+    let verdict = json!({"task": "T1", "verdict": "PASS", "passed": ["R1"], "criteria": [], "findings": [], "reopen": []});
+    fs::write(
+        r.root.join("sess/subagents/agent-rv9.jsonl"),
+        handback_line(&verdict.to_string()) + "\n",
+    )
+    .unwrap();
+    let h = r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:reviewer", "agent_id": "rv9", "last_assistant_message": "Review done.",
+               "transcript_path": session.display().to_string()}),
+    );
+    assert_eq!(h, json!({}), "{h}");
+    let led = ledger(&r);
+    let review = rows(&led, "review");
+    assert_eq!(review.len(), 1, "{led:?}");
+    assert_eq!(review[0]["result"], "pass");
+    assert_eq!(review[0]["agent_id"], "rv9");
+    let v = r.lmc(&["next"]);
+    assert!(prompt(&v).starts_with("Task T2 "), "{v}");
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["status"], "passed");
+
+    // A worker's handback is read only as a worker's: the role comes from the event.
+    fs::write(
+        r.root.join("sess/subagents/agent-w2.jsonl"),
+        handback_line(
+            &json!({"task": "T2", "verdict": "PASS", "criteria": [], "findings": []}).to_string(),
+        ) + "\n",
+    )
+    .unwrap();
+    let h = r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:worker", "agent_id": "w2", "last_assistant_message": "",
+               "transcript_path": session.display().to_string()}),
+    );
+    assert_eq!(h["decision"], "block", "{h}");
+    assert_eq!(rows(&ledger(&r), "review").len(), 1);
+}
+
+/// I12-02: Claude Code delivers a background agent's result and messages as prompts; they are no
+/// message from the human and leave no interrupt row.
+#[test]
+fn an_agent_notification_is_not_a_message_from_the_human() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    lmc_call_from(&r, "s1");
+    r.lmc(&["next"]);
+    for p in [
+        "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>",
+        "<agent-message from=\"a1\">done</agent-message>",
+    ] {
+        r.hook("prompt", json!({"session_id": "s1", "prompt": p}));
+    }
+    let led = ledger(&r);
+    assert!(rows(&led, "interrupt").is_empty(), "{led:?}");
+    r.hook(
+        "prompt",
+        json!({"session_id": "s1", "prompt": "<agent-messages are odd> stop"}),
+    );
+    r.hook("prompt", json!({"session_id": "s1", "prompt": "wait"}));
+    assert_eq!(rows(&ledger(&r), "interrupt").len(), 2);
+}
+
+/// Build T1 and T2 to a pass, then withdraw the approval.
+fn passed_and_withdrawn(r: &Repo) {
+    r.approved(json!({}));
+    r.write("greet.sh", "echo hello\n");
+    for id in ["T1", "T2"] {
+        r.lmc(&["next"]);
+        r.lmc(&["task", "check", id]);
+        r.lmc(&["next"]);
+        r.review(id, "PASS", &[]);
+    }
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["status"])["tasks"]["T2"]["status"], "passed");
+    let c = r.lmc(&["replan"]);
+    r.answer(&c, "Replan");
+}
+
+/// I12-03: a replan that changes the text of a requirement passed tasks cite says which tasks it
+/// sends back because of it, names every one, and how to keep them passed.
+#[test]
+fn a_changed_requirement_names_the_passed_tasks_it_resets() {
+    let r = Repo::new();
+    passed_and_withdrawn(&r);
+    r.lmc(&["change", "greet prints hello world"]);
+    r.lmc(&["next"]);
+    r.plan(
+        json!({"requirements": [{"id": "R1", "text": "greet prints hello world"},
+                                   {"id": "R2", "text": "greet exits 0"}]}),
+    );
+    let q = question(&r.to_ready());
+    assert!(
+        q.contains(
+            "T1 and T2 passed before and are built again. T1 cites the changed R1: to keep it passed, \
+             ask for the change as a new requirement."
+        ),
+        "{q}"
+    );
+}
+
+/// I12-04: after approval, the handoff and the status say the plan can still change.
+#[test]
+fn after_approval_the_handoff_and_status_offer_a_change_to_the_plan() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    r.lmc(&["next"]);
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert_eq!(
+        action(&v, "handoff")["message"],
+        "The plan for Add greeting is approved. Run /lmc-sdlc:run to continue the build where it stopped, \
+         or say what to change in the plan."
+    );
+    assert!(plugin_file("commands/plan.md").contains(".checkpoint/lmc replan '<"));
+}
+
+/// I12-06: a pause lmc made itself says why in every later `lmc next`, until it ends.
+#[test]
+fn a_held_build_repeats_why_it_is_held() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    for _ in 0..2 {
+        r.lmc(&["next"]);
+        r.hook(
+            "subagent-stop",
+            json!({"agent_type": "lmc-sdlc:reviewer", "last_assistant_message": ""}),
+        );
+    }
+    r.lmc(&["next"]);
+    let v = r.lmc(&["next"]);
+    assert_eq!(
+        action(&v, "wait_human")["message"],
+        "Paused: 2 reviews of T1 ended and lmc recorded no verdict. The plan is in lmc/add-greeting/plan.md. \
+         Say continue, replan or abandon."
+    );
+    r.lmc(&["resume"]);
+    r.review("T1", "PASS", &[]);
+    let c = r.lmc(&["next"]);
+    assert!(prompt(&c).starts_with("Task T2 "), "{c}");
+    let c = r.lmc(&["replan"]);
+    r.answer(&c, "Keep going");
+    let c = r.lmc(&["abandon"]);
+    r.answer(&c, "Not yet");
+    let v = r.lmc(&["next"]);
+    let m = action(&v, "wait_human")["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(m.starts_with("Paused. "), "the old reason is gone: {m}");
+}
+
+/// I12-07: words said with the request to replan are the change: once the human confirms, the
+/// planner revises with them and no pause asks for them again.
+#[test]
+fn a_replan_with_words_takes_them_as_the_change() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    r.lmc(&["next"]);
+    let c = r.lmc(&["replan", "add", "a", "summary", "command"]);
+    let q = question(&c);
+    assert!(q.contains("Your change: 'add a summary command'."), "{q}");
+    r.answer(&c, "Replan");
+    let led = ledger(&r);
+    let change = rows(&led, "change");
+    assert_eq!(change.len(), 1, "{led:?}");
+    assert_eq!(change[0]["detail"], "add a summary command");
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:planner", "{v}");
+    assert!(
+        action(&v, "agent")["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("add a summary command"),
+        "{v}"
+    );
 }

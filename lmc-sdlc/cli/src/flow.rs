@@ -207,7 +207,7 @@ fn wait_human(message: String, commands: Vec<String>) -> Value {
 fn handoff(st: &State) -> Value {
     let started = st.phase != "building" || st.tasks.values().any(|t| t.status != "pending");
     let what = if started {
-        "continue the build where it stopped"
+        "continue the build where it stopped, or say what to change in the plan"
     } else {
         "build it until done"
     };
@@ -570,8 +570,40 @@ fn replan_note(st: &State, plan: &Plan) -> String {
         s += &format!(" {} {verb} passed.", id_list(&stay));
     }
     if !again.is_empty() {
+        // Every task the new plan builds again is named: the human weighs each lost pass.
         let verb = if again.len() == 1 { "is" } else { "are" };
-        s += &format!(" {} passed before and {verb} built again.", id_list(&again));
+        s += &format!(" {} passed before and {verb} built again.", all_ids(&again));
+        // A changed requirement resets every task that cites it, the tasks the change is not
+        // about too: say which, and how the human keeps them passed.
+        let citing = by_number(
+            plan.tasks
+                .iter()
+                .filter(|t| again.contains(&t.id.as_str()))
+                .filter(|t| t.req.iter().any(|r| r_changed.contains(&r.as_str())))
+                .map(|t| t.id.as_str())
+                .collect(),
+        );
+        if !citing.is_empty() {
+            let reqs: Vec<&str> = r_changed
+                .iter()
+                .copied()
+                .filter(|r| {
+                    plan.tasks
+                        .iter()
+                        .any(|t| citing.contains(&t.id.as_str()) && t.req.iter().any(|x| x == r))
+                })
+                .collect();
+            let (verb, it) = if citing.len() == 1 {
+                ("cites", "it")
+            } else {
+                ("cite", "them")
+            };
+            s += &format!(
+                " {} {verb} the changed {}: to keep {it} passed, ask for the change as a new requirement.",
+                all_ids(&citing),
+                all_ids(&reqs)
+            );
+        }
     }
     s
 }
@@ -886,8 +918,13 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
                 } else {
                     ("The plan", plan_md)
                 };
+                // A pause lmc made itself says why again, in every session that finds it.
+                let why = st
+                    .hold_reason
+                    .as_deref()
+                    .map_or(String::new(), |r| format!(": {r}"));
                 format!(
-                    "Paused. {what} is in {}. Say continue, replan or abandon.",
+                    "Paused{why}. {what} is in {}. Say continue, replan or abandon.",
                     ctx.rel(&file)
                 )
             }
@@ -1585,6 +1622,7 @@ fn review_or_pause(ctx: &Ctx, st: &mut State, plan: &Plan, id: &str) -> Res<Valu
     st.review_sent.remove(id);
     st.held = true;
     let detail = format!("{sent} reviews of {id} ended and lmc recorded no verdict");
+    st.hold_reason = Some(detail.clone());
     ctx.record(
         &st.slug,
         "review-lost",
@@ -1594,9 +1632,9 @@ fn review_or_pause(ctx: &Ctx, st: &mut State, plan: &Plan, id: &str) -> Res<Valu
     );
     Ok(wait_human(
         format!(
-            "Paused: {detail}. A verdict is recorded only when the reviewer runs in the foreground \
-             (`run_in_background` false) and ends with its JSON object as its final message. Say continue to \
-             review {id} again."
+            "Paused: {detail}. A verdict is recorded when the reviewer ends with its JSON object, as its \
+             final message or in its handback; run it in the foreground (`run_in_background` false). Say continue \
+             to review {id} again."
         ),
         vec![format!("{CLI} resume")],
     ))
@@ -2644,6 +2682,7 @@ fn add_change(ctx: &Ctx, st: &mut State, text: &str) -> String {
     );
     st.revise = true;
     st.held = false;
+    st.hold_reason = None;
     st.phase = "planning".into();
     // New words from the human start the planner's rounds again.
     st.planner_rounds = 0;
@@ -2812,6 +2851,15 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
     )
 }
 
+/// Every id: `R1`, `R1 and R2`, `R1, R2 and R3`.
+fn all_ids(ids: &[&str]) -> String {
+    match ids {
+        [] => String::new(),
+        [a] => a.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// `R1`, `R1 and R2`, `R1, R2 and 3 more`.
 fn id_list(ids: &[&str]) -> String {
     match ids {
@@ -2977,7 +3025,19 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<Option<Stri
             abandon(ctx, st);
         }
         ("stop", RESTORE) => restore_approved(ctx, st),
-        (_, "Replan") if !is_pre(st) => withdraw(ctx, st),
+        (_, "Replan") if !is_pre(st) => {
+            // The words the human said with the request to replan are their change: the planner
+            // revises at once, with no pause that asks for them again.
+            let words = if kind == "replan" {
+                st.replan_with.take()
+            } else {
+                None
+            };
+            withdraw(ctx, st);
+            if let Some(w) = words {
+                add_change(ctx, st, &w);
+            }
+        }
         // The typed words are the change: the planner revises at once, with no pause that asks
         // for them again.
         ("typed", REPLAN_WITH) if typed.is_some() && !is_pre(st) => {
@@ -3069,6 +3129,7 @@ fn withdraw(ctx: &Ctx, st: &mut State) {
     st.round_after = None;
     st.briefed = false;
     st.typed = None;
+    st.replan_with = None;
     ctx.record(&st.slug, "replan", "pass", "approval withdrawn", json!({}));
     // Nothing runs while the plan changes: a task the replan interrupted is pending again, and
     // the ledger closes its task-start row.
@@ -3331,6 +3392,7 @@ pub fn cmd_resume(ctx: &Ctx, _args: &[String]) -> Res<Value> {
         );
     }
     st.held = false;
+    st.hold_reason = None;
     st.pending = None;
     ctx.save(&st)?;
     cmd_next(ctx, &[])
@@ -3358,18 +3420,23 @@ fn confirm_ask(st: &mut State, kind: &str) -> Value {
         .find(|c| c.0 == kind)
         .copied()
         .unwrap_or(CONFIRM[1]);
+    // The human confirms the change they asked for too, word for word.
+    let prompt = match (kind, &st.replan_with) {
+        ("replan", Some(w)) => format!("{prompt} Your change: '{}'.", plain(w, 300)),
+        _ => prompt.to_string(),
+    };
     decide::ask(
         st,
         kind,
         "Confirm",
         String::new(),
-        prompt,
+        &prompt,
         &[(yes, does), ("Keep going", "Change nothing")],
     )
 }
 
 /// The human asks to replan or abandon; lmc confirms with them through AskUserQuestion.
-fn confirm_cmd(ctx: &Ctx, kind: &str) -> Res<Value> {
+fn confirm_cmd(ctx: &Ctx, kind: &str, words: &[String]) -> Res<Value> {
     let mut st = ctx.state()?;
     if st.phase == "done" {
         return fail("the feature is done");
@@ -3377,17 +3444,20 @@ fn confirm_cmd(ctx: &Ctx, kind: &str) -> Res<Value> {
     if kind == "replan" && is_pre(&st) {
         return fail("the plan is not approved yet; tell Claude the change (`lmc change`)");
     }
+    if kind == "replan" {
+        st.replan_with = Some(words.join(" ").trim().to_string()).filter(|w| !w.is_empty());
+    }
     let a = confirm_ask(&mut st, kind);
     ctx.save(&st)?;
     Ok(verdict(&st, vec![a]))
 }
 
-pub fn cmd_replan(ctx: &Ctx, _args: &[String]) -> Res<Value> {
-    confirm_cmd(ctx, "replan")
+pub fn cmd_replan(ctx: &Ctx, args: &[String]) -> Res<Value> {
+    confirm_cmd(ctx, "replan", args)
 }
 
 pub fn cmd_abandon(ctx: &Ctx, _args: &[String]) -> Res<Value> {
-    confirm_cmd(ctx, "abandon")
+    confirm_cmd(ctx, "abandon", &[])
 }
 
 // ------------------------------------------------------------------ build-phase commands
@@ -3639,7 +3709,7 @@ fn status_message(
     s + if is_pre(st) {
         " Continue with /lmc-sdlc:plan."
     } else {
-        " Continue with /lmc-sdlc:run."
+        " Continue with /lmc-sdlc:run, or say what to change in the plan."
     }
 }
 

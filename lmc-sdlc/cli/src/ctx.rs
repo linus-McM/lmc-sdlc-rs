@@ -206,6 +206,14 @@ pub struct State {
     /// uses it: as their decision for a retry, or as a change to the plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<String>,
+    /// Why lmc paused the build by itself, such as a review that left no verdict. Every pause
+    /// message says it until the pause ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_reason: Option<String>,
+    /// The change the human said with their request to replan (`lmc replan <words>`). Once they
+    /// confirm, it is recorded as their change and the planner revises at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replan_with: Option<String>,
     /// The Claude Code session that last ran `lmc`, as its hook events name it. When another
     /// session runs `lmc`, the ledger gets a `session` row: what ran in the session before is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]

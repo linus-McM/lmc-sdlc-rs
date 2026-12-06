@@ -234,6 +234,15 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
     let (Some(sid), Ok(st)) = (session_of(ev), ctx.state()) else {
         return 0;
     };
+    // Claude Code delivers a background agent's result and its messages as a prompt of their own;
+    // the human typed none of it.
+    let text = ev["prompt"].as_str().unwrap_or("").trim_start();
+    if ["<task-notification", "<agent-message"].iter().any(|t| {
+        text.strip_prefix(t)
+            .is_some_and(|rest| rest.starts_with(|c: char| c == '>' || c.is_whitespace()))
+    }) {
+        return 0;
+    }
     // Another session's first `lmc` call records the change of session, with the same facts.
     if st.session.as_deref() != Some(sid) || st.phase == "done" {
         return 0;
@@ -536,7 +545,65 @@ static TASK_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^TASK:\s*(
 static BLOCKED_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^BLOCKED:\s*(T\d+)\s*[:-]?\s*(.*)$").unwrap());
 
+/// The agent's own transcript: the path the event names, or the one Claude Code keeps beside the
+/// session transcript (`<session>/subagents/agent-<agent_id>.jsonl`).
+fn agent_transcript(ev: &Value) -> Option<PathBuf> {
+    if let Some(p) = ev["agent_transcript_path"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+    {
+        return Some(PathBuf::from(p));
+    }
+    let id = ev["agent_id"].as_str().filter(|id| {
+        !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })?;
+    let session = Path::new(ev["transcript_path"].as_str()?);
+    Some(
+        session
+            .with_extension("")
+            .join("subagents")
+            .join(format!("agent-{id}.jsonl")),
+    )
+}
+
+/// The message of the agent's last `SubagentHandback` call. An agent the host runs in the
+/// background hands its result back through that tool, so its final message holds no verdict
+/// and no `TASK:` line. The transcript is the one of the agent this event names, so a handback
+/// is read only for the agent whose role the event gives.
+fn handback(ev: &Value) -> Option<String> {
+    let text = fs::read_to_string(agent_transcript(ev)?).ok()?;
+    text.lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["type"] == "assistant")
+        .flat_map(|e| {
+            let content = e["message"]["content"].as_array().cloned();
+            content.unwrap_or_default().into_iter().rev()
+        })
+        .filter(|c| c["type"] == "tool_use" && c["name"] == "SubagentHandback")
+        .find_map(|c| c["input"]["message"].as_str().map(String::from))
+}
+
+/// The event with the agent's result as its final message: the final message when it holds a
+/// verdict or a `TASK:` or `BLOCKED:` line, else the message of the agent's last handback.
+fn with_handback(ev: &Value) -> Value {
+    let mut ev = ev.clone();
+    let msg = ev["last_assistant_message"].as_str().unwrap_or("");
+    let has_result =
+        msg.contains("\"verdict\"") || TASK_LINE.is_match(msg) || BLOCKED_LINE.is_match(msg);
+    if !has_result {
+        if let Some(m) = handback(&ev) {
+            ev["last_assistant_message"] = json!(m);
+        }
+    }
+    ev
+}
+
 fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
+    let ev = &with_handback(ev);
     let mut st = ctx.state()?;
     let agent = ev["agent_type"].as_str().unwrap_or("");
     let role = agent.rsplit(':').next().unwrap_or("");

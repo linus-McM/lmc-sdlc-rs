@@ -25,7 +25,7 @@ Run `.checkpoint/lmc next --stage build`. It prints one JSON verdict. Do every e
 
 When `ok` is false, show `reason` and stop. If `.checkpoint/lmc` is missing, no feature is planned: say to run `/lmc-sdlc:plan <spec-path>` first.
 
-When the human asks to change the plan during the build, at any point, run `.checkpoint/lmc replan`. It asks them to confirm. Then do what its `after` says: the next verdict says how their change is recorded (`change`), and the loop goes on in the stage each `after` names until a `handoff`.
+When the human asks to change the plan during the build, at any point, run `.checkpoint/lmc replan '<what they want changed, in their words>'`, or `.checkpoint/lmc replan` when they did not say what. It asks them to confirm. Then do what its `after` says: the next verdict says how their change is recorded (`change`), and the loop goes on in the stage each `after` names until a `handoff`.
 
 Rules:
 - Never edit under `.checkpoint/`.

@@ -43,6 +43,7 @@ pub fn ask(
         question: question.clone(),
     });
     st.held = false;
+    st.hold_reason = None;
     let options: Vec<Value> = options
         .iter()
         .map(|(l, d)| json!({"label": l, "description": d}))
