@@ -377,13 +377,14 @@ fn ambiguities_become_questions_with_options_and_a_counted_intro() {
     }));
     let v = r.to_ready();
     let ask = action(&v, "ask");
+    // Assumptions are not questions: the approval question lists them.
     assert_eq!(
         ask["intro"],
-        "Questions 1 to 4 of 5: open points of the plan that need your answer before it can be approved."
+        "Questions 1 to 3 of 3: open points of the plan that need your answer before it can be approved."
     );
-    assert_eq!(ask["remaining"], 5);
+    assert_eq!(ask["remaining"], 3);
     let qs = ask["questions"].as_array().unwrap();
-    assert_eq!(qs.len(), 4, "at most 4 per AskUserQuestion");
+    assert_eq!(qs.len(), 3);
     assert!(qs
         .iter()
         .all(|q| q["options"].as_array().unwrap().len() >= 2));
@@ -411,11 +412,10 @@ fn answers_resolve_questions_and_structure_needs_a_revision() {
                   "assumptions": ["sh exists"], "tasks": tasks}),
     );
     let v = r.to_ready();
-    assert_eq!(action(&v, "ask")["questions"].as_array().unwrap().len(), 3);
+    assert_eq!(action(&v, "ask")["questions"].as_array().unwrap().len(), 2);
     r.answer_all(&v, |q| {
         match q["header"].as_str().unwrap() {
             "Question" => "sh",
-            "Assumption" => "Confirm",
             _ => "A dedicated test for this task",
         }
         .to_string()
@@ -1504,8 +1504,8 @@ fn plugin_and_cli_versions_match() {
 const LONG_OPTION: &str =
     "Ascending: smallest total first (matches the order shown in the 2026-03 example)";
 
-/// A plan with open points of the kinds the L02 run met: planner questions with long options
-/// and assumptions that end with a period.
+/// A plan with open points of the kinds the L02 run met: planner questions with long options.
+/// Its assumptions are not open points.
 fn plan_with_questions(r: &Repo) -> Value {
     r.lmc(&["init", "spec.md"]);
     r.plan(json!({
@@ -1515,9 +1515,12 @@ fn plan_with_questions(r: &Repo) -> Value {
             {"id": "Q2", "header": "Name order", "text": "How are names compared on equal totals?",
              "options": ["Plain Python string order (code point; 'Food' before 'food', all uppercase before lowercase)",
                          "Case-insensitive (str.casefold), with plain string order as a final tie-break"]},
-            {"id": "Q3", "text": "Which label for an empty category?", "options": ["(none)", "uncategorised"]}
+            {"id": "Q3", "text": "Which label for an empty category?", "options": ["(none)", "uncategorised"]},
+            {"id": "Q4", "header": "Docs", "text": "Does the README change?", "options": ["No", "Yes: a usage section"]},
+            {"id": "Q5", "header": "Gaps", "text": "Are months with no entries in between shown?", "options": ["No", "Yes: with a total of 0"]}
         ],
-        "assumptions": ["Months with no entries in between are not filled in.", "The README is not updated."]
+        // Not questions: the approval question lists them.
+        "assumptions": ["Totals are rounded to cents.", "The input file is UTF-8."]
     }));
     r.to_ready()
 }
@@ -1742,7 +1745,7 @@ fn status_before_approval_names_open_questions_and_planned_tasks() {
 }
 
 /// I2-05 to I2-08: the questions read well. The intro counts, a label is a whole phrase, a header
-/// is a word a human knows, and an assumption ends with one period.
+/// is a word a human knows, and an assumption is not asked one by one.
 #[test]
 fn plan_questions_read_well() {
     let r = Repo::new();
@@ -1784,17 +1787,12 @@ fn plan_questions_read_well() {
         }
     }
 
-    // I2-07, I2-08: a readable header, options that say what they do, one period.
-    let a = &qs[3];
-    assert_eq!(a["header"], "Assumption");
-    assert_eq!(
-        a["question"],
-        "The planner assumed: Months with no entries in between are not filled in. Is that right?"
+    // I2-07: a readable header. An assumption is not a question: the four are the planner's.
+    assert_eq!(qs[3]["header"], "Docs");
+    assert!(
+        !v.to_string().contains("The planner assumed"),
+        "no assumption is asked: {v}"
     );
-    assert_eq!(labels(a), ["Confirm", "Reject"]);
-    for o in a["options"].as_array().unwrap() {
-        assert_ne!(o["label"], o["description"], "{o}");
-    }
     for q in qs {
         let h = q["header"].as_str().unwrap();
         assert!(h.chars().count() <= 12 && !h.starts_with("A-"), "{h}");
@@ -2077,7 +2075,7 @@ fn a_reviewer_reads_one_task_file_and_each_fact_once() {
 }
 
 /// I2-16: an answer to a planner's question goes back to the planner before approval, and the
-/// planner must list a choice the answer left to it as an assumption for the human to confirm.
+/// planner must list a choice the answer left to it as an assumption, which the approval covers.
 #[test]
 fn an_answered_question_goes_back_to_the_planner_before_approval() {
     let r = Repo::new();
@@ -2101,13 +2099,16 @@ fn an_answered_question_goes_back_to_the_planner_before_approval() {
         "one copy: {p}"
     );
 
-    // The planner made the choice and lists it as an assumption: the human is asked to confirm it.
+    // The planner made the choice and lists it as an assumption: the approval question shows it.
     r.plan(json!({"questions": [], "assumptions": ["Names are compared in plain string order (the simplest reading of answer Q1)."]}));
     let v = r.lmc(&["next"]);
-    let a = &action(&v, "ask")["questions"][0];
-    assert_eq!(a["header"], "Assumption");
-    r.answer_all(&v, |_| "Confirm".to_string());
-    assert!(is_decision(&r.lmc(&["next"])));
+    assert!(is_decision(&v), "{v}");
+    assert!(
+        question(&v).contains(
+            "\n- Names are compared in plain string order (the simplest reading of answer Q1)."
+        ),
+        "{v}"
+    );
 
     let planner = agent_file("planner.md");
     assert!(
@@ -2308,7 +2309,8 @@ fn a_change_request_is_named_counted_and_sent_once() {
     let r = Repo::new();
     r.lmc(&["init", "spec.md"]);
     r.plan(json!({
-        "questions": [{"id": "Q1", "header": "Shell", "text": "Which shell?", "options": ["sh", "bash"]}],
+        "questions": [{"id": "Q1", "header": "Shell", "text": "Which shell?", "options": ["sh", "bash"]},
+                      {"id": "Q2", "header": "Word", "text": "Which word?", "options": ["hello", "hi"]}],
         "assumptions": ["sh exists"]
     }));
     let v = r.to_ready();
@@ -2320,7 +2322,7 @@ fn a_change_request_is_named_counted_and_sent_once() {
         if q["header"] == "Shell" {
             "sh"
         } else {
-            "Confirm"
+            "hello"
         }
         .to_string()
     });
@@ -2345,8 +2347,8 @@ fn a_change_request_is_named_counted_and_sent_once() {
     );
     assert!(p.contains("Earlier answers are already in the plan"), "{p}");
 
-    // The planner applies the change and assumes one new thing.
-    r.plan(json!({
+    // The planner applies the change and asks one new thing.
+    let changed = json!({
         "requirements": [{"id": "R1", "text": "greet prints hello"}, {"id": "R2", "text": "greet exits 0"},
                          {"id": "R3", "text": "--lang fr prints bonjour", "spec": "Change request C1"}],
         "tasks": [
@@ -2354,15 +2356,20 @@ fn a_change_request_is_named_counted_and_sent_once() {
             {"id": "T2", "title": "check output", "req": ["R2"], "files": ["greet.sh"], "depends_on": ["T1"],
              "check": "sh greet.sh | grep -q hello"}
         ],
-        "assumptions": ["sh exists", "fr is the only other language"]
-    }));
+        "assumptions": ["sh exists"]
+    });
+    let mut asks = changed.clone();
+    asks["questions"] = json!([{"id": "Q3", "header": "Default", "text": "Which language is the default?", "options": ["en", "fr"]}]);
+    r.plan(asks);
     let v = r.to_ready();
     assert_eq!(
         action(&v, "ask")["intro"],
         "Question 1 of 1 after your change: open points of the plan that need your answer before it can be approved."
     );
-    r.answer_all(&v, |_| "Confirm".to_string());
-    let v = r.lmc(&["next"]);
+    r.answer_all(&v, |_| "en".to_string());
+    r.lmc(&["next"]);
+    r.plan(changed);
+    let v = r.to_ready();
     assert!(is_decision(&v), "{v}");
     assert_eq!(
         action(&v, "ask")["intro"],
@@ -3435,7 +3442,8 @@ fn questions_after_a_planner_revision_count_from_one() {
     let r = Repo::new();
     r.lmc(&["init", "spec.md"]);
     r.plan(json!({
-        "questions": [{"id": "Q1", "header": "Shell", "text": "Which shell?", "options": ["sh", "bash"]}],
+        "questions": [{"id": "Q1", "header": "Shell", "text": "Which shell?", "options": ["sh", "bash"]},
+                      {"id": "Q2", "header": "Word", "text": "Which word?", "options": ["hello", "hi"]}],
         "assumptions": ["sh exists"]
     }));
     let v = r.to_ready();
@@ -3447,14 +3455,15 @@ fn questions_after_a_planner_revision_count_from_one() {
         if q["header"] == "Shell" {
             "sh"
         } else {
-            "Confirm"
+            "hello"
         }
         .to_string()
     });
     let p = prompt(&r.lmc(&["next"]));
     assert!(p.contains("Which shell? → sh"), "{p}");
-    // The planner's revision assumes one new thing.
-    r.plan(json!({"assumptions": ["sh exists", "the greeting is in lower case"]}));
+    // The planner's revision raises one new question.
+    r.plan(json!({"assumptions": ["sh exists"],
+                  "questions": [{"id": "Q3", "header": "Case", "text": "Which case?", "options": ["lower", "upper"]}]}));
     let v = r.to_ready();
     assert_eq!(
         action(&v, "ask")["intro"],
@@ -3851,10 +3860,16 @@ fn the_prompts_set_a_bar_for_findings_questions_and_ids() {
         "{rev}"
     );
     let planner = agent_file("planner.md");
-    assert!(
-        planner.contains("only what changes behaviour the human can observe"),
-        "{planner}"
-    );
+    // An open point is sorted by what the human can observe: one sensible reading is an
+    // assumption, two or more real options a question, an implementation choice a note.
+    for rule in [
+        "by what the human can observe",
+        "One sensible reading: take it, and state it in `assumptions`",
+        "Two or more real options that change that behaviour: a `questions` entry",
+        "never in `assumptions` or `questions`",
+    ] {
+        assert!(planner.contains(rule), "{rule}: {planner}");
+    }
     assert!(
         planner.contains("the plan's ids are `P1`, `P2`"),
         "{planner}"
@@ -5625,4 +5640,238 @@ fn a_replan_with_words_takes_them_as_the_change() {
             .contains("add a summary command"),
         "{v}"
     );
+}
+
+// ------------------------------------------- assumptions are approved with the plan (I5-09, I10-09)
+
+/// I5-09, I10-09: an assumption is not a question. The approval question lists each one in full,
+/// says how to reject one, and the approve row counts them. Only real questions are counted.
+#[test]
+fn assumptions_are_listed_in_the_approval_question_not_asked() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let assumptions = json!(["sh exists.", "The greeting says \"hello\", in lower case."]);
+    r.plan(json!({
+        "questions": [{"id": "Q1", "header": "Shell", "text": "Which shell?", "options": ["sh", "bash"]}],
+        "assumptions": assumptions
+    }));
+    let v = r.to_ready();
+    let ask = action(&v, "ask");
+    assert_eq!(
+        ask["intro"],
+        "Question 1 of 1: open points of the plan that need your answer before it can be approved."
+    );
+    assert_eq!(ask["questions"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(r.lmc(&["status"])["open_questions"], 1);
+    r.answer_all(&v, |_| "sh".to_string());
+    r.lmc(&["next"]);
+    r.plan(json!({"assumptions": assumptions}));
+    let v = r.to_ready();
+    assert!(is_decision(&v), "{v}");
+    let q = question(&v);
+    assert!(
+        q.contains(
+            "\nAssumptions (2), approved with the plan. To reject one, do not approve: type what to change.\
+             \n- sh exists.\n- The greeting says 'hello', in lower case.\
+             \nFull plan, with every check: lmc/add-greeting/plan.md."
+        ),
+        "{q}"
+    );
+    assert!(!q.contains('"'), "no double quote in a question: {q}");
+    let md = fs::read_to_string(r.root.join("lmc/add-greeting/plan.md")).unwrap();
+    assert!(md.contains("## Assumptions\n\n- sh exists.\n"), "{md}");
+
+    r.answer(&v, "Approve");
+    assert_eq!(r.lmc(&["status"])["phase"], "building");
+    let led = ledger(&r);
+    let approve = rows(&led, "approve");
+    assert_eq!(approve[0]["assumptions"], 2, "{approve:?}");
+    // The approve row's hash pins the plan that holds every assumption.
+    assert!(approve[0]["hash"].as_str().is_some_and(|h| !h.is_empty()));
+
+    // A plan with no assumptions has no list, and its row counts none.
+    let r = Repo::new();
+    r.approved(json!({}));
+    assert_eq!(rows(&ledger(&r), "approve")[0]["assumptions"], 0);
+}
+
+/// Many assumptions: the question shows the first few and says how many more plan.md has.
+#[test]
+fn many_assumptions_are_cut_short_in_the_approval_question() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let many: Vec<String> = (1..=10)
+        .map(|i| format!("Assumption number {i}."))
+        .collect();
+    r.plan(json!({"assumptions": many}));
+    let v = r.to_ready();
+    assert!(is_decision(&v), "no assumption is asked: {v}");
+    let q = question(&v);
+    assert!(
+        q.contains("\nAssumptions (10), approved with the plan."),
+        "{q}"
+    );
+    assert!(
+        q.contains("\n- Assumption number 8.\nAnd 2 more in lmc/add-greeting/plan.md.\n"),
+        "{q}"
+    );
+    assert!(!q.contains("Assumption number 9."), "{q}");
+    let md = fs::read_to_string(r.root.join("lmc/add-greeting/plan.md")).unwrap();
+    assert!(md.contains("- Assumption number 10."), "{md}");
+    r.answer(&v, "Approve");
+    assert_eq!(rows(&ledger(&r), "approve")[0]["assumptions"], 10);
+}
+
+/// The human rejects an assumption in their own words at the approval question: the planner
+/// revises, and the next approval question shows the revised list.
+#[test]
+fn an_assumption_is_rejected_as_a_change_and_the_next_approval_shows_the_new_list() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({"assumptions": ["sh exists", "the greeting is in English"]}));
+    let v = r.to_ready();
+    assert!(
+        question(&v).contains("\n- the greeting is in English\n"),
+        "{v}"
+    );
+    r.answer(&v, "Not only English: also greet in French with --lang fr");
+    let v = r.lmc(&["next"]);
+    assert!(!is_decision(&v), "not approved: {v}");
+    let p = prompt(&v);
+    assert!(p.contains("Revise plan.json"), "{p}");
+    assert!(
+        p.contains("- C1: ") && p.contains("also greet in French with --lang fr"),
+        "{p}"
+    );
+    r.plan(json!({
+        "requirements": [{"id": "R1", "text": "greet prints hello"}, {"id": "R2", "text": "greet exits 0"},
+                         {"id": "R3", "text": "--lang fr prints bonjour", "spec": "Change request C1"}],
+        "tasks": [{"id": "T1", "title": "write greet", "req": ["R1", "R2", "R3"], "files": ["greet.sh"], "check": "sh greet.sh"}],
+        "assumptions": ["sh exists", "French is the only other language"]
+    }));
+    let v = r.to_ready();
+    assert!(is_decision(&v), "{v}");
+    assert_eq!(
+        action(&v, "ask")["intro"],
+        "The plan is ready, revised for your change."
+    );
+    let q = question(&v);
+    assert!(
+        q.contains("\nAssumptions (2), approved with the plan.")
+            && q.contains("\n- sh exists\n- French is the only other language\n"),
+        "{q}"
+    );
+    assert!(!q.contains("in English"), "{q}");
+}
+
+/// The id an assumption question had when each assumption was asked on its own.
+fn old_assumption_id(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(format!("assumption:{text}").as_bytes());
+    let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
+    format!("A-{}", &hex[..6])
+}
+
+/// Seal the state and ledger as lmc does, after a test wrote them as an older lmc would have.
+fn reseal(r: &Repo) {
+    use sha2::{Digest, Sha256};
+    let hex = |b: &[u8]| -> String {
+        Sha256::digest(b)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect()
+    };
+    let state = fs::read(r.root.join(".checkpoint/state.json")).unwrap();
+    let ledger = fs::read(r.root.join(".checkpoint/log.jsonl")).unwrap();
+    let mut both = state.clone();
+    both.push(0);
+    both.extend(&ledger);
+    let mut seal = vec![hex(&both), hex(&state)];
+    seal.extend(
+        String::from_utf8(ledger)
+            .unwrap()
+            .lines()
+            .map(|l| hex(l.as_bytes())),
+    );
+    let dir = r._tmp.0.join("home/.lmc/seals");
+    let files: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+    assert_eq!(files.len(), 1);
+    fs::write(files[0].as_ref().unwrap().path(), seal.join("\n") + "\n").unwrap();
+}
+
+/// A state written when assumptions were asked one by one still reads. A confirmed one is not
+/// counted as a question; a rejected one the plan still holds goes back to the planner.
+#[test]
+fn a_state_with_answered_assumption_questions_still_reads() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({
+        "questions": [{"id": "Q1", "header": "Shell", "text": "Which shell?", "options": ["sh", "bash"]},
+                      {"id": "Q2", "header": "Word", "text": "Which word?", "options": ["hello", "hi"]}],
+        "assumptions": ["sh exists", "bash exists"]
+    }));
+    let v = r.to_ready();
+    assert_eq!(
+        action(&v, "ask")["intro"],
+        "Questions 1 to 2 of 2: open points of the plan that need your answer before it can be approved."
+    );
+    // An older lmc recorded two answered assumption questions and the answer to Q1.
+    let (sh, bash) = (
+        old_assumption_id("sh exists"),
+        old_assumption_id("bash exists"),
+    );
+    let state_path = r.root.join(".checkpoint/state.json");
+    let mut st: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let mut log = fs::read_to_string(r.root.join(".checkpoint/log.jsonl")).unwrap();
+    let seq = ledger(&r).last().unwrap()["seq"].as_u64().unwrap();
+    for (i, (id, said, asked)) in [
+        (&sh, "Confirm", "sh exists"),
+        (&bash, "Reject", "bash exists"),
+        (&"Q1".to_string(), "sh", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let question = if asked.is_empty() {
+            "Which shell?".to_string()
+        } else {
+            format!("The planner assumed: {asked}. Is that right?")
+        };
+        let s = seq + 1 + i as u64;
+        st["answers"][id.as_str()] = json!({"text": said, "question": question, "seq": s});
+        log += &(json!({"seq": s, "slug": "add-greeting", "gate": "human", "result": "pass",
+                        "detail": said, "question": id, "kind": "answer"})
+        .to_string()
+            + "\n");
+    }
+    fs::write(&state_path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    fs::write(r.root.join(".checkpoint/log.jsonl"), log).unwrap();
+    reseal(&r);
+
+    // The status reads it, and counts only Q2 as open.
+    let s = r.lmc(&["status"]);
+    assert_eq!(s["open_questions"], 1, "{s}");
+    // Q2 is question 2 of 2: the confirmed assumption is not counted.
+    let v = r.lmc(&["next"]);
+    assert_eq!(
+        action(&v, "ask")["intro"],
+        "Question 2 of 2: open points of the plan that need your answer before it can be approved."
+    );
+    r.answer_all(&v, |_| "hello".to_string());
+    // The rejected assumption goes back to the planner with the answers.
+    let p = prompt(&r.lmc(&["next"]));
+    assert!(
+        p.contains(&format!("Answered, but still in the plan: Q1, Q2, {bash}.")),
+        "{p}"
+    );
+    assert!(
+        p.contains("The planner assumed: bash exists. Is that right? → Reject"),
+        "{p}"
+    );
+    r.plan(json!({"assumptions": ["sh exists"]}));
+    let v = r.to_ready();
+    assert!(is_decision(&v), "{v}");
+    assert!(question(&v).contains("\nAssumptions (1), approved with the plan."));
+    r.answer(&v, "Approve");
+    assert_eq!(r.lmc(&["status"])["phase"], "building");
 }

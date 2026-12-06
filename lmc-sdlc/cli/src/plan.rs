@@ -698,24 +698,8 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
             ));
         }
     }
-    for a in &p.assumptions {
-        d.push(derived(
-            "assumption",
-            a,
-            "Assumption",
-            format!(
-                "The planner assumed: {}. Is that right?",
-                a.trim().trim_end_matches('.')
-            ),
-            &[
-                ("Confirm", "The assumption is right; the plan keeps it"),
-                (
-                    "Reject",
-                    "The assumption is wrong; the planner drops it and revises the plan",
-                ),
-            ],
-        ));
-    }
+    // An assumption is not a question: the approval question lists every one, and the approval
+    // covers them. The human rejects one as they ask for any change, in their own words.
     (vec![], d)
 }
 
@@ -770,11 +754,28 @@ pub fn triage(
     for mut q in derived {
         match answers.get(&q.id) {
             None => open.push(q),
-            Some(a) if q.kind == "assumption" && a.text.to_lowercase().starts_with("confirm") => {}
             Some(a) => {
                 q.answer = Some(a.text.clone());
                 pending.push(q);
             }
+        }
+    }
+    // A state written when each assumption was asked on its own may hold one the human rejected.
+    // While the plan still holds it, the planner has not applied the answer.
+    for a in &p.assumptions {
+        let id = derived_id("assumption", a);
+        if let Some(x) = answers
+            .get(&id)
+            .filter(|x| !x.text.to_lowercase().starts_with("confirm"))
+        {
+            pending.push(Question {
+                id,
+                kind: "assumption".into(),
+                header: "Assumption".into(),
+                text: x.question.clone(),
+                options: vec![],
+                answer: Some(x.text.clone()),
+            });
         }
     }
     (errors, open, pending)

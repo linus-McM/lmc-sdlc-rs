@@ -310,7 +310,7 @@ fn planner_action(
     }
     p += &answers_block(st, mode == "write");
     // The task count only: lmc counts the open points itself (it adds a question per undecided
-    // irreversible action and does not ask a confirmed assumption again).
+    // irreversible action; an assumption is not a question, the approval covers it).
     p += "\nYour final message is one line, `<n> tasks`, and nothing else.";
     agent("planner", &format!("{mode} plan for {slug}"), p)
 }
@@ -384,10 +384,17 @@ fn ask_action(st: &State, open: &[Question]) -> Value {
 }
 
 /// How many plan questions the human has answered. Changes they asked for (`C<n>`) are answers
-/// too, but not answers to a question.
+/// too, but not answers to a question. Nor is an assumption confirmed one by one in a state
+/// written before the approval covered the assumptions.
 fn answered_questions(st: &State) -> usize {
-    st.answers.keys().filter(|k| !k.starts_with('C')).count()
+    st.answers
+        .iter()
+        .filter(|(k, a)| !k.starts_with('C') && !a.question.starts_with(OLD_ASSUMPTION))
+        .count()
 }
+
+/// How an assumption question began when each assumption was asked on its own.
+const OLD_ASSUMPTION: &str = "The planner assumed: ";
 
 /// The changes the human asked for before approval, oldest first: (`C<n>`, their words).
 fn changes(st: &State) -> Vec<(&str, &str)> {
@@ -2734,7 +2741,10 @@ fn summary(ctx: &Ctx, st: &State, plan: &Plan) -> Res<String> {
     Ok(l.join("\n"))
 }
 
-/// The key lines of the plan on one line. The approval question carries them, so the human sees
+/// The most assumptions the approval question prints in full. plan.md lists every one.
+const ASSUMPTIONS_SHOWN: usize = 8;
+
+/// The key lines of the plan, and its assumptions one per line. The approval question carries them, so the human sees
 /// what they approve in the question itself, whatever Claude printed before asking.
 fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
     const TASKS: usize = 6;
@@ -2847,10 +2857,29 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
     for a in &plan.irreversible {
         s += &format!(" Irreversible: {}.", plan::irreversible_line(plan, a));
     }
-    s + &format!(
-        " Full plan, with every check: {}.",
-        ctx.rel(&ctx.work(st).join("plan.md"))
-    )
+    let md = ctx.rel(&ctx.work(st).join("plan.md"));
+    // The planner's assumptions are not asked one by one: the approval covers them, so the
+    // question lists them, each on a line of its own and in full. plan.md has every one.
+    if !plan.assumptions.is_empty() {
+        s += &format!(
+            "\nAssumptions ({}), approved with the plan. To reject one, do not approve: type what to change.",
+            plan.assumptions.len()
+        );
+        for a in plan.assumptions.iter().take(ASSUMPTIONS_SHOWN) {
+            // No double quote in the question: the text form of an answer event pairs on them.
+            s += &format!("\n- {}", a.trim().replace('"', "'"));
+        }
+        if plan.assumptions.len() > ASSUMPTIONS_SHOWN {
+            s += &format!(
+                "\nAnd {} more in {md}.",
+                plan.assumptions.len() - ASSUMPTIONS_SHOWN
+            );
+        }
+        s.push('\n');
+    } else {
+        s.push(' ');
+    }
+    s + &format!("Full plan, with every check: {md}.")
 }
 
 /// Every id: `R1`, `R1 and R2`, `R1, R2 and R3`.
@@ -3407,7 +3436,10 @@ fn approve_plan(ctx: &Ctx, st: &mut State) -> Res<()> {
         "approve",
         "pass",
         &format!("tier {}", plan.tier()),
-        json!({"hash": st.approved.as_ref().map(|a| &a.plan), "kept": kept}),
+        // The approval covers the plan's assumptions: the row counts them, and the pinned plan
+        // (its hash) holds each one.
+        json!({"hash": st.approved.as_ref().map(|a| &a.plan), "kept": kept,
+               "assumptions": plan.assumptions.len()}),
     );
     install_rules(ctx, st, &plan);
     Ok(())
