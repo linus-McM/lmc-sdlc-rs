@@ -14,7 +14,7 @@ Run `.checkpoint/lmc next --stage build` with Bash `timeout` = 600000: before th
 
 | `kind` | Do |
 |---|---|
-| `agent` | Call `Agent` with `subagent_type` = `agent`, `description` and `prompt` verbatim, and `run_in_background` = `false`: every agent runs in the foreground. Agents listed together go in one message, so they run in parallel. A reply that says an agent was launched in the background is not its result: until the agent itself has ended, do not run `lmc next` (it would start the agent a second time). End your turn instead, and never sleep or poll for the agent: its notification wakes you with its result. Do not repeat or summarise a reply: a hook has already recorded the result. |
+| `agent` | Call `Agent` with `subagent_type` = `agent`, `description` and `prompt` verbatim, and `run_in_background` = `false`: every agent runs in the foreground. Agents listed together go in one message, so they run in parallel. A reply that says an agent was launched in the background is not its result: until the agent has ended, do not run `lmc next` (it would start the agent a second time). End your turn instead, and never sleep or poll for the agent: its hand-back or its notification wakes you. A `[Subagent hand-back]` message is that agent's result and its end: run `lmc next` then, and wait for no other notice. Do not repeat or summarise a reply: a hook has already recorded the result. |
 | `skill` | Call `Skill` with `skill` and `args`. If the skill is missing, run `fallback`. |
 | `run` | Run `command` with Bash, exactly as given, with `timeout` = `timeout_ms`. A failing exit is data for the next `lmc next`, not a stop. |
 | `open` | Run `command`. If that fails, show `message`. |

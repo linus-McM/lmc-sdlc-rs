@@ -2166,6 +2166,12 @@ fn a_file_written_through_bash_meets_both_edit_gates() {
     // I13-04: undo only what the command wrote; a checkout would drop the human's own edits.
     assert!(reason(&h).contains("undo only what it wrote"), "{h}");
     assert!(reason(&h).contains("Do not run `git checkout`"), "{h}");
+    // I15-07: the block names the undo route that works: Edit is denied before approval.
+    assert!(reason(&h).contains("with a shell command"), "{h}");
+    assert!(
+        reason(&h).contains("Edit and Write are blocked before approval"),
+        "{h}"
+    );
     let led = ledger(&r);
     let row = led
         .iter()
@@ -4282,12 +4288,17 @@ fn an_interrupted_worker_starts_again_without_a_return_and_the_ledger_says_why()
     let v = r.lmc(&["next"]);
     assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
     assert!(
-        prompt(&v).contains("was interrupted before its check passed"),
+        prompt(&v).contains("was cut off before its check passed"),
         "{v}"
     );
     assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 0);
     let led = ledger(&r);
     assert_eq!(rows(&led, "task-resume").len(), 1);
+    // I15-02: a stop request can come before the worker was ever launched; the row claims no worker ran.
+    assert_eq!(
+        rows(&led, "task-resume")[0]["detail"],
+        "the worker was not started or was cut off before a passing check; the task starts again and no return is counted"
+    );
     assert!(rows(&led, "task-done").is_empty(), "no return: {led:?}");
 
     // Without a new cut, a worker that ends with no passing check is a return, as before.
@@ -4308,7 +4319,7 @@ fn an_interrupted_worker_starts_again_without_a_return_and_the_ledger_says_why()
     let v = r.lmc(&["next"]);
     assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
     assert!(
-        prompt(&v).contains("was interrupted before its check passed"),
+        prompt(&v).contains("was cut off before its check passed"),
         "{v}"
     );
     assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 1);
@@ -6331,5 +6342,158 @@ fn approved_assumptions_reach_workers_and_reviewers() {
     assert!(
         rev.contains("An assumption in `approved_assumptions` is decided: do not report it."),
         "{rev}"
+    );
+}
+
+/// I15-01: a planner in the background ends with a hand-back, and its notification may start no
+/// turn. When the coordinator ends its turn before it ran `lmc next`, the Stop hook sends it on,
+/// in the plan stage too; once `lmc next` has taken the plan, the hook lets the turn end.
+#[test]
+fn a_planner_that_ended_sends_the_coordinator_on() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:planner", "{v}");
+    assert_eq!(
+        r.hook("stop", json!({})),
+        json!({}),
+        "the planner is at work"
+    );
+    r.plan(json!({}));
+    let w = r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:planner", "last_assistant_message": "2 tasks"}),
+    );
+    assert_eq!(w, json!({}));
+    let h = r.hook("stop", json!({"session_id": "s1"}));
+    assert_eq!(h["decision"], "block", "{h}");
+    let why = h["reason"].as_str().unwrap();
+    assert!(why.contains("an agent you started has ended"), "{why}");
+    assert!(why.contains("hand-back"), "{why}");
+    assert!(why.contains("lmc next --stage plan"), "{why}");
+    assert!(why.contains("`/lmc-sdlc:plan` resumes it"), "{why}");
+    r.lmc(&["next", "--stage", "plan"]);
+    assert_eq!(
+        r.hook("stop", json!({})),
+        json!({}),
+        "lmc next took the plan"
+    );
+    for file in ["commands/run.md", "commands/plan.md"] {
+        assert!(
+            plugin_file(file).contains("`[Subagent hand-back]`"),
+            "{file}"
+        );
+    }
+}
+
+/// A transcript in which the coordinator's last calls are the given tool uses.
+fn transcript(r: &Repo, calls: &[Value]) -> String {
+    let path = r.root.join("transcript.jsonl");
+    let lines: Vec<String> = calls
+        .iter()
+        .map(|c| json!({"type": "assistant", "message": {"content": [c]}}).to_string())
+        .collect();
+    fs::write(&path, lines.join("\n") + "\n").unwrap();
+    path.display().to_string()
+}
+
+/// I15-04: the coordinator started the worker `lmc next` sent and ends its turn to wait: the
+/// stop goes through at once, and its row says it was a wait. I15-02: a worker `lmc next` sent
+/// and nobody started is no wait; the stop blocks. I15-03: a coordinator that already said the
+/// build is paused says nothing more. The pause row is tagged apart from the waits.
+#[test]
+fn a_wait_for_a_started_agent_ends_the_turn_at_once() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+    let next = json!({"type": "tool_use", "name": "Bash",
+                      "input": {"command": ".checkpoint/lmc next --stage build"}});
+    let agent = json!({"type": "tool_use", "name": "Agent",
+                       "input": {"subagent_type": "lmc-sdlc:worker"}});
+
+    // lmc next sent the worker, and the turn ends without it.
+    let t = transcript(&r, std::slice::from_ref(&next));
+    let h = r.hook("stop", json!({"session_id": "s1", "transcript_path": t}));
+    assert_eq!(h["decision"], "block", "the worker was never started: {h}");
+    let why = h["reason"].as_str().unwrap();
+    assert!(
+        why.contains("If the human asked to stop and you already told them that the build is paused, end your turn without another message"),
+        "{why}"
+    );
+    let h = r.hook(
+        "stop",
+        json!({"session_id": "s1", "transcript_path": t, "stop_hook_active": true}),
+    );
+    assert_eq!(h, json!({}));
+    let stops = rows(&ledger(&r), "stop")
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(stops[0]["why"], "stop", "the pause is marked: {stops:?}");
+
+    // The worker is started: the turn ends to wait, with no block.
+    let t = transcript(&r, &[next, agent]);
+    let h = r.hook("stop", json!({"session_id": "s1", "transcript_path": t}));
+    assert_eq!(h, json!({}), "a wait is no block");
+    let stops = rows(&ledger(&r), "stop")
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(stops.len(), 2, "{stops:?}");
+    assert_eq!(stops[1]["why"], "wait", "{stops:?}");
+    assert_eq!(stops[1]["tasks"], json!(["T1"]), "{stops:?}");
+
+    // The worker hands back: its end is recorded, and a turn that ends before `lmc next` is sent on.
+    r.write("greet.sh", "echo hello\n");
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    let w = r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:worker", "last_assistant_message": "done\nTASK: T1"}),
+    );
+    assert_eq!(w, json!({}));
+    let h = r.hook("stop", json!({"session_id": "s1", "transcript_path": t}));
+    assert_eq!(h["decision"], "block", "{h}");
+    assert!(
+        h["reason"]
+            .as_str()
+            .unwrap()
+            .contains("an agent you started has ended"),
+        "{h}"
+    );
+}
+
+/// I15-05: a task the replan stopped while it ran is built again, though the change does not
+/// touch it. The confirmation says a task in progress stops, and the approval names it.
+#[test]
+fn the_approval_names_the_task_a_replan_stopped() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({"tier": 1}));
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    r.answer(&v, "Approve");
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert!(prompt(&v).starts_with("Task T1 "), "{v}");
+    let c = r.lmc(&["replan"]);
+    assert!(
+        question(&c).contains("and so is a task in progress now, which stops"),
+        "{c}"
+    );
+    r.answer(&c, "Replan");
+    r.lmc(&["next", "--stage", "build"]);
+    r.lmc(&["change", "T2 checks the output twice"]);
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:planner", "{v}");
+    r.plan(json!({"tier": 1, "tasks": [
+        {"id": "T1", "title": "write greet", "req": ["R1"], "files": ["greet.sh"], "check": "test -f greet.sh"},
+        {"id": "T2", "title": "check output", "req": ["R2"], "files": ["greet.sh"], "depends_on": ["T1"],
+         "check": "sh greet.sh | grep -q hello && sh greet.sh | grep -q hello"}
+    ]}));
+    let v = r.to_ready();
+    let q = question(&v);
+    assert!(
+        q.contains("changed task T2. T1 was in progress when you replanned and is built again."),
+        "{q}"
     );
 }

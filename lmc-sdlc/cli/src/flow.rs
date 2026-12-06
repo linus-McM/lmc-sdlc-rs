@@ -486,7 +486,7 @@ fn by_number(mut ids: Vec<&str>) -> Vec<&str> {
 /// What the plan changes against the one the human approved before they replanned: the
 /// requirements and tasks that went, came or changed, and what happens to the passed tasks. Empty
 /// before the first approval.
-fn replan_note(st: &State, plan: &Plan) -> String {
+fn replan_note(ctx: &Ctx, st: &State, plan: &Plan) -> String {
     const REMOVED: usize = 3;
     let Some(base) = &st.baseline else {
         return String::new();
@@ -611,6 +611,30 @@ fn replan_note(st: &State, plan: &Plan) -> String {
                 all_ids(&reqs)
             );
         }
+    }
+    // A task the replan stopped while it ran starts again, whatever the change is about: the
+    // human is told so for each one the plan does not already name as new or changed.
+    let led = ctx.ledger_of(&st.slug);
+    let from = led.iter().rposition(|r| r["gate"] == "replan").unwrap_or(0);
+    let stopped: Vec<&str> = led[from..]
+        .iter()
+        .filter(|r| r["gate"] == "task-reset" && r["why"] == "replan")
+        .filter_map(|r| r["task"].as_str())
+        .filter(|id| new.tasks.contains_key(*id) && !t_changed.contains(id) && !t_new.contains(id))
+        .filter(|id| st.tasks.get(*id).is_some_and(|t| t.status != "passed"))
+        .collect();
+    let mut stopped = by_number(stopped);
+    stopped.dedup();
+    if !stopped.is_empty() {
+        let (was, is) = if stopped.len() == 1 {
+            ("was", "is")
+        } else {
+            ("were", "are")
+        };
+        s += &format!(
+            " {} {was} in progress when you replanned and {is} built again.",
+            all_ids(&stopped)
+        );
     }
     s
 }
@@ -818,6 +842,8 @@ fn files_hash(ctx: &Ctx, files: &[String]) -> String {
 
 pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
     let mut st = ctx.state()?;
+    // The coordinator takes the result of every agent that has ended.
+    st.ended = false;
     let stored = st.stage.clone();
     match args {
         [] => {}
@@ -1235,6 +1261,8 @@ pub fn actionable(ctx: &Ctx, st: &State) -> bool {
         }
         "verifying" => !st.verify_escalated,
         "final_review" => true,
+        // The planner has ended and `lmc next` has not taken its plan yet.
+        p if PRE_APPROVAL.contains(&p) => st.ended,
         _ => false,
     }
 }
@@ -2345,7 +2373,7 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                     &st.slug,
                     "task-resume",
                     "pass",
-                    "the worker was interrupted before a passing check; the task starts again and no return is counted",
+                    "the worker was not started or was cut off before a passing check; the task starts again and no return is counted",
                     json!({"task": id}),
                 );
                 actions.push(worker_action(
@@ -2354,8 +2382,8 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                     plan,
                     &id,
                     Some(
-                        "an earlier worker of this task was interrupted before its check passed. The task's files \
-                         may hold its unfinished work: read them before you write",
+                        "an earlier worker of this task was not started or was cut off before its check passed. The \
+                         task's files may hold its unfinished work: read them before you write",
                     ),
                 ));
             } else {
@@ -3123,7 +3151,7 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
     }
     // After a replan the question says what the new plan removes, adds and builds again: the
     // requirements that cite a change do not show what the change took away.
-    s += &replan_note(st, plan);
+    s += &replan_note(ctx, st, plan);
     for t in plan.tasks.iter().take(TASKS) {
         let mut files = t
             .files
@@ -3800,7 +3828,7 @@ pub fn cmd_resume(ctx: &Ctx, _args: &[String]) -> Res<Value> {
 const CONFIRM: [(&str, &str, &str, &str); 2] = [
     (
         "replan",
-        "Withdraw the approval and change the plan? A passed task that the new plan leaves as it is stays passed; a task the plan changes is built again.",
+        "Withdraw the approval and change the plan? A passed task that the new plan leaves as it is stays passed; a task the plan changes is built again, and so is a task in progress now, which stops.",
         "Replan",
         "Withdraw approval",
     ),

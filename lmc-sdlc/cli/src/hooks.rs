@@ -541,7 +541,8 @@ fn post_bash(ctx: &Ctx, ev: &Value) -> Res<i32> {
         );
         return Ok(block(&format!(
             "{} changed while this Bash command ran, before the plan is approved (phase {}). No code edits before \
-             approval: if the command wrote it, undo only what it wrote. {UNDO} Write only under {WORK}/{}/.",
+             approval: if the command wrote it, undo only what it wrote, with a shell command that removes just that \
+             (Edit and Write are blocked before approval). {UNDO} Write only under {WORK}/{}/.",
             list(&changed),
             st.phase,
             st.slug
@@ -726,17 +727,19 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
             json!({"task": task, "reopen": v["reopen"], "agent_id": ev["agent_id"],
                    "findings": if findings.is_empty() { Value::Null } else { json!(findings) }}),
         );
-        return Ok(0);
+        return ended(ctx);
     }
     if role == "planner" {
-        return Ok(oversize(
+        if let Some(b) = oversize(
             ctx,
             &st,
             ev,
             PLANNER_REPLY_MAX,
             "one line, `<n> tasks`. What the human must know goes in the plan's `questions` or `assumptions`",
-        )
-        .unwrap_or(0));
+        ) {
+            return Ok(b);
+        }
+        return ended(ctx);
     }
     if role != "worker" || st.phase != "building" {
         return Ok(0);
@@ -758,6 +761,7 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
         let id = m[1].to_string();
         if let Some(s) = st.tasks.get_mut(&id) {
             s.status = "blocked".into();
+            st.ended = true;
             ctx.save(&st)?;
             ctx.record(
                 &st.slug,
@@ -805,6 +809,17 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
         ),
         json!({"task": id, "agent_id": ev["agent_id"]}),
     );
+    ended(ctx)
+}
+
+/// The agent has ended and its result is recorded: `lmc next` takes it (see `State::ended`). The
+/// state is read again, so a `lmc next` that ran meanwhile for another agent is not undone.
+fn ended(ctx: &Ctx) -> Res<i32> {
+    let mut st = ctx.state()?;
+    if !st.ended {
+        st.ended = true;
+        ctx.save(&st)?;
+    }
     Ok(0)
 }
 
@@ -843,6 +858,38 @@ fn oversize(ctx: &Ctx, st: &State, ev: &Value, max: usize, want: &str) -> Option
     )))
 }
 
+/// True when the coordinator's last call that matters was `Agent`, after its last `lmc next`:
+/// the agents that `lmc next` sent are at work. False when the transcript does not say so.
+fn launched(ev: &Value) -> bool {
+    let Some(text) = ev["transcript_path"]
+        .as_str()
+        .and_then(|p| fs::read_to_string(p).ok())
+    else {
+        return false;
+    };
+    text.lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["type"] == "assistant" && e["isSidechain"] != true)
+        .flat_map(|e| {
+            let content = e["message"]["content"].as_array().cloned();
+            content.unwrap_or_default().into_iter().rev()
+        })
+        .filter(|c| c["type"] == "tool_use")
+        .find_map(|c| match c["name"].as_str() {
+            Some("Agent" | "Task") => Some(true),
+            Some("Bash")
+                if c["input"]["command"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("lmc next")) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
     let mut st = ctx.state()?;
     if !actionable(ctx, &st) {
@@ -854,36 +901,70 @@ fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
     // An agent in the background is still at work: `lmc next` now would start it a second time.
     let waiting = !agents.is_empty() || !st.review_sent.is_empty();
     let seq = ctx.ledger().len() as u64;
-    // The turn goes on because this hook blocked it already, and it tries to end again with
-    // nothing recorded in between (the ledger has no new row): the human asked to stop, or the
-    // coordinator waits for an agent in the background. Another block would only repeat itself
-    // until Claude Code overrides it; the ledger records that the turn ended here instead. A turn
-    // that did build since the last block is held again: a task stays `in_progress` after its
-    // worker has ended, so the task states alone do not say that an agent still runs.
-    if ev["stop_hook_active"].as_bool() == Some(true) && st.stop_seq == Some(seq) {
+    let hold = |why: &str, detail: String| {
         let agents = Some(&agents).filter(|a| !a.is_empty());
         ctx.record(
             &st.slug,
             "stop",
             "hold",
-            &format!("the turn ended with the build loop not complete ({state})"),
-            json!({"session": ev["session_id"], "tasks": agents}),
+            &detail,
+            json!({"session": ev["session_id"], "tasks": agents, "why": why}),
+        );
+    };
+    // The coordinator started the agents `lmc next` sent, and none has ended since: the turn
+    // ends to wait, and the agent's hand-back or notification wakes it. A block would only make
+    // it say so twice. Without that proof (no transcript, or the agent was never started) the
+    // hook blocks once as below.
+    if waiting && !st.ended && launched(ev) {
+        hold(
+            "wait",
+            format!("the turn ended to wait for the agents at work ({state})"),
+        );
+        return Ok(0);
+    }
+    // The turn goes on because this hook blocked it already, and it tries to end again with
+    // nothing recorded in between (the ledger has no new row): the human asked to stop, or the
+    // coordinator will not go on. Another block would only repeat itself until Claude Code
+    // overrides it; the ledger records that the turn ended here instead. A turn that did build
+    // since the last block is held again.
+    if ev["stop_hook_active"].as_bool() == Some(true) && st.stop_seq == Some(seq) {
+        hold(
+            "stop",
+            format!("the turn ended with the build loop not complete ({state})"),
         );
         return Ok(0);
     }
     st.stop_seq = Some(seq);
     ctx.save(&st)?;
-    let wait = if !waiting {
-        ""
+    let pre = crate::flow::PRE_APPROVAL.contains(&st.phase.as_str());
+    let (work, resume) = if pre {
+        ("plan", "/lmc-sdlc:plan")
     } else {
-        " If an agent you started is still running in the background, end your turn now and run nothing: its \
-         notification wakes you with its result, and that command would start it a second time. Do not sleep or \
-         poll for it."
+        ("build", "/lmc-sdlc:run")
+    };
+    let head = if st.ended {
+        format!(
+            "an agent you started has ended and its result is recorded: its hand-back or its notification is its \
+             end. Run `{}` now and do its actions.",
+            next_cmd(&st)
+        )
+    } else {
+        let wait = if !waiting {
+            ""
+        } else {
+            " If an agent you started is still running in the background, end your turn now and run nothing: its \
+             hand-back or notification wakes you with its result, and that command would start it a second time. \
+             Do not sleep or poll for it."
+        };
+        format!(
+            "the build loop is not complete ({state}). Run `{}` and do its actions.{wait}",
+            next_cmd(&st)
+        )
     };
     Ok(block(&format!(
-        "the build loop is not complete ({state}). Run `{}` and do its actions.{wait} If the human asked to stop, \
-         tell them in one line that the build is paused and that `/lmc-sdlc:run` resumes it, then end your turn.",
-        next_cmd(&st)
+        "{head} If the human asked to stop and you already told them that the {work} is paused, end your turn \
+         without another message. If you did not, tell them in one line that the {work} is paused and that \
+         `{resume}` resumes it, then end your turn."
     )))
 }
 

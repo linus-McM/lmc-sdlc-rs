@@ -242,6 +242,11 @@ pub struct State {
     /// turn tries to end again and the ledger has no row more, nothing was built in between.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_seq: Option<u64>,
+    /// An agent's result was recorded (a worker's report, a reviewer's verdict, the planner's
+    /// end) and `lmc next` has not run since. An agent in the background ends with a hand-back,
+    /// and its notification may wake no turn: the Stop hook sends the coordinator on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
     /// The plan's `baseline` step after approval, before the first task: what came of it, and
     /// from which ledger row its rows count. `None` until it runs, and again after a Retry or a
     /// replan before any task started.
