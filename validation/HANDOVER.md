@@ -71,6 +71,10 @@ Resume works from that session only.
 | L12 | capstone-repeat | `v5-L12-...` | done, 3 majors, 1 minor functional issue and 2 UX points; 6 fixed | `7c4add1` |
 | L13 | launcher-and-regression-repeat | `v5-L13-...` | done, 1 major, 1 minor functional issue and 2 polish points; 4 fixed | `4a20a7c` |
 | (review) | Stop hook let a turn end after one block even when it had built since | none | tightened by hand, no live run yet | `4fd49ee` |
+| (owner) | four deferred items decided by the owner | none | applied, reviewed, repaired | `76929b6` to `3cb8750` |
+| L14 | owner-decisions | `v6-L14-...` | done, 1 major and 1 UX point; 2 fixed | `5b9634c` |
+| L15 | terminal-build | `v6-L15-...` | done, 1 major and 3 minor functional issues, 3 polish; 6 fixed, 1 deferred | `a2fd46a` |
+| (review) | Stop hook sent the coordinator to `lmc next` while a second background agent still ran | none | fixed by hand, no live run yet | `5f7c4cc` |
 
 Iterations 12 and 13 ran in workflow run `wf_d808f387-d03` (finished), with the script now in
 `validation/validate-loop.workflow.js` (levels 12 and 13 repeat L10 and L11 with their coverage gaps
@@ -96,6 +100,38 @@ commits `76929b6` to `6508d4a` plus one follow-up by the second session:
 143 tests pass. None of this has had a live run. Iterations 14 (`owner-decisions`) and 15
 (`terminal-build`) are the live runs for it; see the workflow script. Still deferred: I8-10 (by
 design) and I8-14 (measure only).
+
+**State after iterations 14 and 15 (2026-12-06 15:20 AEDT).** Workflow run `wf_e8f6541e-ae1`
+finished. No workflow is running. **The plugin is not validated**: no run of the 15 was clean.
+Functional or major plugin issues in L14 and L15: 1 and 4. Both reached `done` with a correct
+deliverable. Nested-session spend by `h cost`: 67.02 USD in all (terminal legs not counted).
+
+- L14 showed the four owner decisions working live: only the 2 real open points were asked, 7
+  assumptions were listed at approval and 6 after one was rejected; the baseline failed before any
+  task started, "Not yet" held, Retry passed; two identical denied Writes left one row; both
+  sign-off rows carry the evidence. New fault: reviewers were not given the approved assumptions
+  and reported them as unsupported (I14-01, fixed).
+- L15 was the first build done wholly in the terminal. The background-agent fixes held: every
+  report and verdict came from a hand-back, no notification was logged as a human message, the
+  coordinator ran no sleep loops. New faults: an 8-minute stall after the replan planner handed
+  back (I15-01), a Stop block and a `stop` row for every routine wait (I15-04, 21 rows), and a
+  pause announced twice (I15-03). All fixed in `a2fd46a`, which rewrote the Stop hook: a turn that
+  ends to wait for agents it started is let through with `why: wait`; an agent that has ended and
+  is not yet taken by `lmc next` blocks the end of the turn (`State.ended`).
+- The second session then found that this block also fired when one of two background agents had
+  ended and the other still ran, and `lmc next` would have started that one a second time. Fixed
+  with a count (`State.ended_n` against the `Agent` calls in the transcript).
+- Checked at the last commit: 149 tests pass, clippy clean, `lmc-bin` rebuilt, plugin validates.
+- The last two fix commits have had no live run. The no-block wait depends on the Stop event's
+  `transcript_path` and on the coordinator's calls being named `Agent`; only a live terminal run
+  shows whether it holds.
+- Still not shown live: a kill while a worker runs (workers finish in 20 to 40 seconds, so every
+  kill so far hit a reviewer), and a foreground build in the terminal.
+- New deferred item, I15-06: after a replan started from `/lmc-sdlc:run`, the new approval ends in
+  a handoff and the human must type `/lmc-sdlc:run` again. Letting the plan stage go on into the
+  build changes the documented split between the two commands.
+
+The paragraphs below describe the state after iteration 13 and are kept for the record.
 
 **The loop is finished. No workflow is running. The plugin is not validated**: no run of the 13 was
 clean. Functional or major plugin issues per run, in the order run: 15, 16, 20, 17, 14, 6, 6 (L8),
