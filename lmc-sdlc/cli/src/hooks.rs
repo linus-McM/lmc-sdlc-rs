@@ -960,12 +960,24 @@ fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
     // agents a second time. Without that proof (no transcript, or the agent was never started)
     // the hook blocks once as below.
     let more = launched(ev) > st.ended_n;
-    // `lmc next` left every task in progress to its worker, which may still be at work after the
-    // human's message (`State::awaiting`), and no agent's result waits to be taken: also a wait.
-    let left = !agents.is_empty()
-        && agents.iter().all(|a| st.awaiting.contains(a))
-        && st.review_sent.is_empty()
+    // `lmc next` left every agent that is out to its work, because it may still be at work after
+    // the human's message (`State::awaiting`), and no agent's result waits to be taken: also a
+    // wait. The agents that are out: the worker or reviewer of each task in progress, and the
+    // reviewer of FINAL.
+    let left = agents
+        .iter()
+        .chain(st.review_sent.keys())
+        .all(|a| st.awaiting.contains(a))
         && !st.ended;
+    // `lmc verify` outlived the session's time limit for a command and goes on in the
+    // background: its end wakes the coordinator, and a second one would run every check twice.
+    if ctx.verify_running().is_some() {
+        hold(
+            "wait",
+            format!("the turn ended to wait for the verification at work ({state})"),
+        );
+        return let_end(ctx);
+    }
     if waiting && (more || left) {
         hold(
             "wait",

@@ -6877,7 +6877,8 @@ fn a_run_typed_while_a_worker_is_at_work_starts_no_second_worker() {
     // The worker finishes: its hand-back wakes the coordinator, and the review follows.
     r.write("greet.sh", "echo hello\n");
     assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
-    say(&r, "<task-notification>\n<status>completed</status>");
+    worker_ends(&r, "T1");
+    say(&r, HAND_BACK);
     let v = r.lmc(&["next"]);
     assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:reviewer", "{v}");
     let state = fs::read_to_string(r.root.join(".checkpoint/state.json")).unwrap();
@@ -7091,4 +7092,325 @@ fn a_long_signoff_question_starts_with_its_ask_and_fits_the_pop_up() {
     assert!(q.contains("signoff.md"), "{q}");
     let md = work_file(&r, "signoff.md");
     assert!(md.contains("Finding 8: "), "{md}");
+}
+
+/// What Claude Code sends when an agent in the background hands back: no message of the human.
+const HAND_BACK: &str = "<task-notification>\n<status>completed</status>";
+
+/// The worker of `id` ends with its `TASK:` line: the SubagentStop hook records its report.
+fn worker_ends(r: &Repo, id: &str) {
+    let w = r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:worker", "last_assistant_message": format!("done\nTASK: {id}")}),
+    );
+    assert_eq!(w, json!({}), "{w}");
+}
+
+/// The transcript of a turn that ran `lmc next` and nothing after it.
+fn ran_next_only(r: &Repo) -> String {
+    let next = json!({"type": "tool_use", "name": "Bash",
+                      "input": {"command": ".checkpoint/lmc next --stage build"}});
+    transcript(r, std::slice::from_ref(&next))
+}
+
+fn agents(v: &Value) -> Vec<String> {
+    v["actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a["kind"] == "agent")
+        .map(|a| a["description"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+/// L19: a check that passed is not the worker's end. The worker may run it again before it
+/// reports, so `/lmc-sdlc:run` in that time sends no reviewer and writes no "No report" row.
+#[test]
+fn a_worker_whose_check_passed_and_that_has_not_reported_is_left_at_work() {
+    let r = Repo::new();
+    idle_on_a_worker(&r);
+    r.write("greet.sh", "echo hello\n");
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    say(&r, "/lmc-sdlc:run");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["wait_human"], "{v}");
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "task-wait").len(), 1, "{led:?}");
+    assert!(rows(&led, "task-report").is_empty(), "{led:?}");
+    worker_ends(&r, "T1");
+    say(&r, HAND_BACK);
+    assert_eq!(agents(&r.lmc(&["next"])), ["review T1"]);
+}
+
+/// I19-01: `/lmc-sdlc:run` while a reviewer is at work sends no second reviewer. The human is
+/// told once; the reviewer's hand-back goes on with the task; a second `/lmc-sdlc:run` with still
+/// no verdict sends the reviewer again.
+#[test]
+fn a_run_typed_while_a_reviewer_is_at_work_sends_no_second_reviewer() {
+    let to_review = |r: &Repo| {
+        idle_on_a_worker(r);
+        r.write("greet.sh", "echo hello\n");
+        assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+        worker_ends(r, "T1");
+        say(r, HAND_BACK);
+        assert_eq!(agents(&r.lmc(&["next"])), ["review T1"]);
+        say(r, "/lmc-sdlc:run");
+        let v = r.lmc(&["next"]);
+        assert_eq!(kinds(&v), ["wait_human"], "{v}");
+        let m = action(&v, "wait_human")["message"].as_str().unwrap();
+        assert!(
+            m.starts_with(
+                "The review of T1 has no result yet. A reviewer started before your message"
+            ),
+            "{m}"
+        );
+        let led = ledger(r);
+        assert_eq!(rows(&led, "review-wait").len(), 1, "{led:?}");
+        assert_eq!(rows(&led, "review-wait")[0]["task"], "T1");
+        assert!(rows(&led, "task-wait").is_empty(), "{led:?}");
+        // The turn ends to wait, with no block.
+        let t = ran_next_only(r);
+        let h = r.hook("stop", json!({"session_id": "s1", "transcript_path": t}));
+        assert_eq!(h, json!({}), "no block while the reviewer may be at work");
+        assert_eq!(rows(&ledger(r), "stop").last().unwrap()["why"], "wait");
+    };
+
+    // The reviewer hands back: the task is done, and no reviewer was sent twice.
+    let r = Repo::new();
+    to_review(&r);
+    r.review("T1", "PASS", &[]);
+    say(&r, HAND_BACK);
+    let v = r.lmc(&["next"]);
+    assert_eq!(rows(&ledger(&r), "task-done").len(), 1);
+    assert_eq!(agents(&v), ["T2 check output"], "{v}");
+    let state = fs::read_to_string(r.root.join(".checkpoint/state.json")).unwrap();
+    assert!(!state.contains("awaiting"), "{state}");
+    assert!(!state.contains("review_mark"), "{state}");
+
+    // No verdict, and the human runs the build again: the reviewer is sent again.
+    let r = Repo::new();
+    to_review(&r);
+    say(&r, "/lmc-sdlc:run");
+    assert_eq!(agents(&r.lmc(&["next"])), ["review T1"]);
+    assert_eq!(rows(&ledger(&r), "review-wait").len(), 1);
+
+    // Claude Code was killed and resumed: the reviewer is gone, and it is sent again at once.
+    let r = Repo::new();
+    idle_on_a_worker(&r);
+    r.write("greet.sh", "echo hello\n");
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    worker_ends(&r, "T1");
+    say(&r, HAND_BACK);
+    assert_eq!(agents(&r.lmc(&["next"])), ["review T1"]);
+    r.hook(
+        "session-start",
+        json!({"session_id": "s1", "source": "resume"}),
+    );
+    say(&r, "/lmc-sdlc:run");
+    assert_eq!(agents(&r.lmc(&["next"])), ["review T1"]);
+    assert!(rows(&ledger(&r), "review-wait").is_empty());
+}
+
+/// I19-01: the same rule for the final review.
+#[test]
+fn a_run_typed_while_the_final_reviewer_is_at_work_sends_no_second_one() {
+    let r = Repo::new();
+    r.approved(json!({"tasks": one_task()}));
+    lmc_call_from(&r, "s1");
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    worker_ends(&r, "T1");
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    assert_eq!(kinds(&r.lmc(&["next"])), ["run"]);
+    assert_eq!(r.lmc(&["verify"])["ok"], true);
+    assert_eq!(agents(&r.lmc(&["next"])), ["review FINAL"]);
+    say(&r, "/lmc-sdlc:run");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["wait_human"], "{v}");
+    let m = action(&v, "wait_human")["message"].as_str().unwrap();
+    assert!(m.starts_with("The final review has no result yet."), "{m}");
+    assert_eq!(rows(&ledger(&r), "review-wait")[0]["task"], "FINAL");
+    let t = ran_next_only(&r);
+    let h = r.hook("stop", json!({"session_id": "s1", "transcript_path": t}));
+    assert_eq!(h, json!({}), "no block while the reviewer may be at work");
+    r.review("FINAL", "PASS", &[]);
+    say(&r, HAND_BACK);
+    let v = r.lmc(&["next"]);
+    assert_eq!(v["phase"], "done", "{v}");
+    assert_eq!(rows(&ledger(&r), "review-wait").len(), 1);
+}
+
+/// L19: after `/lmc-sdlc:run` with two workers at work, the agents hand back one by one. Each
+/// hand-back goes on with its own task only: no worker starts again, and the reviewer of the
+/// first task is not sent a second time when the second worker hands back.
+#[test]
+fn hand_backs_one_by_one_after_a_wait_send_no_agent_twice() {
+    let r = Repo::new();
+    r.approved(json!({"tasks": [
+        {"id": "T1", "title": "write a", "req": ["R1"], "files": ["a.txt"], "check": "test -f a.txt"},
+        {"id": "T2", "title": "write b", "req": ["R2"], "files": ["b.txt"], "check": "test -f b.txt"}],
+        "checks": ["true"]}));
+    lmc_call_from(&r, "s1");
+    assert_eq!(agents(&r.lmc(&["next"])).len(), 2);
+    say(&r, "/lmc-sdlc:run");
+    let v = r.lmc(&["next"]);
+    let m = action(&v, "wait_human")["message"].as_str().unwrap();
+    assert!(
+        m.starts_with("T1 and T2 have no result yet. A worker started"),
+        "{m}"
+    );
+    assert_eq!(rows(&ledger(&r), "task-wait").len(), 2);
+
+    // T1's worker hands back: its review starts, and T2 is left to its worker.
+    r.write("a.txt", "a\n");
+    r.lmc(&["task", "check", "T1"]);
+    worker_ends(&r, "T1");
+    say(&r, HAND_BACK);
+    assert_eq!(agents(&r.lmc(&["next"])), ["review T1"]);
+    // T2's worker hands back while T1's reviewer is at work: only T2's review starts.
+    r.write("b.txt", "b\n");
+    r.lmc(&["task", "check", "T2"]);
+    worker_ends(&r, "T2");
+    say(&r, HAND_BACK);
+    assert_eq!(agents(&r.lmc(&["next"])), ["review T2"]);
+    // T1's reviewer hands back: T1 is done, T2's reviewer is at work, and nothing is sent.
+    r.review("T1", "PASS", &[]);
+    say(&r, HAND_BACK);
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["wait_human"], "{v}");
+    let t = ran_next_only(&r);
+    let h = r.hook("stop", json!({"session_id": "s1", "transcript_path": t}));
+    assert_eq!(h, json!({}), "no block while T2's reviewer may be at work");
+    r.review("T2", "PASS", &[]);
+    say(&r, HAND_BACK);
+    assert_eq!(kinds(&r.lmc(&["next"])), ["run"]);
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "task-done").len(), 2, "{led:?}");
+    assert!(rows(&led, "task-resume").is_empty(), "{led:?}");
+    assert!(rows(&led, "review-wait").is_empty(), "{led:?}");
+    assert_eq!(rows(&led, "task-wait").len(), 2);
+    for id in ["T1", "T2"] {
+        assert_eq!(r.lmc(&["status"])["tasks"][id]["returns"], 0);
+    }
+}
+
+/// I19-02: a verify that outlives the session's time limit goes on in the background. While it
+/// runs, `lmc next` asks for no second verify, a second `lmc verify` starts nothing, and the Stop
+/// hook lets the turn end as a wait. What the hooks wrote to the state meanwhile is kept.
+#[test]
+fn a_verify_that_still_runs_is_not_started_twice() {
+    let r = Repo::new();
+    r.approved(json!({"tasks": one_task(), "checks": ["sleep 4; sh greet.sh"]}));
+    lmc_call_from(&r, "s1");
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    worker_ends(&r, "T1");
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "run")["command"], ".checkpoint/lmc verify");
+
+    let verify = r
+        .cmd()
+        .arg("verify")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mark = r.root.join(".checkpoint/verify.run");
+    for _ in 0..100 {
+        if mark.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["wait_human"], "{v}");
+    let m = action(&v, "wait_human")["message"].as_str().unwrap();
+    assert!(
+        m.starts_with("Verification is still running in the background: "),
+        "{m}"
+    );
+    assert!(m.contains(" of 2 checks done"), "{m}");
+    let again = r.lmc(&["verify"]);
+    assert_eq!(again["running"], true, "{again}");
+    let h = r.hook(
+        "stop",
+        json!({"session_id": "s1", "stop_hook_active": true}),
+    );
+    assert_eq!(h, json!({}), "no block while the verification runs");
+    let led = ledger(&r);
+    let stop = rows(&led, "stop");
+    assert_eq!(stop.last().unwrap()["why"], "wait", "{stop:?}");
+    assert!(
+        stop.last().unwrap()["detail"]
+            .as_str()
+            .unwrap()
+            .contains("verification"),
+        "{stop:?}"
+    );
+
+    let out = verify.wait_with_output().unwrap();
+    let done = last_json(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(done["ok"], true, "{done}");
+    assert!(!mark.exists(), "the mark is gone when verify ends");
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "verify").len(), 1, "{led:?}");
+    // The Stop hook made the session idle while verify ran: verify did not undo that.
+    let state = fs::read_to_string(r.root.join(".checkpoint/state.json")).unwrap();
+    assert!(state.contains("\"idle\": true"), "{state}");
+    assert_eq!(agents(&r.lmc(&["next"])), ["review FINAL"]);
+}
+
+/// I19-02: a mark left by a verify that died counts for nothing.
+#[test]
+fn the_mark_of_a_dead_verify_is_ignored() {
+    let r = Repo::new();
+    r.approved(json!({"tasks": one_task()}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    worker_ends(&r, "T1");
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    // No process has this number.
+    r.write(
+        ".checkpoint/verify.run",
+        "{\"pid\":2000000000,\"started\":\"x\",\"done\":0,\"total\":2}\n",
+    );
+    assert_eq!(kinds(&r.lmc(&["next"])), ["run"]);
+    assert_eq!(r.lmc(&["verify"])["ok"], true);
+    assert_eq!(r.lmc(&["status"])["phase"], "final_review");
+}
+
+/// I19-03: each question of the pop-up says where it is in the count, so the count does not
+/// depend on a line the coordinator prints before the pop-up. The answer is matched by the text
+/// the pop-up showed, and by the planner's own text too.
+#[test]
+fn each_open_point_says_where_it_is_in_the_count() {
+    let plan = json!({
+        "questions": [{"id": "Q1", "header": "Shell", "text": "Which shell?", "options": ["sh", "bash"]},
+                      {"id": "Q2", "header": "Word", "text": "Which word?", "options": ["hello", "hi"]}]
+    });
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(plan.clone());
+    let v = r.to_ready();
+    let qs = action(&v, "ask")["questions"].clone();
+    assert_eq!(qs[0]["question"], "Question 1 of 2: Which shell?");
+    assert_eq!(qs[1]["question"], "Question 2 of 2: Which word?");
+    r.answer_all(&v, |_| "sh".to_string());
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "human").len(), 2, "{led:?}");
+    assert!(rows(&led, "human-unread").is_empty(), "{led:?}");
+
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(plan);
+    r.to_ready();
+    r.answer_q("Which shell?", "sh");
+    assert_eq!(rows(&ledger(&r), "human").len(), 1);
 }
