@@ -588,6 +588,38 @@ fn stop_blocks_while_the_build_has_work() {
     assert!(h["reason"].as_str().unwrap().contains("0/2"));
 }
 
+/// I13-01: the Stop hook blocks once. When the turn goes on because of that block
+/// (`stop_hook_active`), it lets the turn end and the ledger records where the build stood; it
+/// does not block again until Claude Code overrides it.
+#[test]
+fn stop_blocks_once_and_records_the_pause() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    let h = r.hook("stop", json!({"session_id": "s1"}));
+    assert_eq!(h["decision"], "block");
+    let why = h["reason"].as_str().unwrap();
+    assert!(why.contains("If the human asked to stop"), "{why}");
+    assert!(why.contains("`/lmc-sdlc:run` resumes it"), "{why}");
+    assert!(
+        !ledger(&r).iter().any(|l| l["gate"] == "stop"),
+        "a block is no pause"
+    );
+    let h = r.hook("stop", json!({"session_id": "s1", "stop_hook_active": true}));
+    assert_eq!(h, json!({}), "the second stop ends the turn");
+    let rows: Vec<Value> = ledger(&r)
+        .into_iter()
+        .filter(|l| l["gate"] == "stop")
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["result"], "hold");
+    assert!(
+        rows[0]["detail"].as_str().unwrap().contains("0/2 tasks"),
+        "{rows:?}"
+    );
+    // A new turn blocks again: the build still has work.
+    assert_eq!(r.hook("stop", json!({}))["decision"], "block");
+}
+
 #[test]
 fn worker_cannot_stop_without_a_passing_check() {
     let r = Repo::new();
@@ -2015,6 +2047,9 @@ fn a_file_written_through_bash_meets_both_edit_gates() {
     assert_eq!(h["decision"], "block", "{h}");
     assert!(reason(&h).contains("greet.sh"), "{h}");
     assert!(reason(&h).contains("before the plan is approved"), "{h}");
+    // I13-04: undo only what the command wrote; a checkout would drop the human's own edits.
+    assert!(reason(&h).contains("undo only what it wrote"), "{h}");
+    assert!(reason(&h).contains("Do not run `git checkout`"), "{h}");
     let led = ledger(&r);
     let row = led
         .iter()
@@ -2049,6 +2084,7 @@ fn a_file_written_through_bash_meets_both_edit_gates() {
     assert_eq!(h["decision"], "block", "{h}");
     assert!(reason(&h).contains("other.py"), "{h}");
     assert!(!reason(&h).contains("__pycache__"), "{h}");
+    assert!(reason(&h).contains("Do not run `git checkout`"), "{h}");
     let sync: Vec<Value> = ledger(&r)
         .into_iter()
         .filter(|l| l["gate"] == "plan-sync")
@@ -4183,8 +4219,8 @@ fn agents_run_in_the_foreground_and_stop_says_to_wait_for_one() {
     r.plan(json!({}));
     let v = r.to_ready();
     r.answer(&v, "Approve");
-    let wait =
-        "If an agent you started is still running in the background, wait for its result first";
+    // I13-02: a background agent's notification wakes the coordinator; it does not sleep-poll.
+    let wait = "If an agent you started is still running in the background, end your turn now and run nothing";
     let h = r.hook("stop", json!({}));
     assert_eq!(h["decision"], "block");
     assert!(
@@ -5017,7 +5053,7 @@ fn launcher_runs_a_hook_without_forking_first() {
 }
 
 /// H-02: with no `lmc-bin`, a hook never builds. A project without a feature is left alone; with
-/// one, PreToolUse fails closed and the rest report a non-blocking error. A session start builds.
+/// one, PreToolUse fails closed and the rest stay silent. A session start builds.
 #[test]
 fn a_hook_never_builds() {
     let p = Plugin::new();
@@ -5031,13 +5067,15 @@ fn a_hook_never_builds() {
         assert!(!p.calls().contains("cargo"), "{h} started a build");
         p.feature(true);
         let (code, out, err) = p.run(&[lmc, "hook", h], &p.project);
-        assert_eq!(code, if h == "pre-tool" { 2 } else { 1 }, "{h}: {err}");
+        assert_eq!(code, if h == "pre-tool" { 2 } else { 0 }, "{h}: {err}");
         assert_eq!(out, "", "{h}");
-        assert_eq!(
-            err,
-            "lmc-sdlc: lmc is not built, so its gates cannot run; a new Claude Code session builds it.\n",
-            "{h}"
-        );
+        // I13-03: only PreToolUse says it; it stops every tool call, so the line comes once.
+        let want = if h == "pre-tool" {
+            "lmc-sdlc: lmc is not built, so its gates cannot run; a new Claude Code session builds it.\n"
+        } else {
+            ""
+        };
+        assert_eq!(err, want, "{h}");
         assert!(!p.calls().contains("cargo"), "{h} started a build");
     }
     p.run(&[lmc, "--version"], &p.project);
@@ -5116,8 +5154,12 @@ fn hooks_json_commands_start_the_binary_and_fall_back_to_the_launcher() {
                 assert_eq!(r, (0, String::new(), String::new()), "{cmd}");
                 p.feature(true);
                 let (code, _, err) = p.run(&["sh", "-c", cmd], &p.project);
-                assert_eq!(code, if name == "pre-tool" { 2 } else { 1 }, "{cmd}: {err}");
-                assert!(err.contains("lmc is not built"), "{cmd}: {err}");
+                assert_eq!(code, if name == "pre-tool" { 2 } else { 0 }, "{cmd}: {err}");
+                assert_eq!(
+                    err.contains("lmc is not built"),
+                    name == "pre-tool",
+                    "{cmd}: {err}"
+                );
                 assert!(!p.calls().contains("cargo"), "{cmd} started a build");
 
                 let repo = Repo::new();

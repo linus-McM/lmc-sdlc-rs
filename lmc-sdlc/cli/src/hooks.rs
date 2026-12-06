@@ -38,6 +38,11 @@ fn deny(reason: &str) -> i32 {
     )
 }
 
+/// How to take back what a shell command wrote. Reverting the whole file to HEAD would also drop
+/// the human's own uncommitted edits in it.
+const UNDO: &str = "Do not run `git checkout`, `git restore` or `git stash` on it: that also drops \
+                    uncommitted edits the human made in the file.";
+
 fn block(reason: &str) -> i32 {
     emit(json!({"decision": "block", "reason": format!("lmc-sdlc: {reason}")}))
 }
@@ -502,7 +507,7 @@ fn post_bash(ctx: &Ctx, ev: &Value) -> Res<i32> {
         );
         return Ok(block(&format!(
             "{} changed while this Bash command ran, before the plan is approved (phase {}). No code edits before \
-             approval: if the command wrote it, take the change back now. Write only under {WORK}/{}/.",
+             approval: if the command wrote it, undo only what it wrote. {UNDO} Write only under {WORK}/{}/.",
             list(&changed),
             st.phase,
             st.slug
@@ -517,9 +522,9 @@ fn post_bash(ctx: &Ctx, ev: &Value) -> Res<i32> {
         ctx.record(&st.slug, "plan-sync", "fail", p, json!({"tool": "Bash"}));
     }
     Ok(block(&format!(
-        "{} changed while this Bash command ran, and no task lists it in its files. If the command wrote it, take \
-         the change back, or end with `BLOCKED: <id> needs <file>` so the human can replan. Write files with Edit \
-         or Write, not through the shell.",
+        "{} changed while this Bash command ran, and no task lists it in its files. If the command wrote it, undo \
+         only what it wrote, or end with `BLOCKED: <id> needs <file>` so the human can replan. {UNDO} Write files \
+         with Edit or Write, not through the shell.",
         list(&changed)
     )))
 }
@@ -804,22 +809,39 @@ fn oversize(ctx: &Ctx, st: &State, ev: &Value, max: usize, want: &str) -> Option
     )))
 }
 
-fn stop(ctx: &Ctx, _ev: &Value) -> Res<i32> {
+fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
     let st = ctx.state()?;
     if !actionable(ctx, &st) {
         return Ok(0);
     }
     let done = st.tasks.values().filter(|s| s.status == "passed").count();
+    let state = format!("{done}/{} tasks, phase {}", st.tasks.len(), st.phase);
+    let agents = crate::flow::in_flight(ctx, &st);
+    // The turn goes on because this hook blocked it once already: the human asked to stop, or an
+    // agent runs in the background. A second block would only repeat itself until Claude Code
+    // overrides it; the ledger records that the turn ended here instead.
+    if ev["stop_hook_active"].as_bool() == Some(true) {
+        let agents = Some(&agents).filter(|a| !a.is_empty());
+        ctx.record(
+            &st.slug,
+            "stop",
+            "hold",
+            &format!("the turn ended with the build loop not complete ({state})"),
+            json!({"session": ev["session_id"], "tasks": agents}),
+        );
+        return Ok(0);
+    }
     // An agent in the background is still at work: `lmc next` now would start it a second time.
-    let wait = if crate::flow::in_flight(ctx, &st).is_empty() {
+    let wait = if agents.is_empty() && st.review_sent.is_empty() {
         ""
     } else {
-        " If an agent you started is still running in the background, wait for its result first: that command would start it a second time."
+        " If an agent you started is still running in the background, end your turn now and run nothing: its \
+         notification wakes you with its result, and that command would start it a second time. Do not sleep or \
+         poll for it."
     };
     Ok(block(&format!(
-        "the build loop is not complete ({done}/{} tasks, phase {}). Run `{}` and do its actions.{wait}",
-        st.tasks.len(),
-        st.phase,
+        "the build loop is not complete ({state}). Run `{}` and do its actions.{wait} If the human asked to stop, \
+         tell them in one line that the build is paused and that `/lmc-sdlc:run` resumes it, then end your turn.",
         next_cmd(&st)
     )))
 }

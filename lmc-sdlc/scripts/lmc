@@ -15,16 +15,17 @@ stale() {
 # binary that exists; the SessionStart hook (`--version`, not `hook`) builds a missing or stale
 # one, and `.checkpoint/lmc` calls rebuild a stale one. With no binary, a project without an
 # active feature (no state.json, or phase done, which an abandoned feature also has) has nothing
-# to guard; with one, PreToolUse fails closed (exit 2), so only a new session can rebuild, and
-# every other hook reports a non-blocking error (exit 1): a blocked Stop would loop.
+# to guard; with one, PreToolUse fails closed (exit 2), so only a new session can rebuild. Every
+# other hook exits 0 silently: PreToolUse already said it once and stops every tool call, and a
+# blocked Stop would loop.
 if [ "$1" = hook ]; then
   [ -x "$bin" ] && exec "$bin" "$@"
   st="${LMC_ROOT:-${CLAUDE_PROJECT_DIR:-$PWD}}/.checkpoint/state.json"
   [ -f "$st" ] || exit 0
   grep -q '"phase": *"done"' "$st" && exit 0
+  [ "$2" = pre-tool ] || exit 0
   echo "lmc-sdlc: lmc is not built, so its gates cannot run; a new Claude Code session builds it." >&2
-  [ "$2" = pre-tool ] && exit 2
-  exit 1
+  exit 2
 fi
 if [ -d "$cli" ] && stale; then
   if command -v cargo >/dev/null 2>&1; then

@@ -14,7 +14,7 @@ Run `.checkpoint/lmc next --stage build`. It prints one JSON verdict. Do every e
 
 | `kind` | Do |
 |---|---|
-| `agent` | Call `Agent` with `subagent_type` = `agent`, `description` and `prompt` verbatim, and `run_in_background` = `false`: every agent runs in the foreground. Agents listed together go in one message, so they run in parallel. A reply that says an agent was launched in the background is not its result: until the agent itself has ended, do not run `lmc next` (it would start the agent a second time) and do not end your turn. Do not repeat or summarise a reply: a hook has already recorded the result. |
+| `agent` | Call `Agent` with `subagent_type` = `agent`, `description` and `prompt` verbatim, and `run_in_background` = `false`: every agent runs in the foreground. Agents listed together go in one message, so they run in parallel. A reply that says an agent was launched in the background is not its result: until the agent itself has ended, do not run `lmc next` (it would start the agent a second time). End your turn instead, and never sleep or poll for the agent: its notification wakes you with its result. Do not repeat or summarise a reply: a hook has already recorded the result. |
 | `skill` | Call `Skill` with `skill` and `args`. If the skill is missing, run `fallback`. |
 | `run` | Run `command` with Bash, exactly as given, with `timeout` = `timeout_ms`. A failing exit is data for the next `lmc next`, not a stop. |
 | `open` | Run `command`. If that fails, show `message`. |
@@ -29,6 +29,7 @@ When the human asks to change the plan during the build, at any point, run `.che
 
 Rules:
 - Never edit under `.checkpoint/`.
+- When the human asks in words to stop, say in one line that the build is paused and that `/lmc-sdlc:run` resumes it, then end your turn.
 - Never answer a question for the human, and never pass `answers` to AskUserQuestion.
 - When a hook denies a command, do what its message says; never look for another way to the same effect.
 - Run `.checkpoint/lmc` bare: no `cd`, no `$(...)`, no redirect into a file.
