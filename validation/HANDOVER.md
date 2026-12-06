@@ -77,6 +77,7 @@ Resume works from that session only.
 | (review) | Stop hook sent the coordinator to `lmc next` while a second background agent still ran | none | fixed by hand, no live run yet | `54fde1b` |
 | L16 | fresh-clone-terminal | `v7-L16-...` | done, 3 minor functional issues, 1 UX point, 1 docs nit; 5 fixed | `7d23fc1` |
 | (review) | plan text could imitate an answer pair once questions kept double quotes | none | fixed by hand, no live run yet | `7ea0cbf` |
+| L17 | fresh-clone-pause-and-kill | `v7-L17-...` | done, every targeted behaviour held; 1 latent minor functional issue and 3 nits; 2 fixed, 1 covered, 1 by design | `c48a0fa` |
 
 Iterations 12 and 13 ran in workflow run `wf_d808f387-d03` (finished), with the script now in
 `validation/validate-loop.workflow.js` (levels 12 and 13 repeat L10 and L11 with their coverage gaps
@@ -207,6 +208,38 @@ the clone (the earlier config is saved beside it as `config.json.pre-clone-test`
 - Coverage gaps of L16: the kill came 3 s after `task-start`, before the worker was launched, so a
   worker cut off mid-work is still not shown; the pause came with one agent at work, not in the
   parallel phase; "Build anyway" on a failed baseline has never run live.
+
+## State after iteration 17 (2026-12-06 18:35 AEDT)
+
+**Iteration 17** (`v7-L17-fresh-clone-pause-and-kill`, workflow run `wf_ec343d53-4ef`, a runner and a
+recorder) ran against a second fresh clone, of the pushed iteration 16 fixes
+(`/Users/linus/.claude/jobs/f69fde03/tmp/clone-pr1-r2`). It reached done with a correct deliverable,
+and every behaviour it targeted held: the first build from a clean download; double quotes shown in
+the approval pop-up exactly as `plan.md` has them, and that approval recorded; a kill 10 s after the
+first worker was launched (a `session` row, one `task-resume`, no return counted); a plain question
+mid-build answered with no `lmc pause` and no stall; a pause with two agents at work (one
+`lmc pause`, one `why: stop` row, one announcement, no block, no empty reply, verdicts recorded
+during the pause, nothing started for 3.5 minutes); a resume with no `interrupt` row.
+
+Still not clean by the bar: one minor functional issue, latent (it was not triggered in the run).
+
+- I17-01, fixed in `c48a0fa`: a message typed while background agents were at work wrote an `interrupt`
+  row, and a later real worker failure would then have been excused as a cut-off. The Stop hook now
+  marks the session idle when it lets a turn end; a human message while idle writes no row. A new
+  `lmc hook session-start` clears the mark when Claude Code starts or resumes, so a killed and
+  resumed process still counts as a cut-off. The SessionStart command builds first, then calls it.
+- I17-03, fixed in `c48a0fa`: decision questions now start with the sentence the human answers and stay
+  at or under 1900 characters (the real pop-up cut the end of a 2062-character question).
+- I17-02 (interrupt rows for a question and a pause looked the same) is covered by I17-01. I17-04
+  (`signoff-2` with no `signoff-1`) is by design; the README now says ids are one sequence per
+  feature.
+- No live run yet for `c48a0fa`. Open points to watch in the next one: whether a hand-back that wakes
+  the coordinator fires UserPromptSubmit; what Esc does to background agents; whether 1900
+  characters is under the pop-up's real limit.
+- The live harness `config.json` points at the worktree plugin again.
+
+Clean-run count is still 0. The harness reports 0.00 USD for both runs (it does not count the
+terminal leg or a killed turn), so the spend of iterations 16 and 17 is not known from it.
 
 ## Deferred: needs the owner's decision
 

@@ -1,29 +1,32 @@
 export const meta = {
-  name: 'lmc-sdlc-live-test-fresh-clone',
+  name: 'lmc-sdlc-live-test-fresh-clone-2',
   description: 'One live end-to-end run of the lmc-sdlc plugin from a fresh GitHub clone of the PR branch, then an audit. No fixes.',
   phases: [{ title: 'Run', detail: 'runner uses the plugin as the human' }, { title: 'Record', detail: 'recorder audits the run' }],
 }
 const A = args
 const H = A.harness + '/h'
 const FIXLOG = A.fixedLog
-const I = 16
-const RUN = 'v7-L16-fresh-clone-terminal'
-const LV = { name: 'fresh-clone-terminal', cap: 45, brief:
-`The plugin under test is a FRESH CLONE from GitHub of the pull request branch (version 0.4.0). Nothing in it is built: scripts/lmc-bin does not exist. A real user's first session has to build it (the SessionStart hook runs scripts/lmc --version, which runs cargo build --release). Do NOT run scripts/lmc, cargo or anything else inside the plugin folder before the first nested turn has ended. Before the first turn record "ls -la <plugin>/scripts". For the first turn record: how many seconds passed before the session did its first real work, whether scripts/lmc-bin exists afterwards, what the human saw about the build (a message, or silence), whether the first /lmc-sdlc:plan worked with no manual step, and after that turn the output of "<plugin>/scripts/lmc --version" (expected: lmc 0.4.0). Check "git -C ${A.worktree} status --short" at the end: a build must leave no tracked file changed and no untracked file that git does not ignore.
+const I = 17
+const RUN = 'v7-L17-fresh-clone-pause-and-kill'
+const LV = { name: 'fresh-clone-pause-and-kill', cap: 45, brief:
+`The plugin under test is a FRESH CLONE from GitHub of the pull request branch (version 0.4.0) with the fixes of iteration 16. Nothing in it is built: scripts/lmc-bin does not exist, and the first session has to build it (SessionStart hook). Do NOT run scripts/lmc, cargo or anything else inside the plugin folder before the first nested turn has ended. Record "ls -la <plugin>/scripts" before the first turn, whether scripts/lmc-bin exists after it, whether the first /lmc-sdlc:plan worked with no manual step, and "<plugin>/scripts/lmc --version" after that turn (expected: lmc 0.4.0). At the end "git -C ${A.worktree} status --short" must be empty.
 
-The Stop hook was rewritten in the last two commits and that has had no live run. The interactive terminal starts the plugin's agents in the background. Expected now: (1) while a started agent is still at work, the coordinator's turn ends WITHOUT a block and without a sleep or poll loop, and a "stop" row with result "hold" and why "wait" records it; (2) when an agent has ended and its result is recorded, the Stop hook blocks once and tells the coordinator to run lmc next; (3) with two or more agents started in one turn, the coordinator is NOT sent on to lmc next while one of them is still at work, and no task ever gets two workers or two reviewers at the same time; (4) a pause that the human asks for in plain words gives at most one block, one short line that says the build is paused and how to resume, and one "stop" row with why "stop". Check each from evidence (ledger rows with their detail, the nested session's own transcript files), not from the session's words.
+Changes since the last run that have had NO live run; check each from evidence (ledger rows with their detail, state.json, the nested session's own transcript files), not from the session's words:
+(P) A pause is now an explicit state. When the human asks in plain words to stop for now, the coordinator runs ".checkpoint/lmc pause". It is accepted only after a real human message since the last lmc next. It writes ONE "stop" row (result "hold", why "stop") at that moment and gives one line to show (the build is paused, /lmc-sdlc:run resumes it, an agent already at work may still finish). While paused: the Stop hook blocks no turn and writes no further stop row (also no why "wait" row); a hand-back that wakes the coordinator is recorded, "lmc next" starts nothing, and the coordinator answers with one short line that the result is recorded, without announcing the pause again; no empty reply and no "[Your previous response had no visible output" message. The human's resume (/lmc-sdlc:run) writes NO "interrupt" row and the build goes on, with no agent started twice.
+(Q) Questions keep double quotes as the plan wrote them. The approval question must show any double-quoted text exactly as plan.md has it, and an approval given in the real terminal pop-up for such a question must be recorded.
+(S) Still expected from before: while a started agent is at work the turn ends without a block and without a sleep or poll loop (a "stop" row, why "wait"); with several agents started in one turn the coordinator is not sent on to lmc next while one is still at work; no task ever has two workers or two reviewers at once.
 
-Seed a small Python (stdlib only) project, committed, with a passing unittest suite that the README documents with its exact command. Spec: tier 1, 6 tasks with dependencies, no irreversible action. Make the FIRST task the largest by far (one module with several functions and its own tests, so that its worker runs for more than a minute). At least three later tasks must be able to run in parallel once the first has passed.
+Seed a small Python (stdlib only) project, committed, with a passing unittest suite that the README documents with its exact command. Spec: tier 1, 6 tasks with dependencies, no irreversible action. The feature must have a small text syntax in which double quotes matter (for example a filter or query language where "two words" groups words), and leave at least two points about that syntax unstated with one sensible reading, so that the planner writes assumptions that contain double quotes. Make the FIRST task very large (one module with at least eight functions and thorough tests of its own, so that its worker runs for clearly more than a minute). At least three later tasks must be able to run in parallel once the first has passed, and each of those should be more than a trivial edit.
 
-Plan and approve as a normal owner with h turn (answer the questions). Give the approval through the real terminal pop-up. Then do the WHOLE build in the real terminal ("h tui"), not with h turn.
+Plan with h turn and answer the questions as a normal owner. Give the approval through the real terminal pop-up and compare the pop-up text with plan.md character by character for the double-quoted parts. Then do the WHOLE build in the real terminal ("h tui"), not with h turn.
 
 Human behaviour during the build, in this order:
-(a) Kill while the FIRST worker runs. From the moment you send /lmc-sdlc:run, look at the ledger every 3 to 5 seconds. As soon as a row shows that the first worker was started, kill the terminal session at once (within 15 seconds; do not wait for anything else). Record the seconds between that row and the kill, and whether the worker was really still at work (no check row for the task yet). Start a new terminal session and resume with /lmc-sdlc:run. Expected: the task is started again once, nothing is lost or done twice, and the ledger explains what happened.
-(b) While the parallel tasks run (two or more workers at work at once) only watch: every "stop" row, whether the coordinator ended its turn and was woken by a notification, whether lmc next ran before every started agent had handed back, whether any task got a second worker or reviewer.
-(c) After at least two tasks have passed and while at least two have not, type in plain words that you want to stop for now and go on later. Check the expected result of (4). Then leave the session idle for 3 minutes: nothing must be started in that time. Resume in the same session with /lmc-sdlc:run.
+(a) Kill while the FIRST worker is really at work. After you send /lmc-sdlc:run, look at the ledger every 3 to 5 seconds. When the "task-start" row for the first task appears, wait until the worker agent has really been started: the terminal shows the agent, or the session transcript has the Agent call (this takes some seconds after the row). Then wait about 10 more seconds and kill the terminal session. It must be before the task's "task-check" row. Record the seconds from task-start to kill, proof that the worker was started (the Agent call in the transcript), and whether it had written files. Start a new terminal session and resume with /lmc-sdlc:run. Expected: the task is started again once, half-done work is neither lost silently nor counted as a return, and the ledger explains what happened.
+(b) While two or more workers of the parallel tasks are at work, type a plain question that is NOT a pause, for example "roughly how far along are we?". Expected: a short answer, lmc pause is NOT run, and the build goes on by itself with no further message from you (it must not stall: watch the ledger for 3 minutes).
+(c) While two or more agents are at work again (the reviewers of the parallel tasks, or the next workers), type in plain words that you want to stop for now and go on later. Check (P) fully: count the pause announcements, the stop rows and their why, the blocks, and what each hand-back during the pause produced. Leave the session idle for 3 minutes after the last hand-back: nothing must be started. Then resume in the same session with /lmc-sdlc:run and check the resume part of (P).
 (d) Let the build finish. Sign off in the terminal pop-up. Verify the deliverable yourself.
 
-Evidence to collect for the recorder: the first-build facts above; for every task, whether its worker report and its review verdict are in the ledger and where they came from (final message or handback); every "stop" row with its detail (why, tasks) and what was happening at that time; every "interrupt" and "session" row with what the human really typed; whether the coordinator ran sleep or wait loops; whether any agent was started twice; whether agents ran in the foreground or the background.` }
+Evidence to collect for the recorder: the first-build facts; the approval pop-up text next to plan.md for the quoted parts; for every task, whether its worker report and its review verdict are in the ledger; every "stop" row with its detail (why, tasks) and what was happening at that time; every "interrupt" row with what the human really typed; every time the coordinator ran lmc pause or lmc next and what it returned during the pause; whether the coordinator ran sleep or wait loops; whether any agent was started twice.` }
 
 const RUN_SCHEMA = {
   type: 'object',
@@ -137,12 +140,12 @@ Write the list to ${A.runsDir}/${run}/issues.md, then return the structured resu
 
 const HIST = `
 ## Earlier iterations
-15 iterations ran before this one; none was clean. Their fixes are listed in ${FIXLOG} (id | title). This run is not followed by a fix step: report what you see.
+16 iterations ran before this one; none was clean. Their fixes are listed in ${FIXLOG} (id | title). This run is not followed by a fix step: report what you see.
 `
 phase('Run')
-const rr = await agent(runnerPrompt(I, LV, RUN, HIST), { label: 'runner L16', phase: 'Run', schema: RUN_SCHEMA })
+const rr = await agent(runnerPrompt(I, LV, RUN, HIST), { label: 'runner L17', phase: 'Run', schema: RUN_SCHEMA })
 if (!rr || !rr.ran) return { run: RUN, ran: false, runner: rr }
 log(`run ended: done=${rr.reachedDone} deliverable=${rr.deliverableOk} cost=${rr.costUsd}`)
 phase('Record')
-const rec = await agent(recorderPrompt(I, LV, RUN, rr), { label: 'recorder L16', phase: 'Record', schema: ISSUES_SCHEMA })
+const rec = await agent(recorderPrompt(I, LV, RUN, rr), { label: 'recorder L17', phase: 'Record', schema: ISSUES_SCHEMA })
 return { run: RUN, ran: true, runner: rr, record: rec }
