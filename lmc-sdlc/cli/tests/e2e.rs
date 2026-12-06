@@ -6118,6 +6118,120 @@ fn typed_words_on_the_baseline_question_are_not_used() {
     assert_eq!(baseline_rows(&r).len(), 1);
 }
 
+/// A command that times out is killed with every process it started: `lmc next` does not wait
+/// for a process the shell left running past the baseline's timeout.
+#[test]
+fn a_baseline_that_times_out_is_killed_with_what_it_started() {
+    let r = Repo::new();
+    r.approved(json!({"baseline": {"check": "sleep 1; sleep 20", "timeout": 2}}));
+    let t = std::time::Instant::now();
+    let v = r.lmc(&["next", "--stage", "build"]);
+    let took = t.elapsed().as_secs();
+    assert!(took < 8, "lmc next took {took}s");
+    assert!(
+        question(&v).contains("\n- the baseline `sleep 1; sleep 20` timed out. It printed:\n"),
+        "{v}"
+    );
+    let rows = baseline_rows(&r);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["exit"], 124);
+}
+
+/// An `lmc next` killed while the baseline step runs (a Bash timeout) does not leave a loop: the
+/// next call does not run the step again but asks the human, with the step as a failure.
+#[test]
+fn a_baseline_step_that_was_stopped_midway_is_a_failure_not_a_rerun() {
+    let r = Repo::new();
+    r.write("suite.sh", "echo run >> ran.txt\nsleep 5\n");
+    r.approved(json!({"baseline": {"check": "sh suite.sh"}}));
+    let mut child = r
+        .cmd()
+        .args(["next", "--stage", "build"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let ran = r.root.join("ran.txt");
+    let t = std::time::Instant::now();
+    while !ran.exists() && t.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(ran.exists());
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert!(is_decision(&v), "{v}");
+    assert!(
+        question(&v).contains(
+            "\n- the baseline step did not finish: `lmc next` was stopped while it ran.\n"
+        ),
+        "{v}"
+    );
+    assert_eq!(fs::read_to_string(&ran).unwrap(), "run\n");
+    let rows = baseline_rows(&r);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["result"], "fail");
+    assert_eq!(rows[0]["unfinished"], true);
+    // Asked again, the same question comes back and the step does not run.
+    let again = r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(question(&again), question(&v));
+    assert_eq!(baseline_rows(&r).len(), 1);
+    // Build anyway starts the build.
+    r.answer(&again, "Build anyway");
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+}
+
+/// Build anyway holds for the build only. The Baseline question names the final checks that run
+/// the baseline command, and when one fails verify, the Blocked question names the baseline the
+/// human accepted.
+#[test]
+fn a_final_check_that_runs_the_accepted_baseline_is_named_when_verify_fails() {
+    let r = Repo::new();
+    r.write("suite.sh", "echo FAIL: test_old\nexit 1\n");
+    r.approved(json!({"tier": 1, "baseline": {"check": "sh suite.sh"}, "checks": ["sh suite.sh"],
+        "tasks": [{"id": "T1", "title": "write", "req": ["R1", "R2"], "files": ["greet.sh"], "check": "test -f greet.sh"}]}));
+    let v = r.lmc(&["next"]);
+    assert!(
+        question(&v).contains(
+            " Final check F1 runs the baseline command: verify runs it after the build and fails until it passes, Build anyway or not."
+        ),
+        "{v}"
+    );
+    let anyway = action(&v, "ask")["questions"][0]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["label"] == "Build anyway")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        anyway.ends_with("; F1 must still pass at verify"),
+        "{anyway}"
+    );
+    r.answer(&v, "Build anyway");
+    r.lmc(&["next"]);
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    let out = r.lmc(&["verify"]);
+    assert_eq!(out["final_failures"][0]["check"], "F1", "{out}");
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    assert!(
+        q.contains(
+            " F1 runs the baseline `sh suite.sh`, which failed before the build; you chose Build anyway, which let the build start but does not let a final check fail."
+        ),
+        "{q}"
+    );
+}
+
 /// I7-04: the baseline is validated like a check, and never runs what a deny rule stops.
 #[test]
 fn a_baseline_must_be_a_real_command_no_deny_rule_names() {

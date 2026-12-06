@@ -98,8 +98,9 @@ pub struct Baseline {
     pub tasks: BTreeMap<String, String>,
 }
 
-/// The baseline step of a feature: `result` is `pass`, `fail` (the human decides) or `accepted`
-/// (the human chose Build anyway). Its ledger rows have a `seq` of `since` or more.
+/// The baseline step of a feature: `result` is `running` (saved before it runs; found by a later
+/// call, the step was stopped midway), `pass`, `fail` (the human decides) or `accepted` (the
+/// human chose Build anyway). Its ledger rows have a `seq` of `since` or more.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct BaselineRun {
     pub result: String,
@@ -758,55 +759,101 @@ pub fn now() -> String {
     )
 }
 
+/// Kill every process of the group `pgid`: the shell and whatever it started.
+#[cfg(unix)]
+fn kill_group(pgid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if let Ok(pgid) = i32::try_from(pgid) {
+        // SIGKILL to the negative id reaches the whole group. A group that is gone is no error.
+        unsafe {
+            kill(-pgid, 9);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_pgid: u32) {}
+
 /// Run a shell command in the project root with a timeout; returns (exit code, combined output).
+///
+/// The shell runs in a process group of its own. On timeout the whole group is killed, not only
+/// `sh`: a command such as `sleep 1; sleep 20` would otherwise keep the output open, and lmc would
+/// wait for it past the limit. Output that is still open once the limit is past is not waited for.
 pub fn run_shell(root: &Path, command: &str, timeout_s: u64) -> (i32, String) {
     use std::process::Stdio;
-    let mut child = match Command::new("sh")
-        .arg("-c")
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return (127, format!("could not start sh: {e}")),
     };
-    let out = child.stdout.take();
-    let err = child.stderr.take();
-    let reader = |s: Option<std::process::ChildStdout>| {
+    let (tx, rx) = mpsc::channel::<(usize, String)>();
+    fn reader(
+        i: usize,
+        s: Option<impl std::io::Read + Send + 'static>,
+        tx: mpsc::Sender<(usize, String)>,
+    ) {
         std::thread::spawn(move || {
             let mut buf = String::new();
             if let Some(mut s) = s {
-                let _ = std::io::Read::read_to_string(&mut s, &mut buf);
+                let _ = s.read_to_string(&mut buf);
             }
-            buf
-        })
-    };
-    let t_out = reader(out);
-    let t_err = std::thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut s) = err {
-            let _ = std::io::Read::read_to_string(&mut s, &mut buf);
-        }
-        buf
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_s);
+            let _ = tx.send((i, buf));
+        });
+    }
+    reader(0, child.stdout.take(), tx.clone());
+    reader(1, child.stderr.take(), tx);
+    let deadline = Instant::now() + Duration::from_secs(timeout_s);
     let code = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st.code().unwrap_or(1),
-            Ok(None) if std::time::Instant::now() >= deadline => {
+            Ok(None) if Instant::now() >= deadline => {
+                kill_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 break 124;
             }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(_) => break 1,
         }
     };
-    let mut text = t_out.join().unwrap_or_default();
-    text.push_str(&t_err.join().unwrap_or_default());
+    // A process the shell left behind may hold the output open: wait for it until the limit at
+    // most, then kill the group and give it a moment to close.
+    let mut parts = [String::new(), String::new()];
+    let mut got = 0;
+    let mut killed = code == 124;
+    let mut until = if killed {
+        Instant::now() + Duration::from_secs(2)
+    } else {
+        deadline.max(Instant::now() + Duration::from_millis(200))
+    };
+    while got < 2 {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok((i, buf)) => {
+                parts[i] = buf;
+                got += 1;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if !killed => {
+                kill_group(child.id());
+                killed = true;
+                until = Instant::now() + Duration::from_secs(2);
+            }
+            Err(_) => break,
+        }
+    }
+    let [mut text, err] = parts;
+    text.push_str(&err);
     if code == 124 {
         text.push_str(&format!("\ntimed out after {timeout_s}s"));
     }

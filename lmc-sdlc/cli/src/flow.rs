@@ -1667,15 +1667,17 @@ fn next_build(ctx: &Ctx, st: &mut State) -> Res<Value> {
     let plan = load_plan(ctx, st)?;
     match st.phase.as_str() {
         "building" => next_building(ctx, st, &plan),
-        "verifying" if st.verify_escalated => Ok(stop_ask(
-            st,
-            "A final check fails while every task check passes. Fix the plan's final checks (replan) or the environment.",
-            false,
-        )),
+        "verifying" if st.verify_escalated => {
+            let why = verify_blocked(ctx, st, &plan);
+            Ok(stop_ask(st, &why, false))
+        }
         "verifying" => Ok(verdict(st, vec![run(format!("{CLI} verify"), 600_000)])),
         "final_review" => next_final(ctx, st, &plan),
         "signoff" => signoff_ask(ctx, st),
-        _ => Ok(verdict(st, vec![json!({"kind": "done", "report": report(ctx, st)})])),
+        _ => Ok(verdict(
+            st,
+            vec![json!({"kind": "done", "report": report(ctx, st)})],
+        )),
     }
 }
 
@@ -2071,6 +2073,9 @@ fn baseline_failures(ctx: &Ctx, st: &State) -> Vec<Value> {
 fn baseline_failure_line(r: &Value) -> String {
     let cmd = plain(r["command"].as_str().unwrap_or(""), 160);
     let code = r["exit"].as_i64().unwrap_or(1);
+    if r["unfinished"] == true {
+        return "the baseline step did not finish: `lmc next` was stopped while it ran".into();
+    }
     match r["check"].as_str() {
         Some(f) => format!("final check {f} `{cmd}` cannot run (exit {code})"),
         None if code == 124 => format!("the baseline `{cmd}` timed out"),
@@ -2100,26 +2105,47 @@ fn baseline_accepted(ctx: &Ctx, st: &State) -> Option<String> {
 
 /// Before the first task of a feature: run the baseline step once, and ask the human when it
 /// fails. `None` when the build may go on.
-fn baseline_step(ctx: &Ctx, st: &mut State, plan: &Plan) -> Option<Value> {
+fn baseline_step(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Option<Value>> {
     match st.baseline_run.as_ref().map(|b| b.result.as_str()) {
-        Some("pass" | "accepted") => return None,
+        Some("pass" | "accepted") => return Ok(None),
         Some("fail") => {}
+        Some("running") => {
+            // An earlier `lmc next` was stopped while the step ran (a Bash timeout): running it
+            // again would be stopped again. It is a failure, and the human decides.
+            ctx.record(
+                &st.slug,
+                "baseline",
+                "fail",
+                "",
+                json!({"command": plan.baseline.as_ref().map_or("", |b| b.check.as_str()), "exit": 124, "unfinished": true}),
+            );
+            if let Some(b) = st.baseline_run.as_mut() {
+                b.result = "fail".into();
+            }
+        }
         _ => {
             // Work in progress may fail the baseline for good reason: once a task has started
             // (an older state, or a replan during the build), the step does not run.
             if any_task_started(&ctx.ledger_of(&st.slug))
                 || st.tasks.values().any(|t| t.status != "pending")
             {
-                return None;
+                return Ok(None);
             }
             let since = ctx.ledger().len() as u64;
+            // Saved before it runs: a call that is killed midway leaves `running`, and the next
+            // call asks the human instead of running the step again.
+            st.baseline_run = Some(BaselineRun {
+                result: "running".into(),
+                since,
+            });
+            ctx.save(st)?;
             let ok = run_baseline(ctx, st, plan);
             st.baseline_run = Some(BaselineRun {
                 result: if ok { "pass" } else { "fail" }.into(),
                 since,
             });
             if ok {
-                return None;
+                return Ok(None);
             }
         }
     }
@@ -2140,11 +2166,24 @@ fn baseline_step(ctx: &Ctx, st: &mut State, plan: &Plan) -> Option<Value> {
             lines.extend(out[out.len().saturating_sub(8)..].iter().cloned());
         }
     }
-    let question = format!(
+    // A final check that runs the baseline command fails verify too: Build anyway does not
+    // carry the accepted failure past the build.
+    let same = same_as_baseline(plan);
+    let mut question = format!(
         "No task has run yet, and the project fails as it is now:\n{}\nThe build has not started. Fix the \
          project and pick Retry, or pick Build anyway to accept the failure.",
         lines.join("\n")
     );
+    let mut anyway =
+        "Accept the failure; the build starts, and the sign-off and the report say so".to_string();
+    if !same.is_empty() {
+        let ids = id_list(&same.iter().map(String::as_str).collect::<Vec<_>>());
+        question += &format!(
+            " Final check {ids} runs the baseline command: verify runs it after the build and \
+             fails until it passes, Build anyway or not."
+        );
+        anyway += &format!("; {ids} must still pass at verify");
+    }
     let a = decide::ask(
         st,
         "baseline",
@@ -2156,19 +2195,70 @@ fn baseline_step(ctx: &Ctx, st: &mut State, plan: &Plan) -> Option<Value> {
                 "Retry",
                 "lmc runs the baseline again: pick it once you have fixed the project",
             ),
-            (
-                "Build anyway",
-                "Accept the failure; the build starts, and the sign-off and the report say so",
-            ),
+            ("Build anyway", anyway.as_str()),
             ("Replan", "Withdraw approval and change the plan"),
             ("Not yet", "Pause"),
         ],
     );
-    Some(verdict(st, vec![a]))
+    Ok(Some(verdict(st, vec![a])))
+}
+
+/// The final checks (`F1`, …) that run the plan's baseline command.
+fn same_as_baseline(plan: &Plan) -> Vec<String> {
+    let Some(b) = &plan.baseline else {
+        return vec![];
+    };
+    plan.checks
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.trim() == b.check.trim())
+        .map(|(i, _)| format!("F{}", i + 1))
+        .collect()
+}
+
+/// The final checks that failed in the latest `lmc verify`: its rows follow one another.
+fn last_verify_failures(led: &[Value]) -> Vec<String> {
+    let Some(end) = led.iter().rposition(|r| r["gate"] == "verify") else {
+        return vec![];
+    };
+    led[..=end]
+        .iter()
+        .rev()
+        .take_while(|r| r["gate"] == "verify")
+        .filter_map(|r| r["id"].as_str().map(String::from))
+        .collect()
+}
+
+/// Why verify is blocked, for the Blocked question. A failing final check that runs the baseline
+/// the human accepted with Build anyway is named: that acceptance held for the build only.
+fn verify_blocked(ctx: &Ctx, st: &State, plan: &Plan) -> String {
+    let mut why = "A final check fails while every task check passes. Fix the plan's final checks (replan) or the environment.".to_string();
+    if st
+        .baseline_run
+        .as_ref()
+        .is_some_and(|b| b.result == "accepted")
+    {
+        let failed = last_verify_failures(&ctx.ledger_of(&st.slug));
+        let all = same_as_baseline(plan);
+        let same: Vec<&str> = all
+            .iter()
+            .filter(|f| failed.contains(f))
+            .map(|f| f.as_str())
+            .collect();
+        if let (false, Some(b)) = (same.is_empty(), &plan.baseline) {
+            why += &format!(
+                " {} runs the baseline `{}`, which failed before the build; you chose Build anyway, \
+                 which let the build start but does not let a final check fail.",
+                id_list(&same),
+                plain(&b.check, 160)
+            );
+        }
+    }
+    why
 }
 
 fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
-    if let Some(v) = baseline_step(ctx, st, plan) {
+    if let Some(v) = baseline_step(ctx, st, plan)? {
         return Ok(v);
     }
     let led = ctx.ledger_of(&st.slug);
