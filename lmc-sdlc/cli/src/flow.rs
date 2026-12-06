@@ -1771,6 +1771,8 @@ fn why_text(detail: &str) -> String {
 /// still needed, from whom, and that a name was refused.
 fn signoff_ask(ctx: &Ctx, st: &mut State) -> Res<Value> {
     const HOW: &str = "To sign off, type your name. Otherwise pick an option.";
+    const WHAT: &str = "A sign-off is the name you type, recorded with this machine's git and OS \
+                        user; lmc cannot verify who typed it.";
     let tier = st.approved.as_ref().map_or(0, |a| a.tier);
     let need = (tier - st.signoffs.len() as i64).max(0) as usize;
     let mut needs = format!(
@@ -1826,7 +1828,7 @@ fn signoff_ask(ctx: &Ctx, st: &mut State) -> Res<Value> {
         let brief = signoff_brief(ctx, st, Some(FINDINGS_SHOWN), &rel);
         (
             "The work passed review.".to_string(),
-            format!("{brief}\n{needs} {HOW}"),
+            format!("{brief}\n{needs} {WHAT} {HOW}"),
         )
     };
     let a = decide::ask(
@@ -3095,7 +3097,14 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<Option<Stri
                 st.refused = Some(earlier);
             } else {
                 st.signoffs.push(name.clone());
-                ctx.record(&st.slug, "signoff", "pass", &name, json!({}));
+                let evidence = signer_evidence(ctx);
+                ctx.record(
+                    &st.slug,
+                    "signoff",
+                    "pass",
+                    &name,
+                    json!({"evidence": evidence}),
+                );
                 if st.signoffs.len() as i64 >= st.approved.as_ref().map_or(0, |a| a.tier) {
                     finish(ctx, st);
                 }
@@ -3208,6 +3217,32 @@ fn signer_key(name: &str) -> String {
         .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// What a passing sign-off row records beside the typed name: the project's git user name, left
+/// out when there is none, and the operating-system user that runs lmc. This is evidence, not
+/// authentication: it names this machine's accounts, not the person who typed the name.
+fn signer_evidence(ctx: &Ctx) -> Value {
+    let word = |s: String| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    let mut ev = serde_json::Map::new();
+    if let Some(name) = ctx.git(&["config", "user.name"]).and_then(word) {
+        ev.insert("git_user".into(), json!(name));
+    }
+    let os = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| word(String::from_utf8_lossy(&o.stdout).into_owned()))
+        .or_else(|| {
+            ["USER", "USERNAME"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().and_then(word))
+        });
+    if let Some(os) = os {
+        ev.insert("os_user".into(), json!(os));
+    }
+    Value::Object(ev)
 }
 
 /// The feature is complete: the ledger gets its closing row, the rules of its irreversible

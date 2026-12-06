@@ -68,7 +68,10 @@ impl Repo {
             .env("LMC_ROOT", &self.root)
             .env("HOME", self._tmp.0.join("home"))
             .env_remove("LMC_DIAGRAM")
-            .env_remove("CLAUDE_PROJECT_DIR");
+            .env_remove("CLAUDE_PROJECT_DIR")
+            // Git reads only the project's own config: no system or XDG user.name leaks in.
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("XDG_CONFIG_HOME");
         c
     }
 
@@ -1689,7 +1692,8 @@ fn the_signoff_question_shows_what_is_signed() {
         "1 review finding not fixed:",
         "[FINAL nit tests/test_summary.py:40] test_entries_unchanged compares against a shallow copy.",
         "Ledger: .checkpoint/log.jsonl.",
-        "Tier 1 needs 1 sign-off. To sign off, type your name.",
+        "Tier 1 needs 1 sign-off. A sign-off is the name you type, recorded with this machine's git \
+         and OS user; lmc cannot verify who typed it. To sign off, type your name.",
         "[lmc signoff-",
     ] {
         assert!(q.contains(part), "{part} missing in: {q}");
@@ -3186,7 +3190,9 @@ fn the_signoff_brief_lists_each_finding_once_with_relative_paths() {
     );
     assert!(
         lines[5].starts_with(
-            "Tier 2 needs 2 sign-offs from different people. To sign off, type your name. Otherwise pick an option. [lmc signoff-"
+            "Tier 2 needs 2 sign-offs from different people. A sign-off is the name you type, recorded with this \
+             machine's git and OS user; lmc cannot verify who typed it. To sign off, type your name. Otherwise pick \
+             an option. [lmc signoff-"
         ),
         "{q}"
     );
@@ -3277,6 +3283,67 @@ fn a_repeated_signoff_is_short_and_one_person_cannot_sign_twice() {
         json!(["Dana Okafor", "Priya Raman"])
     );
     assert!(plugin_file("README.md").contains("`lmc` cannot verify who typed a name"));
+}
+
+/// I2-03 (signer identity): a passing sign-off row records the project's git user name and the
+/// OS user beside the typed name, as evidence. Nothing is refused for it: two sign-offs from one
+/// machine carry the same evidence. Only the first sign-off question says what a sign-off is.
+#[test]
+fn a_signoff_row_records_the_git_and_os_user_as_evidence() {
+    let os = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    let what = "A sign-off is the name you type, recorded with this machine's git and OS user; \
+                lmc cannot verify who typed it.";
+
+    // Tier 2, with a git user name in the project.
+    let r = Repo::new();
+    git(&r, &["config", "user.name", "Dana Okafor"]);
+    git(&r, &["config", "user.email", "dana@example.com"]);
+    let v = to_two_signoffs(&r);
+    assert!(question(&v).contains(what), "{v}");
+    r.answer(&v, "Dana Okafor");
+    let v = r.lmc(&["next"]);
+    let second = question(&v);
+    assert!(
+        !second.contains("A sign-off is"),
+        "the later question stays short: {second}"
+    );
+    r.answer(&v, "Priya Raman");
+    assert_eq!(r.lmc(&["status"])["phase"], "done");
+    let rows: Vec<Value> = ledger(&r)
+        .into_iter()
+        .filter(|l| l["gate"] == "signoff" && l["result"] == "pass")
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for (row, name) in rows.iter().zip(["Dana Okafor", "Priya Raman"]) {
+        assert_eq!(row["detail"], name);
+        assert_eq!(
+            row["evidence"],
+            json!({"git_user": "Dana Okafor", "os_user": os}),
+            "{row}"
+        );
+        assert!(
+            !row.to_string().contains("dana@example.com"),
+            "no e-mail: {row}"
+        );
+    }
+
+    // Tier 1, no git user name: the field is left out.
+    let r = Repo::new();
+    let v = to_signoff(&r);
+    r.answer(&v, "Priya Nair");
+    let row = ledger(&r)
+        .into_iter()
+        .find(|l| l["gate"] == "signoff" && l["result"] == "pass")
+        .unwrap();
+    assert_eq!(row["evidence"], json!({"os_user": os}), "{row}");
+
+    let readme = plugin_file("README.md");
+    for part in ["`git_user`", "`os_user`", "honesty"] {
+        assert!(readme.contains(part), "{part} missing in README");
+    }
 }
 
 fn commit_all(r: &Repo) {
