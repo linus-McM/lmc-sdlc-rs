@@ -5875,3 +5875,273 @@ fn a_state_with_answered_assumption_questions_still_reads() {
     r.answer(&v, "Approve");
     assert_eq!(r.lmc(&["status"])["phase"], "building");
 }
+
+// ---------------------------------------------------------------- baseline (I7-04, I8-06)
+
+/// The `baseline` rows of the ledger.
+fn baseline_rows(r: &Repo) -> Vec<Value> {
+    ledger(r)
+        .into_iter()
+        .filter(|l| l["gate"] == "baseline")
+        .collect()
+}
+
+/// I7-04: the plan's baseline is shown at approval, runs once after it and before the first
+/// worker, and a pass leaves one row.
+#[test]
+fn a_baseline_is_approved_with_the_plan_and_runs_once_before_the_first_task() {
+    let r = Repo::new();
+    r.write(
+        "suite.sh",
+        "echo run >> ran.txt\necho all 12 tests passed\n",
+    );
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({"baseline": {"check": "sh suite.sh", "timeout": 60}}));
+    let v = r.to_ready();
+    assert!(
+        question(&v).contains(
+            " Baseline: lmc runs `sh suite.sh` before the first task; it must pass on the project as it is."
+        ),
+        "{v}"
+    );
+    let md = fs::read_to_string(r.root.join("lmc").join(SLUG).join("plan.md")).unwrap();
+    assert!(md.contains("## Baseline"), "{md}");
+    assert!(md.contains("```sh\nsh suite.sh\n```"), "{md}");
+    // Nothing the planner wrote runs before approval.
+    assert!(!r.root.join("ran.txt").exists());
+    r.answer(&v, "Approve");
+    assert!(!r.root.join("ran.txt").exists());
+
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+    let rows = baseline_rows(&r);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["result"], "pass");
+    assert_eq!(rows[0]["command"], "sh suite.sh");
+    assert_eq!(rows[0]["exit"], 0);
+    // It runs once per feature: the next calls do not run it again.
+    r.lmc(&["next"]);
+    r.lmc(&["next"]);
+    assert_eq!(fs::read_to_string(r.root.join("ran.txt")).unwrap(), "run\n");
+    assert_eq!(baseline_rows(&r).len(), 1);
+    // A pass is mentioned nowhere but in its row.
+    let s = r.lmc(&["status"]);
+    assert!(!s["message"].as_str().unwrap().contains("aseline"), "{s}");
+}
+
+/// I7-04: a baseline that fails stops the build before any worker is sent. The human is asked
+/// with the command and what it printed; the question repeats with its id and the build waits.
+/// Retry runs the step again once the human fixed the project.
+#[test]
+fn a_failing_baseline_asks_the_human_and_retry_runs_it_again() {
+    let r = Repo::new();
+    r.write(
+        "suite.sh",
+        "echo collected 3 items\necho \"FAIL: test_old_parser\"\nexit 1\n",
+    );
+    r.approved(json!({"baseline": {"check": "sh suite.sh"}}));
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert!(is_decision(&v), "{v}");
+    assert!(!kinds(&v).contains(&"agent".to_string()), "{v}");
+    let q = question(&v);
+    assert!(
+        q.starts_with(
+            "No task has run yet, and the project fails as it is now:\n- the baseline `sh suite.sh` failed (exit 1). It printed:\n  collected 3 items\n  FAIL: test_old_parser\nThe build has not started."
+        ),
+        "{q}"
+    );
+    let a = action(&v, "ask");
+    assert_eq!(a["questions"][0]["header"], "Baseline");
+    let labels: Vec<&str> = a["questions"][0]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, ["Retry", "Build anyway", "Replan", "Not yet"]);
+    let rows = baseline_rows(&r);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["result"], "fail");
+    assert_eq!(rows[0]["exit"], 1);
+    assert!(rows[0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("FAIL: test_old_parser"));
+    // The Stop hook does not hold a turn that waits for this decision.
+    assert_eq!(r.lmc(&["status"])["actionable"], false);
+    assert_eq!(r.hook("stop", json!({})), json!({}));
+    // Unanswered, the same question comes back, and the baseline does not run again.
+    let again = r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(question(&again), q);
+    assert_eq!(baseline_rows(&r).len(), 1);
+    assert!(r.lmc(&["status"])["tasks"]
+        .as_object()
+        .unwrap()
+        .values()
+        .all(|t| t["status"] == "pending"));
+
+    // The human fixes the project and picks Retry.
+    r.write("suite.sh", "echo all passed\n");
+    r.answer(&again, "Retry");
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+    let rows = baseline_rows(&r);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["result"], "pass");
+    let s = r.lmc(&["status"]);
+    assert!(
+        !s["message"].as_str().unwrap().contains("Build anyway"),
+        "{s}"
+    );
+}
+
+/// I7-04: "Build anyway" starts the build; the human's row records it, and the status, the
+/// sign-off brief and the final report say that the build began on a failing baseline.
+#[test]
+fn build_anyway_is_recorded_and_named_at_signoff_and_in_the_report() {
+    let r = Repo::new();
+    r.write("suite.sh", "echo FAIL: test_flaky\nexit 3\n");
+    r.approved(json!({"tier": 1, "baseline": {"check": "sh suite.sh"},
+        "tasks": [{"id": "T1", "title": "write", "req": ["R1", "R2"], "files": ["greet.sh"], "check": "test -f greet.sh"}]}));
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "Build anyway");
+    assert!(ledger(&r)
+        .iter()
+        .any(|l| l["gate"] == "human" && l["kind"] == "baseline" && l["detail"] == "Build anyway"));
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+    let said =
+        "Before the build, the baseline `sh suite.sh` failed (exit 3); you chose Build anyway.";
+    let s = r.lmc(&["status"]);
+    assert!(s["message"].as_str().unwrap().contains(said), "{s}");
+
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains(said), "{v}");
+    // It runs once per feature: the build did not run it again.
+    assert_eq!(baseline_rows(&r).len(), 1);
+    r.answer(&v, "Dana Okafor");
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "done")["report"]["baseline"], said, "{v}");
+}
+
+/// I8-06: each final check runs once before the build to show that it can start. Exit 126 or
+/// 127 from the shell is a baseline failure that names the check; any other exit is expected
+/// before the build and leaves no row. A check that runs a file a task will write is expected
+/// to be missing.
+#[test]
+fn a_final_check_that_cannot_run_is_found_before_the_build() {
+    let r = Repo::new();
+    r.approved(json!({"checks": ["sh greet.sh", "false", "lmc-no-such-tool --all"]}));
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert!(is_decision(&v), "{v}");
+    let q = question(&v);
+    assert!(
+        q.contains(
+            "\n- final check F3 `lmc-no-such-tool --all` cannot run (exit 127). It printed:\n"
+        ),
+        "{q}"
+    );
+    assert!(!q.contains("F1") && !q.contains("F2"), "{q}");
+    let rows = baseline_rows(&r);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["result"], "fail");
+    assert_eq!(rows[0]["check"], "F3");
+    assert_eq!(rows[0]["exit"], 127);
+
+    // Final checks that can all start, and no baseline: no row and no question.
+    let r = Repo::new();
+    r.approved(json!({"checks": ["sh greet.sh", "false"]}));
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+    assert!(baseline_rows(&r).is_empty());
+}
+
+/// I7-04: Replan on a failing baseline withdraws the approval; nothing started, so the step runs
+/// again after the new approval. A replan after a task started does not run it again.
+#[test]
+fn the_baseline_runs_again_after_a_replan_only_before_any_task_started() {
+    let r = Repo::new();
+    r.write("suite.sh", "exit 1\n");
+    r.approved(json!({"baseline": {"check": "sh suite.sh"}}));
+    let v = r.lmc(&["next", "--stage", "build"]);
+    r.answer(&v, "Replan");
+    assert_eq!(r.lmc(&["status"])["phase"], "planning");
+    r.lmc(&["change", "keep the suite as it is"]);
+    r.lmc(&["next", "--stage", "plan"]);
+    r.write("suite.sh", "exit 0\n");
+    r.plan(json!({"baseline": {"check": "sh suite.sh"}}));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+    let rows = baseline_rows(&r);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[1]["result"], "pass");
+
+    // T1 has started: a replan now keeps the step done, even if the baseline fails today.
+    r.write("suite.sh", "exit 1\n");
+    let c = r.lmc(&["replan"]);
+    r.answer(&c, "Replan");
+    r.lmc(&["change", "print hello twice"]);
+    r.lmc(&["next", "--stage", "plan"]);
+    r.plan(json!({"baseline": {"check": "sh suite.sh"}}));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+    assert_eq!(baseline_rows(&r).len(), 2);
+}
+
+/// I7-04: typed words in place of an option are not used: the build stays paused.
+#[test]
+fn typed_words_on_the_baseline_question_are_not_used() {
+    let r = Repo::new();
+    r.write("suite.sh", "exit 1\n");
+    r.approved(json!({"baseline": {"check": "sh suite.sh"}}));
+    let v = r.lmc(&["next"]);
+    let out = r.answer(&v, "just skip that test");
+    assert!(
+        out.to_string()
+            .contains("did not use the human's typed answer"),
+        "{out}"
+    );
+    let v = r.lmc(&["next"]);
+    assert!(kinds(&v).contains(&"wait_human".to_string()), "{v}");
+    assert_eq!(baseline_rows(&r).len(), 1);
+}
+
+/// I7-04: the baseline is validated like a check, and never runs what a deny rule stops.
+#[test]
+fn a_baseline_must_be_a_real_command_no_deny_rule_names() {
+    let deny = json!([{"action": "migrate the database", "rule": "deny Bash(python3 -m app migrate:*)", "task": null}]);
+    for (baseline, error) in [
+        (json!({"check": "  "}), "baseline: check is empty."),
+        (json!({"check": "TBD"}), "baseline: `TBD` is no real check."),
+        (json!({"check": "true"}), "baseline: `true` is no real check."),
+        (
+            json!({"check": "make test && python3 -m app migrate --all"}),
+            "baseline: `make test && python3 -m app migrate --all` performs `migrate the database`, which its rule denies",
+        ),
+    ] {
+        let r = Repo::new();
+        r.lmc(&["init", "spec.md"]);
+        r.plan(json!({"baseline": baseline, "irreversible": deny}));
+        let v = r.lmc(&["next"]);
+        let p = prompt(&v);
+        assert!(p.contains(error), "{baseline}: {p}");
+    }
+    // A real command passes validation.
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({"baseline": {"check": "make test"}, "irreversible": deny}));
+    let v = r.to_ready();
+    assert!(is_decision(&v), "{v}");
+}

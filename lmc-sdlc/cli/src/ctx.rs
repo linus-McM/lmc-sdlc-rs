@@ -98,6 +98,14 @@ pub struct Baseline {
     pub tasks: BTreeMap<String, String>,
 }
 
+/// The baseline step of a feature: `result` is `pass`, `fail` (the human decides) or `accepted`
+/// (the human chose Build anyway). Its ledger rows have a `seq` of `since` or more.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct BaselineRun {
+    pub result: String,
+    pub since: u64,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Approved {
     pub plan: String,
@@ -233,6 +241,11 @@ pub struct State {
     /// turn tries to end again and the ledger has no row more, nothing was built in between.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_seq: Option<u64>,
+    /// The plan's `baseline` step after approval, before the first task: what came of it, and
+    /// from which ledger row its rows count. `None` until it runs, and again after a Retry or a
+    /// replan before any task started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_run: Option<BaselineRun>,
     /// The open, unanswered decision while `lmc next` runs: if the state machine asks the same
     /// kind again, it keeps this id, so a repeated `lmc next` re-issues the same question.
     #[serde(skip)]

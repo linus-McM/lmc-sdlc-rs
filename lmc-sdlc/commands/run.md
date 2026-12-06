@@ -10,7 +10,7 @@ Arguments: $ARGUMENTS
 - A spec path: `/lmc-sdlc:run` takes none. Say in one line that it builds the plan that is already approved and that `/lmc-sdlc:plan <spec-path>` plans a spec. Then do the loop: it resumes the build, or its `reason` says why there is nothing to build. Never tell the human to run the command again when you go on with the loop.
 
 ## Loop
-Run `.checkpoint/lmc next --stage build`. It prints one JSON verdict. Do every entry of `actions` in order, then run `.checkpoint/lmc next --stage build` again. Stop only at `wait_human` or `done`. Run `lmc next` alone: never in the same message as another tool call, and only after the result of every action is back.
+Run `.checkpoint/lmc next --stage build` with Bash `timeout` = 600000: before the first task, it runs the project's baseline itself. It prints one JSON verdict. Do every entry of `actions` in order, then run `.checkpoint/lmc next --stage build` again. Stop only at `wait_human` or `done`. Run `lmc next` alone: never in the same message as another tool call, and only after the result of every action is back.
 
 | `kind` | Do |
 |---|---|
@@ -21,7 +21,7 @@ Run `.checkpoint/lmc next --stage build`. It prints one JSON verdict. Do every e
 | `ask` | Show `intro` verbatim if present. When a question says a step is the human's to do, do not do the step yourself. Call `AskUserQuestion` with `questions` exactly as given, and never pass `answers`. A hook records every answer from the human's reply: record nothing yourself, and never reword a question, because an answer counts only for the exact text. |
 | `wait_human` | Show `message` verbatim, then end your turn. When the human replies, run the matching entry of `commands` (`resume`, `replan`, `abandon`, or `change` with their words). That command prints a verdict too: do its `actions` in order, then do what its `after` says. |
 | `handoff` | Show `message` verbatim and end your turn. |
-| `done` | Report `report`: tasks, returns, `replans` and `changes` when present (how often the plan was changed after approval, and by which changes), reviews, every entry of `findings` (what the reviews left open), sign-offs, every entry of `files` (what changed or is new), of `deleted` (what the change removed) and of `other_files` when present (changed or new files no task lists, such as what a check wrote), of `earlier_files` when present (files that were already uncommitted when this feature began: not its work), `commit` verbatim (nothing is committed for the human), the ledger and the diagram path. Then end your turn: start nothing else, and never run `lmc init` in the turn that reached `done`. |
+| `done` | Report `report`: tasks, returns, `replans` and `changes` when present (how often the plan was changed after approval, and by which changes), `baseline` when present (the build began on a baseline that failed), reviews, every entry of `findings` (what the reviews left open), sign-offs, every entry of `files` (what changed or is new), of `deleted` (what the change removed) and of `other_files` when present (changed or new files no task lists, such as what a check wrote), of `earlier_files` when present (files that were already uncommitted when this feature began: not its work), `commit` verbatim (nothing is committed for the human), the ledger and the diagram path. Then end your turn: start nothing else, and never run `lmc init` in the turn that reached `done`. |
 
 When `ok` is false, show `reason` and stop. If `.checkpoint/lmc` is missing, no feature is planned: say to run `/lmc-sdlc:plan <spec-path>` first.
 

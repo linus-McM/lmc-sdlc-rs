@@ -16,6 +16,7 @@ Read `lmc/<slug>/spec.md` once per round. It is `lmc`'s copy of the spec the hum
 - **Global rules:** a rule that limits the whole change, such as which files, tools or languages are allowed, is a requirement with `"global": true`. No task cites it, and no task's `check` tests it. Put its test in `checks`, once. `lmc` shows it to every worker, and the FINAL review judges it. Never copy one test into several task checks.
 - **Dependencies:** order tasks with `depends_on`. Tasks that share a file never run in parallel.
 - **Final checks:** `checks` holds the full-suite commands (tests, typecheck, lint) that verify the whole change.
+- **Baseline:** when the project has a test suite or a build that exists before this work, set `baseline` to the command that runs it, exactly as the project documents it (README, Makefile, package manifest, CI file). If a final check runs the same suite, use the same command. `lmc` runs it once after approval, before the first task, and it must pass on the project as it is. No such suite: leave `baseline` out. Never name a command that an irreversible action's `deny` rule stops.
 - **Tier:**
   - 0: docs, internal notes, test-only changes
   - 1: normal work
@@ -52,6 +53,7 @@ Read `lmc/<slug>/spec.md` once per round. It is `lmc`'s copy of the spec the hum
     "check": "python3 -m app schema-version --expect 2", "notes": "Run `python3 -m app migrate` once."
   }],
   "checks": ["pytest -q", "ruff check ."],
+  "baseline": {"check": "pytest -q", "timeout": 600},
   "irreversible": [
     {"action": "send the weekly email", "rule": "deny mcp__claude_ai_Gmail__send_message", "task": null},
     {"action": "migrate the database", "rule": "deny Bash(python3 -m app migrate:*)", "task": "T2"}

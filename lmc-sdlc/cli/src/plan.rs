@@ -245,6 +245,19 @@ pub struct Plan {
     pub questions: Vec<PlanQuestion>,
     #[serde(default)]
     pub assumptions: Vec<String>,
+    /// The project's own suite or build, as it exists before this work: lmc runs it once after
+    /// approval, before the first task, and it must pass on the project as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<BaselineCheck>,
+}
+
+/// The plan's `baseline`: a command and an optional timeout, as a task declares its check.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct BaselineCheck {
+    #[serde(default)]
+    pub check: String,
+    #[serde(default)]
+    pub timeout: Option<u64>,
 }
 
 impl Plan {
@@ -371,6 +384,8 @@ fn choices(options: &[String]) -> Vec<Choice> {
 
 static PLACEHOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(TBD|TODO|FIXME)\b|\?\?\?").unwrap());
+/// The commands of a shell line, split as the PreToolUse hook splits a Bash call.
+static SEGMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||[;&|\n]").unwrap());
 static NULL_CHECK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(true|:|exit 0|echo\b.*)\s*$").unwrap());
 /// `R1`, or `P1` when the spec numbers its own rules with `R`.
@@ -559,6 +574,41 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
     }
     if p.checks.is_empty() {
         e.push("checks is empty: list the full-suite commands the final verify runs".into());
+    }
+    // The baseline runs before the build with no human in the loop: it must be a real command,
+    // and never one an irreversible action's deny rule stops.
+    if let Some(b) = &p.baseline {
+        let cmd = b.check.trim();
+        if cmd.is_empty() {
+            e.push(
+                "baseline: check is empty. Set the command that runs the project's own suite or build, \
+                 or leave `baseline` out when the project has none"
+                    .into(),
+            );
+        } else if PLACEHOLDER.is_match(cmd) || NULL_CHECK.is_match(cmd) {
+            e.push(format!(
+                "baseline: `{cmd}` is no real check. Set the command the project documents for its suite or build, \
+                 or leave `baseline` out"
+            ));
+        }
+        let mut segments: Vec<&str> = SEGMENT
+            .split(cmd)
+            .map(|s| s.trim_matches(|c: char| c.is_whitespace() || "(){}".contains(c)))
+            .filter(|s| !s.is_empty())
+            .collect();
+        segments.push(cmd);
+        for a in &p.irreversible {
+            let Some(Ok(rule)) = a.rule_text().map(Rule::parse) else {
+                continue;
+            };
+            if rule.mode == "deny" && rule.stops("Bash", &segments) {
+                e.push(format!(
+                    "baseline: `{cmd}` performs `{}`, which its rule denies: lmc runs the baseline before the build, \
+                     so name another command or leave `baseline` out",
+                    a.action
+                ));
+            }
+        }
     }
     // An irreversible action's rule is enforced, so it must name a tool call, and lmc must know
     // which task performs the action: a step denied to agents is the human's to do.
@@ -902,6 +952,17 @@ pub fn render_md(p: &Plan, title: &str, answers: &BTreeMap<String, Answer>) -> S
     for (i, c) in p.checks.iter().enumerate() {
         l.extend([format!("F{}:", i + 1), String::new()]);
         l.extend(fenced(c));
+    }
+    if let Some(b) = &p.baseline {
+        l.extend([
+            "## Baseline".into(),
+            String::new(),
+            "lmc runs it once after approval, before the first task, on the project as it is now. It must pass: \
+             if it fails, lmc asks you before the build starts."
+                .into(),
+            String::new(),
+        ]);
+        l.extend(fenced(&b.check));
     }
     if !p.irreversible.is_empty() {
         l.extend(["## Irreversible actions".into(), String::new()]);

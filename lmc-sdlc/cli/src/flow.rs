@@ -1976,7 +1976,201 @@ fn record_irreversible(ctx: &Ctx, st: &State, led: &[Value], id: &str, human: bo
     }
 }
 
+/// The longest the baseline may run inside `lmc next`, and the longest a final check runs to
+/// show that it can start. `lmc next` runs with a Bash timeout of 600 seconds: the whole step
+/// stays under it.
+const BASELINE_MAX_SECS: u64 = 480;
+const PROBE_SECS: u64 = 15;
+const BASELINE_BUDGET_SECS: u64 = 570;
+
+/// True when a task of this feature has started since its `init`: from then on the tree holds
+/// work in progress, and the baseline no longer tests the project as it was.
+fn any_task_started(led: &[Value]) -> bool {
+    led.iter().any(|r| r["gate"] == "task-start")
+}
+
+/// True when `cmd` names a file that a task of the plan writes and that does not exist yet: the
+/// shell cannot run it before the build (`sh greet.sh` exits 127), and that is expected.
+fn names_unbuilt_file(ctx: &Ctx, plan: &Plan, cmd: &str) -> bool {
+    let planned: BTreeSet<&str> = plan
+        .tasks
+        .iter()
+        .flat_map(|t| t.files.iter().map(String::as_str))
+        .collect();
+    cmd.split(|c: char| c.is_whitespace() || ";&|()<>".contains(c))
+        .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
+        .map(|w| w.trim_start_matches("./"))
+        .any(|w| planned.contains(w) && !ctx.root.join(w).exists())
+}
+
+/// The baseline step: after approval, before the first task, lmc runs the plan's `baseline` on
+/// the project as it is, and runs each final check once to see that it can start at all (exit
+/// 126 or 127 from the shell means it cannot). Each failure is a `baseline` fail row; a passing
+/// baseline is a pass row. Returns whether nothing failed.
+fn run_baseline(ctx: &Ctx, st: &State, plan: &Plan) -> bool {
+    let started = std::time::Instant::now();
+    let mut ok = true;
+    let base = plan.baseline.as_ref().map(|b| b.check.trim().to_string());
+    if let Some(b) = &plan.baseline {
+        let secs = b.timeout.unwrap_or(600).min(BASELINE_MAX_SECS);
+        let (code, out) = run_shell(&ctx.root, &b.check, secs);
+        let result = if code == 0 { "pass" } else { "fail" };
+        ok &= code == 0;
+        ctx.record(
+            &st.slug,
+            "baseline",
+            result,
+            &if code == 0 {
+                String::new()
+            } else {
+                tail(&out, 20)
+            },
+            json!({"command": b.check, "exit": code, "head": ctx.head()}),
+        );
+    }
+    for (i, c) in plan.checks.iter().enumerate() {
+        // The baseline ran this very command: it can start.
+        if base.as_deref() == Some(c.trim()) {
+            continue;
+        }
+        if started.elapsed().as_secs() + PROBE_SECS > BASELINE_BUDGET_SECS {
+            break;
+        }
+        let (code, out) = run_shell(&ctx.root, c, PROBE_SECS);
+        // Any other exit, pass or fail, is expected before the build: no verdict.
+        if (code == 126 || code == 127) && !names_unbuilt_file(ctx, plan, c) {
+            ok = false;
+            ctx.record(
+                &st.slug,
+                "baseline",
+                "fail",
+                &tail(&out, 20),
+                json!({"command": c, "exit": code, "check": format!("F{}", i + 1)}),
+            );
+        }
+    }
+    ok
+}
+
+/// The `baseline` fail rows of the latest baseline step.
+fn baseline_failures(ctx: &Ctx, st: &State) -> Vec<Value> {
+    let Some(run) = &st.baseline_run else {
+        return vec![];
+    };
+    ctx.ledger_of(&st.slug)
+        .into_iter()
+        .filter(|r| {
+            r["gate"] == "baseline"
+                && r["result"] == "fail"
+                && r["seq"].as_u64().is_some_and(|q| q >= run.since)
+        })
+        .collect()
+}
+
+/// One failure of the baseline step in words: the command, and what went wrong.
+fn baseline_failure_line(r: &Value) -> String {
+    let cmd = plain(r["command"].as_str().unwrap_or(""), 160);
+    let code = r["exit"].as_i64().unwrap_or(1);
+    match r["check"].as_str() {
+        Some(f) => format!("final check {f} `{cmd}` cannot run (exit {code})"),
+        None if code == 124 => format!("the baseline `{cmd}` timed out"),
+        None => format!("the baseline `{cmd}` failed (exit {code})"),
+    }
+}
+
+/// A sentence for the status, the sign-off brief and the report when the human built on a
+/// baseline that failed. `None` when it passed, or did not run.
+fn baseline_accepted(ctx: &Ctx, st: &State) -> Option<String> {
+    if st.baseline_run.as_ref()?.result != "accepted" {
+        return None;
+    }
+    let lines: Vec<String> = baseline_failures(ctx, st)
+        .iter()
+        .map(baseline_failure_line)
+        .collect();
+    Some(format!(
+        "Before the build, {}; you chose Build anyway.",
+        if lines.is_empty() {
+            "the baseline failed".to_string()
+        } else {
+            lines.join("; ")
+        }
+    ))
+}
+
+/// Before the first task of a feature: run the baseline step once, and ask the human when it
+/// fails. `None` when the build may go on.
+fn baseline_step(ctx: &Ctx, st: &mut State, plan: &Plan) -> Option<Value> {
+    match st.baseline_run.as_ref().map(|b| b.result.as_str()) {
+        Some("pass" | "accepted") => return None,
+        Some("fail") => {}
+        _ => {
+            // Work in progress may fail the baseline for good reason: once a task has started
+            // (an older state, or a replan during the build), the step does not run.
+            if any_task_started(&ctx.ledger_of(&st.slug))
+                || st.tasks.values().any(|t| t.status != "pending")
+            {
+                return None;
+            }
+            let since = ctx.ledger().len() as u64;
+            let ok = run_baseline(ctx, st, plan);
+            st.baseline_run = Some(BaselineRun {
+                result: if ok { "pass" } else { "fail" }.into(),
+                since,
+            });
+            if ok {
+                return None;
+            }
+        }
+    }
+    // What failed and what it printed are in the question itself.
+    let mut lines = vec![];
+    for r in baseline_failures(ctx, st) {
+        let out: Vec<String> = r["detail"]
+            .as_str()
+            .unwrap_or("")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| format!("  {}", plain(l, 160)))
+            .collect();
+        if out.is_empty() {
+            lines.push(format!("- {}.", baseline_failure_line(&r)));
+        } else {
+            lines.push(format!("- {}. It printed:", baseline_failure_line(&r)));
+            lines.extend(out[out.len().saturating_sub(8)..].iter().cloned());
+        }
+    }
+    let question = format!(
+        "No task has run yet, and the project fails as it is now:\n{}\nThe build has not started. Fix the \
+         project and pick Retry, or pick Build anyway to accept the failure.",
+        lines.join("\n")
+    );
+    let a = decide::ask(
+        st,
+        "baseline",
+        "Baseline",
+        String::new(),
+        &question,
+        &[
+            (
+                "Retry",
+                "lmc runs the baseline again: pick it once you have fixed the project",
+            ),
+            (
+                "Build anyway",
+                "Accept the failure; the build starts, and the sign-off and the report say so",
+            ),
+            ("Replan", "Withdraw approval and change the plan"),
+            ("Not yet", "Pause"),
+        ],
+    );
+    Some(verdict(st, vec![a]))
+}
+
 fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
+    if let Some(v) = baseline_step(ctx, st, plan) {
+        return Ok(v);
+    }
     let led = ctx.ledger_of(&st.slug);
     let mut actions = vec![];
     for id in count(st, "in_progress") {
@@ -2374,6 +2568,9 @@ fn signoff_brief(ctx: &Ctx, st: &State, shown: Option<usize>, full: &str) -> Str
         s += &format!(" ({})", returned.join(", "));
     }
     s.push('.');
+    if let Some(b) = baseline_accepted(ctx, st) {
+        s += &format!(" {b}");
+    }
     let (replans, changed) = replan_history(&led);
     if replans > 0 {
         s += &format!(
@@ -2564,6 +2761,9 @@ fn report(ctx: &Ctx, st: &State) -> Value {
         v["replans"] = json!(replans);
         v["changes"] = json!(changed);
     }
+    if let Some(b) = baseline_accepted(ctx, st) {
+        v["baseline"] = json!(b);
+    }
     v
 }
 
@@ -2743,6 +2943,8 @@ fn summary(ctx: &Ctx, st: &State, plan: &Plan) -> Res<String> {
 
 /// The most assumptions the approval question prints in full. plan.md lists every one.
 const ASSUMPTIONS_SHOWN: usize = 8;
+/// A baseline command longer than this is named in plan.md, not in the approval question.
+const BASELINE_SHOWN_MAX: usize = 120;
 
 /// The key lines of the plan, and its assumptions one per line. The approval question carries them, so the human sees
 /// what they approve in the question itself, whatever Claude printed before asking.
@@ -2858,6 +3060,20 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
         s += &format!(" Irreversible: {}.", plan::irreversible_line(plan, a));
     }
     let md = ctx.rel(&ctx.work(st).join("plan.md"));
+    // The human approves that lmc runs it before the build, so the question names it.
+    if let Some(b) = &plan.baseline {
+        let cmd = b.check.trim();
+        s += &if cmd.chars().count() <= BASELINE_SHOWN_MAX && !cmd.contains('\n') {
+            format!(
+                " Baseline: lmc runs `{}` before the first task; it must pass on the project as it is.",
+                cmd.replace('"', "'")
+            )
+        } else {
+            format!(
+                " Baseline: lmc runs the command in {md} before the first task; it must pass on the project as it is."
+            )
+        };
+    }
     // The planner's assumptions are not asked one by one: the approval covers them, so the
     // question lists them, each on a line of its own and in full. plan.md has every one.
     if !plan.assumptions.is_empty() {
@@ -3077,6 +3293,14 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<Option<Stri
         }
         (_, "Abandon") => abandon(ctx, st),
         ("stuck", "Retry") => retry_stuck(ctx, st, None),
+        // The human fixed the project: the next `lmc next` runs the baseline step again.
+        ("baseline", "Retry") if st.phase == "building" => st.baseline_run = None,
+        // The human accepts the failure; their `human` row records it, and the build starts.
+        ("baseline", "Build anyway") if st.phase == "building" => {
+            if let Some(b) = st.baseline_run.as_mut() {
+                b.result = "accepted".into();
+            }
+        }
         ("typed", RETRY_WITH) if typed.is_some() => retry_stuck(ctx, st, typed),
         // Typed text about stuck tasks is the human's decision, not a pause: the next question
         // asks how lmc uses it.
@@ -3141,7 +3365,7 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<Option<Stri
         }
         ("resume", _) => {}
         // Typed words in place of an option: lmc cannot act on them, and Claude must not guess.
-        ("stop" | "seal", text) if !text.is_empty() => {
+        ("stop" | "seal" | "baseline", text) if !text.is_empty() => {
             st.held = true;
             return Ok(Some(format!(
                 "lmc did not use the human's typed answer {text:?}: only the question's options act on it. \
@@ -3169,6 +3393,11 @@ fn withdraw(ctx: &Ctx, st: &mut State) {
     st.typed = None;
     st.replan_with = None;
     ctx.record(&st.slug, "replan", "pass", "approval withdrawn", json!({}));
+    // Before any task started the project is still as it was: the baseline step runs again
+    // after the new approval. Once one has, work in progress may fail it for good reason.
+    if !any_task_started(&ctx.ledger_of(&st.slug)) {
+        st.baseline_run = None;
+    }
     // Nothing runs while the plan changes: a task the replan interrupted is pending again, and
     // the ledger closes its task-start row.
     for (id, t) in st.tasks.iter_mut() {
@@ -3717,7 +3946,7 @@ pub fn cmd_status(ctx: &Ctx, _args: &[String]) -> Res<Value> {
         }
     }
     Ok(
-        json!({"ok": true, "active": st.phase != "done", "message": status_message(&st, done, tampered.as_deref(), draft),
+        json!({"ok": true, "active": st.phase != "done", "message": status_message(&st, done, tampered.as_deref(), draft, baseline_accepted(ctx, &st)),
               "slug": st.slug, "title": st.title, "phase": st.phase,
               "tasks": tasks, "done": done, "total": st.tasks.len(), "signoffs": st.signoffs,
               "planned_tasks": draft.map(|d| d.0), "open_questions": draft.map(|d| d.1),
@@ -3732,6 +3961,7 @@ fn status_message(
     done: usize,
     tampered: Option<&str>,
     draft: Option<(usize, usize)>,
+    baseline: Option<String>,
 ) -> String {
     let mut s = format!("{} ({}): ", st.title, st.slug);
     if st.phase == "done" {
@@ -3762,6 +3992,9 @@ fn status_message(
             s += &format!(" ({})", other.join(", "));
         }
         s.push('.');
+    }
+    if let Some(b) = baseline {
+        s += &format!(" {b}");
     }
     if st.phase == "done" {
         return s;
