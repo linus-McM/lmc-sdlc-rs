@@ -12,6 +12,14 @@ pub struct Req {
     pub id: String,
     #[serde(default)]
     pub text: String,
+    /// Where the spec states it: a section name or line numbers of `spec.md`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub spec: String,
+    /// A rule that limits the whole change (which files, tools or languages are allowed). No task
+    /// cites it: every worker is shown it, the final checks test it once, and the FINAL review
+    /// judges it once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub global: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -31,6 +39,16 @@ pub struct Task {
     pub timeout: Option<u64>,
     #[serde(default)]
     pub notes: Option<String>,
+    /// `human`: the human does this step themselves, such as an irreversible action the plan
+    /// denies to agents. lmc asks them, then runs the check; no worker is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+impl Task {
+    pub fn by_human(&self) -> bool {
+        self.by.as_deref() == Some("human")
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -38,11 +56,167 @@ pub struct Irreversible {
     pub action: String,
     #[serde(default)]
     pub rule: Option<String>,
+    /// The task that performs the action: an id, or null when no task of the plan does. The
+    /// planner must say which (`None` here is a missing field).
+    #[serde(
+        default,
+        deserialize_with = "stated",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub task: Option<Option<String>>,
+}
+
+impl Irreversible {
+    /// The rule as written, when there is one.
+    pub fn rule_text(&self) -> Option<&str> {
+        self.rule
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+    }
+
+    /// The id of the task that performs the action, when a task does.
+    pub fn task_id(&self) -> Option<&str> {
+        self.task.as_ref().and_then(|t| t.as_deref())
+    }
+}
+
+/// A field that was written, even as null: `Some(None)` for null, `None` only when it is absent.
+fn stated<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+/// The rule of an irreversible action: `deny` or `ask`, and the Claude Code permission rule that
+/// names the tool call (`Bash(rm exports/legacy-*)`, `mcp__claude_ai_Gmail__send_message`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rule {
+    pub mode: String,
+    pub tool: String,
+    pub spec: Option<String>,
+}
+
+static RULE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(deny|ask)\s+([A-Za-z][\w*-]*)(?:\((.+)\))?$").unwrap());
+const RULE_FORM: &str = "write it as `deny <permission rule>` or `ask <permission rule>`, where the permission rule \
+     is a Claude Code tool rule that names the tool call, such as `deny Bash(rm exports/legacy-*)` or \
+     `ask mcp__claude_ai_Gmail__send_message`";
+
+impl Rule {
+    pub fn parse(text: &str) -> Result<Rule, String> {
+        let m = RULE
+            .captures(text.trim())
+            .ok_or_else(|| format!("rule {text:?} is not a rule lmc can enforce: {RULE_FORM}"))?;
+        let rule = Rule {
+            mode: m[1].to_string(),
+            tool: m[2].to_string(),
+            spec: m.get(3).map(|s| s.as_str().trim().to_string()),
+        };
+        // A Bash rule with no command text would stop every shell call, lmc's own included.
+        let literal = rule
+            .spec
+            .as_deref()
+            .is_some_and(|s| s.chars().any(|c| !"*: \t".contains(c)));
+        if rule.tool == "Bash" && !literal {
+            return Err(format!(
+                "rule {text:?} names no command: a Bash rule needs the command it stops, such as `Bash(rm exports/legacy-*)`"
+            ));
+        }
+        Ok(rule)
+    }
+
+    /// The rule as `.claude/settings.json` holds it under `permissions.deny` or `permissions.ask`.
+    pub fn permission(&self) -> String {
+        match &self.spec {
+            Some(s) => format!("{}({s})", self.tool),
+            None => self.tool.clone(),
+        }
+    }
+
+    /// True when a call of `tool` is the call this rule names. `segments` are the commands of a
+    /// Bash call. A Bash rule is read as Claude Code reads it (`prefix:*`, `*` as a wildcard), and
+    /// a rule with no wildcard also stops a longer command that starts with its text. A rule with
+    /// a specifier for another tool is left to Claude Code's own permission check.
+    pub fn stops(&self, tool: &str, segments: &[&str]) -> bool {
+        if self.tool != "Bash" {
+            let named = if self.tool.contains('*') {
+                glob(&self.tool).is_match(tool)
+            } else {
+                tool == self.tool
+                    || (self.tool.starts_with("mcp__")
+                        && tool.starts_with(&format!("{}__", self.tool)))
+            };
+            return named && self.spec.is_none();
+        }
+        let Some(spec) = self.spec.as_deref().filter(|_| tool == "Bash") else {
+            return false;
+        };
+        let prefix = |p: &str, seg: &str| seg == p || seg.starts_with(&format!("{p} "));
+        let matches = |spec: &str, seg: &str| match spec.strip_suffix(":*") {
+            Some(p) => seg.starts_with(p.trim_end()),
+            None if spec.contains('*') => {
+                glob(spec).is_match(seg)
+                    || spec
+                        .strip_suffix(" *")
+                        .is_some_and(|p| !p.contains('*') && seg == p)
+            }
+            None => prefix(spec, seg),
+        };
+        // The same command spelled another way is the same command: `sh x.sh`, `bash x.sh`,
+        // `./x.sh` and `/abs/path/x.sh` all run `x.sh`, and `python -m m` runs `python3 -m m`.
+        let (body, tail) = spec.strip_suffix(":*").map_or((spec, ""), |b| (b, ":*"));
+        let body = spoken(body, "");
+        let first = body.split(' ').next().unwrap_or("");
+        let head = format!("{body}{tail}");
+        segments
+            .iter()
+            .any(|seg| matches(spec, seg) || matches(&head, &spoken(seg, first)))
+    }
+}
+
+/// Programs that run the command after them: a rule names the command, not how it was started.
+const RUNNERS: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "ksh", "exec", "command", "nohup", "python", "python3", "node",
+    "perl", "ruby",
+];
+
+/// `cmd` in one spelling: single spaces, no leading runner, no leading `./`, and a path whose
+/// tail is the rule's own command (`first`) written as the rule writes it.
+fn spoken(cmd: &str, first: &str) -> String {
+    let mut w: Vec<&str> = cmd.split_whitespace().collect();
+    while w.len() > 1 && RUNNERS.contains(&w[0].rsplit('/').next().unwrap_or(w[0])) {
+        w.remove(0);
+    }
+    if let Some(f) = w.first_mut() {
+        while let Some(rest) = f.strip_prefix("./") {
+            *f = rest;
+        }
+        if !first.is_empty() && f.contains('/') && f.ends_with(&format!("/{first}")) {
+            *f = first;
+        }
+    }
+    w.join(" ")
+}
+
+/// `pattern` with `*` as "anything", anchored at both ends.
+fn glob(pattern: &str) -> Regex {
+    let body = pattern
+        .split('*')
+        .map(regex::escape)
+        .collect::<Vec<_>>()
+        .join(".*");
+    Regex::new(&format!("(?s)^{body}$")).expect("an escaped pattern is valid")
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct PlanQuestion {
     pub id: String,
+    /// What the human reads above the question: one or two words, 12 characters or fewer.
+    #[serde(default)]
+    pub header: Option<String>,
     #[serde(default)]
     pub text: String,
     #[serde(default)]
@@ -71,6 +245,19 @@ pub struct Plan {
     pub questions: Vec<PlanQuestion>,
     #[serde(default)]
     pub assumptions: Vec<String>,
+    /// The project's own suite or build, as it exists before this work: lmc runs it once after
+    /// approval, before the first task, and it must pass on the project as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<BaselineCheck>,
+}
+
+/// The plan's `baseline`: a command and an optional timeout, as a task declares its check.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct BaselineCheck {
+    #[serde(default)]
+    pub check: String,
+    #[serde(default)]
+    pub timeout: Option<u64>,
 }
 
 impl Plan {
@@ -83,22 +270,126 @@ impl Plan {
     }
 }
 
-/// A question for the human: from the planner, or derived from the plan's structure.
+/// One option of a question: the label the human picks, what it means, and the answer lmc
+/// records when it is picked.
+#[derive(Serialize, Clone, Debug)]
+pub struct Choice {
+    pub label: String,
+    pub description: String,
+    pub answer: String,
+}
+
+/// A question for the human: from the planner, or derived from the plan's structure. `id` is what
+/// the answer is recorded under; `header` is what the human reads above the question.
 #[derive(Serialize, Clone, Debug)]
 pub struct Question {
     pub id: String,
     pub kind: String,
+    pub header: String,
     pub text: String,
-    pub options: Vec<String>,
+    pub options: Vec<Choice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
 }
 
+/// The longest option label AskUserQuestion shows well.
+const LABEL_MAX: usize = 40;
+/// A label cut where a phrase ends keeps at least this much of the option.
+const LABEL_MIN: usize = 12;
+
+/// An option as a label of at most `LABEL_MAX` characters that reads as a whole phrase: the option
+/// itself when it fits, or else cut where a phrase ends, or else at a word. Never inside a word.
+pub fn label(option: &str) -> String {
+    let o = option.trim();
+    let chars: Vec<char> = o.chars().collect();
+    if chars.len() <= LABEL_MAX {
+        return o.to_string();
+    }
+    let head: String = chars[..LABEL_MAX].iter().collect();
+    let phrase = [" (", ", ", "; ", ": ", ". ", " - ", " — "]
+        .iter()
+        .filter_map(|b| head.rfind(b))
+        .max();
+    if let Some(i) = phrase {
+        let mut cut = head[..i].trim_end();
+        // Never end inside a bracket: `order (code point` reads worse than `order`.
+        while cut.matches('(').count() > cut.matches(')').count() {
+            cut = cut[..cut.rfind('(').unwrap_or(0)].trim_end();
+        }
+        if cut.chars().count() >= LABEL_MIN {
+            return cut.to_string();
+        }
+    }
+    let head: String = chars[..LABEL_MAX - 1].iter().collect();
+    let cut = if chars[LABEL_MAX - 1].is_whitespace() {
+        head.len()
+    } else {
+        head.rfind(char::is_whitespace).unwrap_or(head.len())
+    };
+    format!("{}…", head[..cut].trim_end())
+}
+
+/// The longest header AskUserQuestion shows.
+const HEADER_MAX: usize = 12;
+
+/// The header of a planner question: the planner's own, cut to whole words that fit, or else
+/// `Question`. Never the id (`Q1`), which tells the human nothing.
+fn header(q: &PlanQuestion) -> String {
+    let mut out = String::new();
+    for word in q.header.as_deref().unwrap_or("").split_whitespace() {
+        let len = out.chars().count() + word.chars().count() + usize::from(!out.is_empty());
+        if len > HEADER_MAX {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    if out.is_empty() {
+        "Question".into()
+    } else {
+        out
+    }
+}
+
+/// The planner's options as choices: a short label, the full option as its description when the
+/// label had to be cut (a description that only repeats the label is left empty), and the full
+/// option as the recorded answer. Labels are unique within a question.
+fn choices(options: &[String]) -> Vec<Choice> {
+    let mut seen = HashSet::new();
+    options
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let mut l = label(o);
+            if !seen.insert(l.clone()) {
+                let short: String = l.chars().take(LABEL_MAX - 4).collect();
+                l = format!("{short} ({})", i + 1);
+                seen.insert(l.clone());
+            }
+            let full = o.trim().to_string();
+            Choice {
+                description: if l == full {
+                    String::new()
+                } else {
+                    full.clone()
+                },
+                label: l,
+                answer: full,
+            }
+        })
+        .collect()
+}
+
 static PLACEHOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(TBD|TODO|FIXME)\b|\?\?\?").unwrap());
+/// The commands of a shell line, split as the PreToolUse hook splits a Bash call.
+static SEGMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||[;&|\n]").unwrap());
 static NULL_CHECK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(true|:|exit 0|echo\b.*)\s*$").unwrap());
-static RID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^R\d+$").unwrap());
+/// `R1`, or `P1` when the spec numbers its own rules with `R`.
+static RID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[RP]\d+$").unwrap());
 static TID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^T\d+$").unwrap());
 static QID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Q\d+$").unwrap());
 
@@ -151,12 +442,31 @@ fn derived_id(kind: &str, key: &str) -> String {
     format!("A-{}", &sha_str(&format!("{kind}:{key}"))[..6])
 }
 
-fn derived(kind: &str, key: &str, text: String, options: &[&str]) -> Question {
+/// The id of the question that asks the human for the rule of the irreversible `action`.
+pub fn rule_question(action: &str) -> String {
+    derived_id("rule", action)
+}
+
+fn derived(
+    kind: &str,
+    key: &str,
+    header: &str,
+    text: String,
+    options: &[(&str, &str)],
+) -> Question {
     Question {
         id: derived_id(kind, key),
         kind: kind.into(),
+        header: header.into(),
         text,
-        options: options.iter().map(|s| s.to_string()).collect(),
+        options: options
+            .iter()
+            .map(|(l, d)| Choice {
+                label: l.to_string(),
+                description: d.to_string(),
+                answer: l.to_string(),
+            })
+            .collect(),
         answer: None,
     }
 }
@@ -179,7 +489,7 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
     let mut rids = HashSet::new();
     for r in &p.requirements {
         if !RID.is_match(&r.id) {
-            e.push(format!("requirement id {:?} must look like R1", r.id));
+            e.push(format!("requirement id {:?} must look like R1 or P1", r.id));
         } else if !rids.insert(r.id.as_str()) {
             e.push(format!("duplicate requirement {}", r.id));
         }
@@ -201,15 +511,29 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
             e.push(format!("{}: check is empty", t.id));
         }
         if t.req.is_empty() {
-            e.push(format!("{}: req is empty (cite at least one R<n>)", t.id));
+            e.push(format!(
+                "{}: req is empty (cite at least one requirement id)",
+                t.id
+            ));
         }
         for r in &t.req {
             if !rids.contains(r.as_str()) {
                 e.push(format!("{}: cites unknown requirement {r}", t.id));
             }
         }
-        if t.files.is_empty() {
-            e.push(format!("{}: files is empty", t.id));
+        // A step the human does outside the repo (a rollout, a prune of a server path) touches
+        // no repo file: only a worker's task must name the files it writes.
+        if t.files.is_empty() && !t.by_human() {
+            e.push(format!(
+                "{}: files is empty (a step the human does outside the repo takes \"by\": \"human\" and may leave files empty)",
+                t.id
+            ));
+        }
+        if t.by.as_deref().is_some_and(|b| b != "human") {
+            e.push(format!(
+                "{}: `by` is \"human\" for a step the human does themselves, or absent for a worker",
+                t.id
+            ));
         }
         for f in &t.files {
             let path = Path::new(f);
@@ -231,8 +555,105 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
     if let Some(hit) = cycle(&p.tasks) {
         e.push(format!("dependency cycle through {hit}"));
     }
+    // A requirement no task cites is the planner's to fix, never the human's to drop: every spec
+    // rule is a requirement. A rule that limits the whole change is marked `global` instead of
+    // being cited (and tested) by every task: the final checks and the FINAL review cover it once.
+    let cited: HashSet<&str> = p
+        .tasks
+        .iter()
+        .flat_map(|t| t.req.iter().map(String::as_str))
+        .collect();
+    for r in &p.requirements {
+        if !cited.contains(r.id.as_str()) && !r.global {
+            e.push(format!(
+                "{}: no task cites it. Add it to the `req` of the task that delivers it, or set `\"global\": true` on it \
+                 when it limits the whole change; never drop a requirement",
+                r.id
+            ));
+        }
+    }
     if p.checks.is_empty() {
         e.push("checks is empty: list the full-suite commands the final verify runs".into());
+    }
+    // The baseline runs before the build with no human in the loop: it must be a real command,
+    // and never one an irreversible action's deny rule stops.
+    if let Some(b) = &p.baseline {
+        let cmd = b.check.trim();
+        if cmd.is_empty() {
+            e.push(
+                "baseline: check is empty. Set the command that runs the project's own suite or build, \
+                 or leave `baseline` out when the project has none"
+                    .into(),
+            );
+        } else if PLACEHOLDER.is_match(cmd) || NULL_CHECK.is_match(cmd) {
+            e.push(format!(
+                "baseline: `{cmd}` is no real check. Set the command the project documents for its suite or build, \
+                 or leave `baseline` out"
+            ));
+        }
+        let mut segments: Vec<&str> = SEGMENT
+            .split(cmd)
+            .map(|s| s.trim_matches(|c: char| c.is_whitespace() || "(){}".contains(c)))
+            .filter(|s| !s.is_empty())
+            .collect();
+        segments.push(cmd);
+        for a in &p.irreversible {
+            let Some(Ok(rule)) = a.rule_text().map(Rule::parse) else {
+                continue;
+            };
+            if !rule.stops("Bash", &segments) {
+                continue;
+            }
+            if rule.mode == "deny" {
+                e.push(format!(
+                    "baseline: `{cmd}` performs `{}`, which its rule denies: lmc runs the baseline before the build, \
+                     so name another command or leave `baseline` out",
+                    a.action
+                ));
+            } else {
+                // An `ask` rule hands the call to the human each time; lmc runs the baseline itself.
+                e.push(format!(
+                    "baseline: `{cmd}` performs `{}`, which its rule hands to the human: lmc runs the baseline \
+                     itself, with no question, so name another command or leave `baseline` out",
+                    a.action
+                ));
+            }
+        }
+    }
+    // An irreversible action's rule is enforced, so it must name a tool call, and lmc must know
+    // which task performs the action: a step denied to agents is the human's to do.
+    for a in &p.irreversible {
+        let rule = match a.rule_text().map(Rule::parse) {
+            Some(Err(why)) => {
+                e.push(format!("irreversible `{}`: {why}", a.action));
+                None
+            }
+            Some(Ok(r)) => Some(r),
+            None => None,
+        };
+        let Some(task) = &a.task else {
+            e.push(format!(
+                "irreversible `{}`: say which task performs it with `\"task\": \"T<n>\"`, or `\"task\": null` \
+                 when no task of this plan performs it",
+                a.action
+            ));
+            continue;
+        };
+        let Some(id) = task.as_deref() else { continue };
+        let Some(t) = p.task(id) else {
+            e.push(format!(
+                "irreversible `{}`: its task {id} is not in tasks",
+                a.action
+            ));
+            continue;
+        };
+        if rule.is_some_and(|r| r.mode == "deny") && !t.by_human() {
+            e.push(format!(
+                "{id} performs `{}`, which its rule denies to every agent: set `\"by\": \"human\"` on {id} (the human \
+                 does the step, then lmc runs the check; no worker is sent), or take the action out of the plan",
+                a.action
+            ));
+        }
     }
     let mut qids = HashSet::new();
     for q in &p.questions {
@@ -240,6 +661,16 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
             e.push(format!("question id {:?} must look like Q1", q.id));
         } else if !qids.insert(q.id.as_str()) {
             e.push(format!("duplicate question {}", q.id));
+        }
+        // An answer is matched to its question by the question's text.
+        let same = |o: &&PlanQuestion| o.text.trim() == q.text.trim();
+        if q.text.trim().is_empty() {
+            e.push(format!("{}: text is empty", q.id));
+        } else if p.questions.iter().filter(same).count() > 1 {
+            e.push(format!(
+                "{}: another question has the same text; ask each question once",
+                q.id
+            ));
         }
         if q.options.len() < 2 || q.options.len() > 4 {
             e.push(format!(
@@ -253,50 +684,49 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
     }
 
     let mut d = Vec::new();
-    let covered: HashSet<&str> = p
-        .tasks
-        .iter()
-        .flat_map(|t| t.req.iter().map(String::as_str))
-        .collect();
-    for r in &p.requirements {
-        if !covered.contains(r.id.as_str()) {
-            d.push(derived(
-                "coverage",
-                &r.id,
-                format!(
-                    "{} ({}) has no task. Drop it, or add a task for it?",
-                    r.id, r.text
-                ),
-                &["Drop the requirement", "Add a task that delivers it"],
-            ));
-        }
-    }
     for t in &p.tasks {
         if PLACEHOLDER.is_match(&t.check) || NULL_CHECK.is_match(&t.check) {
             d.push(derived(
                 "check",
                 &t.id,
+                &format!("{} check", t.id),
                 format!(
                     "{} ({}) has no real pass/fail check (`{}`). What proves it is done?",
                     t.id, t.title, t.check
                 ),
                 &[
-                    "A dedicated test for this task",
-                    "The existing test suite for its files",
+                    (
+                        "A dedicated test for this task",
+                        "The planner adds a focused test and makes it the task's check",
+                    ),
+                    (
+                        "The existing test suite for its files",
+                        "The check runs the tests that already cover the task's files",
+                    ),
                 ],
             ));
         }
     }
     for a in &p.irreversible {
-        if a.rule.as_deref().map_or(true, |r| r.trim().is_empty()) {
+        if a.rule_text().is_none() {
             d.push(derived(
                 "rule",
                 &a.action,
+                "Irreversible",
                 format!(
-                    "`{}` cannot be undone. Deny it outright, or ask a human each time?",
+                    "`{}` cannot be undone. Deny it to every agent, or let an agent run it after you confirm each time?",
                     a.action
                 ),
-                &["deny", "ask"],
+                &[
+                    (
+                        "Deny",
+                        "No agent may run it: lmc blocks the call. If the plan needs the step, you do it yourself when lmc asks, and lmc then runs the check",
+                    ),
+                    (
+                        "Ask",
+                        "An agent may run it, and you confirm each call before it runs",
+                    ),
+                ],
             ));
         }
     }
@@ -316,19 +746,20 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
             d.push(derived(
                 "placeholder",
                 &where_,
+                "Unresolved",
                 format!("{where_} is unresolved: \"{short}\". What should it say?"),
-                &["Remove it", "Let the planner propose text for my review"],
+                &[
+                    ("Remove it", "The planner deletes the unresolved text"),
+                    (
+                        "Planner proposes text",
+                        "The planner writes the text; you see it in the plan before you approve",
+                    ),
+                ],
             ));
         }
     }
-    for a in &p.assumptions {
-        d.push(derived(
-            "assumption",
-            a,
-            format!("The planner assumed: {a}. Is that right?"),
-            &["confirm", "reject"],
-        ));
-    }
+    // An assumption is not a question: the approval question lists every one, and the approval
+    // covers them. The human rejects one as they ask for any change, in their own words.
     (vec![], d)
 }
 
@@ -337,27 +768,74 @@ pub fn triage(
     p: &Plan,
     answers: &BTreeMap<String, Answer>,
 ) -> (Vec<String>, Vec<Question>, Vec<Question>) {
-    let (errors, derived) = validate(p);
+    let (mut errors, derived) = validate(p);
+    // Deny or Ask is the human's choice: the planner writes the rule, and its mode is theirs.
+    let valid = errors.is_empty();
+    for a in p.irreversible.iter().filter(|_| valid) {
+        let chosen = answers
+            .get(&rule_question(&a.action))
+            .map(|x| {
+                let first = x.text.split(|c: char| !c.is_alphabetic()).next();
+                first.unwrap_or("").to_lowercase()
+            })
+            .filter(|c| c == "deny" || c == "ask");
+        let mode = a
+            .rule_text()
+            .and_then(|r| Rule::parse(r).ok())
+            .map(|r| r.mode);
+        if let (Some(chosen), Some(mode)) = (chosen, mode) {
+            if chosen != mode {
+                errors.push(format!(
+                    "irreversible `{}`: the human chose {chosen}, but the rule starts with `{mode}`; write a `{chosen}` rule",
+                    a.action
+                ));
+            }
+        }
+    }
     let (mut open, mut pending) = (Vec::new(), Vec::new());
     for q in &p.questions {
-        if !answers.contains_key(&q.id) {
-            open.push(Question {
-                id: q.id.clone(),
-                kind: "planner".into(),
-                text: q.text.clone(),
-                options: q.options.clone(),
-                answer: None,
-            });
+        let mut out = Question {
+            id: q.id.clone(),
+            kind: "planner".into(),
+            header: header(q),
+            text: q.text.trim().to_string(),
+            options: choices(&q.options),
+            answer: None,
+        };
+        match answers.get(&q.id) {
+            None => open.push(out),
+            // Answered, and still a question in the plan: the planner has not applied the answer.
+            Some(a) => {
+                out.answer = Some(a.text.clone());
+                pending.push(out);
+            }
         }
     }
     for mut q in derived {
         match answers.get(&q.id) {
             None => open.push(q),
-            Some(a) if q.kind == "assumption" && a.text.to_lowercase().starts_with("confirm") => {}
             Some(a) => {
                 q.answer = Some(a.text.clone());
                 pending.push(q);
             }
+        }
+    }
+    // A state written when each assumption was asked on its own may hold one the human rejected.
+    // While the plan still holds it, the planner has not applied the answer.
+    for a in &p.assumptions {
+        let id = derived_id("assumption", a);
+        if let Some(x) = answers
+            .get(&id)
+            .filter(|x| !x.text.to_lowercase().starts_with("confirm"))
+        {
+            pending.push(Question {
+                id,
+                kind: "assumption".into(),
+                header: "Assumption".into(),
+                text: x.question.clone(),
+                options: vec![],
+                answer: Some(x.text.clone()),
+            });
         }
     }
     (errors, open, pending)
@@ -395,9 +873,36 @@ pub fn levels(tasks: &[Task]) -> BTreeMap<String, usize> {
         .collect()
 }
 
-pub fn render_md(p: &Plan, answers: &BTreeMap<String, Answer>) -> String {
+/// `body` as a fenced code block. The fence is longer than any run of backticks in the body, so
+/// a command that holds `|` or backticks is shown as written.
+fn fenced(body: &str) -> Vec<String> {
+    let (mut run, mut longest) = (0, 0);
+    for c in body.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat(longest.max(2) + 1);
+    vec![format!("{fence}sh"), body.to_string(), fence, String::new()]
+}
+
+/// An irreversible action as the human reads it: the action, its rule, and who performs it.
+pub fn irreversible_line(p: &Plan, a: &Irreversible) -> String {
+    let mut s = format!("{} → {}", a.action, a.rule_text().unwrap_or("UNDECIDED"));
+    if let Some(id) = a.task_id() {
+        s += &if p.task(id).is_some_and(Task::by_human) {
+            format!(" ({id}, your step)")
+        } else {
+            format!(" ({id})")
+        };
+    }
+    s
+}
+
+/// plan.md: the plan as the human reads it before approving. `title` is the feature's one name.
+/// Tasks are a list, not a table: a check command holds `|`, which splits a table row.
+pub fn render_md(p: &Plan, title: &str, answers: &BTreeMap<String, Answer>) -> String {
     let mut l = vec![
-        format!("# Plan: {}", p.title),
+        format!("# Plan: {title}"),
         String::new(),
         format!(
             "Tier {} · generated by lmc from plan.json — do not edit",
@@ -405,54 +910,101 @@ pub fn render_md(p: &Plan, answers: &BTreeMap<String, Answer>) -> String {
         ),
         String::new(),
         "## Requirements".into(),
+        String::new(),
     ];
-    l.extend(
-        p.requirements
-            .iter()
-            .map(|r| format!("- **{}** {}", r.id, r.text)),
-    );
-    l.extend(["".into(), "## Tasks".into(), "".into()]);
-    l.push("| ID | Task | Req | After | Files | Check |".into());
-    l.push("|---|---|---|---|---|---|".into());
-    for t in &p.tasks {
-        let after = if t.depends_on.is_empty() {
-            "—".to_string()
-        } else {
-            t.depends_on.join(", ")
-        };
-        l.push(format!(
-            "| {} | {} | {} | {} | {} | `{}` |",
-            t.id,
-            t.title,
-            t.req.join(", "),
-            after,
-            t.files.join("<br>"),
-            t.check
-        ));
+    l.extend(p.requirements.iter().map(|r| {
+        let mut s = format!("- **{}** {}", r.id, r.text);
+        if r.global {
+            s += " (global)";
+        }
+        if !r.spec.is_empty() {
+            s += &format!(" (spec: {})", r.spec);
+        }
+        s
+    }));
+    if p.requirements.iter().any(|r| r.global) {
+        l.extend([
+            String::new(),
+            "A requirement marked (global) limits the whole change. No task cites it: every worker is shown it, \
+             and the final checks and the FINAL review test it."
+                .into(),
+        ]);
     }
-    l.extend(["".into(), "## Final checks".into()]);
-    l.extend(p.checks.iter().map(|c| format!("- `{c}`")));
+    l.extend(["".into(), "## Tasks".into(), "".into()]);
+    for t in &p.tasks {
+        l.extend([format!("### {} {}", t.id, t.title), String::new()]);
+        l.push(format!("- Requirements: {}", t.req.join(", ")));
+        if t.by_human() {
+            l.push(
+                "- Done by: you. No agent is sent: lmc asks you to do the step, then runs the check."
+                    .into(),
+            );
+        }
+        if !t.depends_on.is_empty() {
+            l.push(format!("- After: {}", t.depends_on.join(", ")));
+        }
+        l.push(format!(
+            "- Files: {}",
+            t.files
+                .iter()
+                .map(|f| format!("`{f}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        if let Some(n) = t.notes.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            let n = n.split_whitespace().collect::<Vec<_>>().join(" ");
+            l.push(format!("- Notes for the worker: {n}"));
+        }
+        l.extend(["- Check:".into(), String::new()]);
+        l.extend(fenced(&t.check));
+    }
+    l.extend(["## Final checks".into(), String::new()]);
+    for (i, c) in p.checks.iter().enumerate() {
+        l.extend([format!("F{}:", i + 1), String::new()]);
+        l.extend(fenced(c));
+    }
+    if let Some(b) = &p.baseline {
+        l.extend([
+            "## Baseline".into(),
+            String::new(),
+            "lmc runs it once after approval, before the first task, on the project as it is now. It must pass: \
+             if it fails, lmc asks you before the build starts."
+                .into(),
+            String::new(),
+        ]);
+        l.extend(fenced(&b.check));
+    }
     if !p.irreversible.is_empty() {
-        l.extend(["".into(), "## Irreversible actions".into()]);
-        l.extend(p.irreversible.iter().map(|a| {
-            format!(
-                "- {} → {}",
-                a.action,
-                a.rule.as_deref().unwrap_or("UNDECIDED")
-            )
-        }));
+        l.extend(["## Irreversible actions".into(), String::new()]);
+        l.extend(
+            p.irreversible
+                .iter()
+                .map(|a| format!("- {}", irreversible_line(p, a))),
+        );
+        l.extend([
+            String::new(),
+            "From approval until the feature ends, lmc enforces each rule: a `deny` rule blocks the tool call for every \
+             agent, and an `ask` rule makes Claude Code ask you before each call."
+                .into(),
+            String::new(),
+        ]);
     }
     if !p.assumptions.is_empty() {
-        l.extend(["".into(), "## Assumptions".into()]);
+        l.extend(["## Assumptions".into(), String::new()]);
         l.extend(p.assumptions.iter().map(|a| format!("- {a}")));
+        l.push(String::new());
     }
     if !answers.is_empty() {
-        l.extend(["".into(), "## Answers".into()]);
+        l.extend(["## Answers".into(), String::new()]);
+        // Oldest first: where two answers disagree, the later one is the decision in force.
+        let mut order: Vec<(&String, &Answer)> = answers.iter().collect();
+        order.sort_by_key(|(_, a)| a.seq);
         l.extend(
-            answers
+            order
                 .iter()
                 .map(|(k, a)| format!("- **{k}** {} → {}", a.question, a.text)),
         );
+        l.push(String::new());
     }
-    l.join("\n") + "\n"
+    l.join("\n").trim_end().to_string() + "\n"
 }

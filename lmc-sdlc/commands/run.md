@@ -5,27 +5,31 @@ allowed-tools: Bash(.checkpoint/lmc *), Bash(open *), AskUserQuestion, Agent, Sk
 ---
 Arguments: $ARGUMENTS
 
-- `status`: run `.checkpoint/lmc status` and report it. Stop.
+- `status`: run `.checkpoint/lmc status` and show its `message`. Then stop. If a hook then says the build loop is not complete, say in one line that the build goes on, and do the loop.
 - Nothing: the loop. It starts the build of the approved plan, or resumes it where it stopped.
-- A spec path: say that `/lmc-sdlc:plan <spec-path>` plans and approves a spec, and `/lmc-sdlc:run` then builds it. Stop.
+- A spec path: `/lmc-sdlc:run` takes none. Say in one line that it builds the plan that is already approved and that `/lmc-sdlc:plan <spec-path>` plans a spec. Then do the loop: it resumes the build, or its `reason` says why there is nothing to build. Never tell the human to run the command again when you go on with the loop.
 
 ## Loop
-Run `.checkpoint/lmc next --stage build`. It prints one JSON verdict. Do every entry of `actions` in order, then run `.checkpoint/lmc next --stage build` again. Stop only at `wait_human` or `done`.
+Run `.checkpoint/lmc next --stage build` with Bash `timeout` = 600000: before the first task, it runs the project's baseline itself. It prints one JSON verdict. Do every entry of `actions` in order, then run `.checkpoint/lmc next --stage build` again. Stop only at `wait_human` or `done`. Run `lmc next` alone: never in the same message as another tool call, and only after the result of every action is back.
 
 | `kind` | Do |
 |---|---|
-| `agent` | Call `Agent` with `subagent_type` = `agent`, `description` and `prompt` verbatim. Agents listed together go in one message, so they run in parallel. |
+| `agent` | Call `Agent` with `subagent_type` = `agent`, `description` and `prompt` verbatim, and `run_in_background` = `false`. Claude Code may still run it in the background: in the interactive terminal it runs every agent there. Agents listed together go in one message, so they run in parallel. A reply that says an agent was launched in the background is not its result: until the agent has ended, do not run `lmc next` (it would start the agent a second time). End your turn instead, and never sleep or poll for the agent: its hand-back or its notification wakes you. A `[Subagent hand-back]` message is that agent's result and its end. When every agent you started has handed back, run `lmc next`, and wait for no other notice; while one is still at work, end your turn again. Do not repeat or summarise a reply: a hook has already recorded the result. |
 | `skill` | Call `Skill` with `skill` and `args`. If the skill is missing, run `fallback`. |
 | `run` | Run `command` with Bash, exactly as given, with `timeout` = `timeout_ms`. A failing exit is data for the next `lmc next`, not a stop. |
 | `open` | Run `command`. If that fails, show `message`. |
-| `ask` | Show `intro` verbatim if present. Call `AskUserQuestion` with `questions` exactly as given, and never pass `answers`. If the action has `record`, run it for each answer with `<header>` and the answer filled in, single-quoted. A `decision` ask has no `record`: a hook records the human's answer. |
-| `wait_human` | Show `message` verbatim, then end your turn. When the human replies, run the matching entry of `commands` (`resume`, `replan` or `abandon`), then continue the loop. |
-| `done` | Report `report`: tasks, returns, reviews, sign-offs, the ledger and the diagram path. |
+| `ask` | Show `intro` verbatim if present. When a question says a step is the human's to do, do not do the step yourself. Call `AskUserQuestion` with `questions` exactly as given, and never pass `answers`. A hook records every answer from the human's reply: record nothing yourself, and never reword a question, because an answer counts only for the exact text. |
+| `wait_human` | Show `message` verbatim, then end your turn. When the human replies, run the matching entry of `commands` (`resume`, `replan`, `abandon`, or `change` with their words). That command prints a verdict too: do its `actions` in order, then do what its `after` says. |
+| `handoff` | Show `message` verbatim and end your turn. |
+| `done` | Report `report`: tasks, returns, `replans` and `changes` when present (how often the plan was changed after approval, and by which changes), `baseline` when present (the build began on a baseline that failed), reviews, every entry of `findings` (what the reviews left open), sign-offs, every entry of `files` (what changed or is new), of `deleted` (what the change removed) and of `other_files` when present (changed or new files no task lists, such as what a check wrote), of `earlier_files` when present (files that were already uncommitted when this feature began: not its work), `commit` verbatim (nothing is committed for the human), the ledger and the diagram path. Then end your turn: start nothing else, and never run `lmc init` in the turn that reached `done`. |
 
 When `ok` is false, show `reason` and stop. If `.checkpoint/lmc` is missing, no feature is planned: say to run `/lmc-sdlc:plan <spec-path>` first.
 
+When the human asks to change the plan during the build, at any point, run `.checkpoint/lmc replan '<what they want changed, in their words>'`, or `.checkpoint/lmc replan` when they did not say what. It asks them to confirm. Then do what its `after` says: the next verdict says how their change is recorded (`change`), and the loop goes on in the stage each `after` names until a `handoff`.
+
 Rules:
 - Never edit under `.checkpoint/`.
+- When the human asks in words to stop or pause for now, run `.checkpoint/lmc pause` alone, show its `message` in one line, then end your turn. It records the pause; `lmc next` then starts nothing until the human writes again, and a hand-back that wakes you is answered with the one line `lmc next` gives. Never run `lmc pause` unless the human asked: it refuses when the human has written nothing since the last `lmc next`.
 - Never answer a question for the human, and never pass `answers` to AskUserQuestion.
-- Never rephrase a command a hook denied.
-- Run `.checkpoint/lmc` bare: no `cd`, no `$(...)`.
+- When a hook denies a command, do what its message says; never look for another way to the same effect.
+- Run `.checkpoint/lmc` bare: no `cd`, no `$(...)`, no redirect into a file.

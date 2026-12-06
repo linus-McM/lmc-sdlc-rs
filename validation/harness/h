@@ -1,0 +1,621 @@
+#!/usr/bin/env python3
+"""h: test harness for live lmc-sdlc runs. See `h help`."""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+H = Path(__file__).resolve().parent
+CFG = json.loads((H / "config.json").read_text())
+RUNS = Path(CFG["runs"])
+PLUGIN = CFG["plugin"]
+CLI = CFG["cli"]
+
+HELP = """h — live test harness for the lmc-sdlc plugin (plugin under test: %s)
+
+A run is a throwaway project plus the nested REAL Claude Code session that works in it.
+The nested session loads only the plugin under test; its hooks, slash commands and agents are real.
+AskUserQuestion is real too: the nested session calls the tool, the harness holds the call open,
+and `h answer` delivers the human's answer through Claude Code's permission channel, exactly as
+the interactive pop-up does. Claude Code then fires the PostToolUse hook itself.
+
+  h new <run>                      create <runs>/<run>/proj (git repo, one empty commit); prints the path
+  h turn <run> <text...>           send one human message to the session (first call starts it), then wait
+  h turn <run> --file <path>       same, message read from a file
+  h turn <run> --fresh <text...>   same, but in a brand-new session (the human closed Claude Code and reopened it)
+  h wait <run> [seconds]           wait (default 500 s) for the turn to end or a question to appear
+  h answer <run> <a1> [<a2> ...]   answer the open AskUserQuestion: one answer per question, in order.
+                                   An option label picks it; any other text is the human typing their own answer.
+  h commit <run> <message>         git add -A && git commit in the project (the human committing)
+  h git <run> <args...>            any git command in the project, e.g. `h git r1 log --oneline`, `h git r1 diff HEAD~1`
+  h kill <run>                     kill the running turn (the human pressed Ctrl-C / closed the terminal)
+  h status <run>                   lmc state, ledger tail, git status
+  h transcript <run> [turn]        condensed transcript of one turn (default: latest), subagents included
+  h digest <run> [turn]            SHORT account of every turn (commands, lmc verdicts, agents, hooks, questions,
+                                   answers, final messages). Read this first; grep the full transcript for detail.
+  h payloads <run>                 the raw AskUserQuestion hook events Claude Code sent
+  h cost <run>                     USD spent by the `h turn` sessions so far (the `h tui` leg is not counted)
+  h tui <run> start|screen|keys <keys...>|stop
+                                   the same session in the real interactive terminal UI (tmux), to answer
+                                   a question in the real pop-up. See `h tui <run> help`.
+
+wait/turn/answer end with one line:  STATE: QUESTION | TURN_DONE | RUNNING | TURN_DIED
+""" % PLUGIN
+
+
+def rd(run):
+    d = RUNS / run
+    if not d.is_dir():
+        sys.exit(f"no run {run}; `h new {run}` first")
+    return d
+
+
+def cur_turn(d):
+    ns = [int(p.stem.split("-")[1]) for p in (d / "turns").glob("turn-*.jsonl")]
+    return max(ns) if ns else 0
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    # A zombie (exited, not yet reaped by its parent) still answers kill -0; it is not running.
+    try:
+        st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        return not st.startswith("Z")
+    except Exception:
+        return True
+
+
+def driver_pid(d):
+    p = d / "driver.pid"
+    if p.exists():
+        pid = int(p.read_text())
+        if alive(pid):
+            return pid
+    return None
+
+
+def open_question(d):
+    for q in sorted((d / "ask").glob("q-*.json"), key=lambda p: int(p.stem.split("-")[1])):
+        n = q.stem.split("-")[1]
+        if not (d / "ask" / f"a-{n}.json").exists():
+            return json.loads(q.read_text())
+    return None
+
+
+def read_json(p, default=None):
+    try:
+        return json.loads(Path(p).read_text())
+    except Exception:
+        return default
+
+
+def lmc_summary(d):
+    proj = d / "proj"
+    st = read_json(proj / ".checkpoint/state.json")
+    if st is None:
+        return "lmc: no .checkpoint/state.json"
+    tasks = {k: v.get("status") + (f"(returns {v['returns']})" if v.get("returns") else "") for k, v in st.get("tasks", {}).items()}
+    out = [
+        "lmc state: phase=%s stage=%s held=%s handoff=%s abandoned=%s pending=%s signoffs=%s"
+        % (st.get("phase"), st.get("stage"), st.get("held"), st.get("handoff"), st.get("abandoned"),
+           json.dumps(st.get("pending")), st.get("signoffs")),
+        "tasks: " + json.dumps(tasks),
+    ]
+    led = proj / ".checkpoint/log.jsonl"
+    if led.exists():
+        rows = led.read_text().splitlines()
+        out.append(f"ledger: {len(rows)} rows; last 6 (clipped; the full ledger is proj/.checkpoint/log.jsonl):")
+        for r in rows[-6:]:
+            out.append("  " + r[:240])
+    return "\n".join(out)
+
+
+def cmd_new(a):
+    d = RUNS / a[0]
+    if d.exists():
+        sys.exit(f"run {a[0]} exists")
+    for s in ("proj", "turns", "ask"):
+        (d / s).mkdir(parents=True)
+    git = ["git", "-C", str(d / "proj")]
+    subprocess.run(git + ["init", "-q", "-b", "main"], check=True)
+    subprocess.run(git + ["-c", "user.name=Test Human", "-c", "user.email=human@example.invalid",
+                          "commit", "-q", "--allow-empty", "-m", "start"], check=True)
+    subprocess.run(git + ["config", "user.name", "Test Human"], check=True)
+    subprocess.run(git + ["config", "user.email", "human@example.invalid"], check=True)
+    print(f"run dir:  {d}\nproject:  {d / 'proj'}\nWrite the spec and any seed files into the project, commit them, then `h turn {a[0]} ...`.")
+
+
+def clean_env(d):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE") or k == "CLAUDE_CONFIG_DIR"}
+    for k in ("LMC_ROOT", "TMUX", "TMUX_PANE"):
+        env.pop(k, None)
+    env["PATH"] = f"{H / 'bin'}:{env['PATH']}"  # bin/open is a stub: it logs instead of opening an app
+    env["LMC_T_RUN"] = str(d)
+    env["LMC_T_PLUGIN"] = PLUGIN
+    env["LMC_T_CLI"] = CLI
+    return env
+
+
+def session_id(d):
+    p = d / "session_id"
+    return p.read_text().strip() if p.exists() else ""
+
+
+def cmd_turn(a):
+    d = rd(a[0])
+    rest = a[1:]
+    fresh = False
+    if rest and rest[0] == "--fresh":
+        fresh, rest = True, rest[1:]
+    if rest and rest[0] == "--file":
+        text = Path(rest[1]).read_text()
+    else:
+        text = " ".join(rest)
+    if not text.strip():
+        sys.exit("empty message")
+    if driver_pid(d):
+        sys.exit("a turn is still running; `h wait` or `h kill` first")
+    if tui_alive(d):
+        sys.exit("the TUI is open on this run; `h tui <run> stop` first")
+    n = cur_turn(d) + 1
+    pf = d / "turns" / f"turn-{n}.prompt.txt"
+    pf.write_text(text)
+    resume = "" if fresh else session_id(d)
+    (d / "turns" / f"turn-{n}.jsonl").write_text("")
+    err = (d / "turns" / f"turn-{n}.stderr").open("w")
+    p = subprocess.Popen(
+        [str(H / "venv/bin/python"), str(H / "driver.py"), str(d), str(n), str(pf), resume],
+        cwd=str(d / "proj"), env=clean_env(d), stdin=subprocess.DEVNULL, stdout=err, stderr=err,
+        start_new_session=True,
+    )
+    (d / "driver.pid").write_text(str(p.pid))
+    print(f"turn {n} started ({'fresh session' if not resume else 'resuming ' + resume})")
+    wait(d, 500)
+
+
+def finish_turn(d, n):
+    r = read_json(d / "turns" / f"turn-{n}.result.json", {})
+    if r.get("session_id"):
+        (d / "session_id").write_text(r["session_id"])
+    return r
+
+
+def progress(d, n, k=6):
+    out = []
+    try:
+        lines = (d / "turns" / f"turn-{n}.jsonl").read_text().splitlines()
+    except FileNotFoundError:
+        return ""
+    for l in lines:
+        m = json.loads(l)
+        if m.get("_type") == "AssistantMessage":
+            for b in m.get("content", []):
+                if "name" in b and "input" in b:
+                    out.append(f"  tool {b['name']}: {json.dumps(b['input'])[:160]}")
+    return "\n".join(out[-k:])
+
+
+def wait(d, secs):
+    n = cur_turn(d)
+    t0 = time.time()
+    while True:
+        q = open_question(d)
+        if q:
+            print(f"The session called AskUserQuestion (question #{q['n']}). Answer with `h answer {d.name} ...`, one answer per question, in order:")
+            print(json.dumps(q["questions"], indent=1))
+            if q.get("prefilled_answers"):
+                print("NOTE: the call arrived with answers pre-filled:", json.dumps(q["prefilled_answers"]))
+            print("STATE: QUESTION")
+            return
+        res = d / "turns" / f"turn-{n}.result.json"
+        if res.exists():
+            for _ in range(5):
+                if not driver_pid(d):
+                    break
+                time.sleep(1)
+            pid = driver_pid(d)
+            if pid:  # the turn has its result; a lingering CLI is not part of it
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                except OSError:
+                    pass
+            r = finish_turn(d, n)
+            print(f"turn {n} ended: subtype={r.get('subtype')} is_error={r.get('is_error')} num_turns={r.get('num_turns')} cost_usd={r.get('total_cost_usd')} session={r.get('session_id')}")
+            if r.get("harness_error"):
+                print("HARNESS ERROR:", r["harness_error"])
+                print((d / "turns" / f"turn-{n}.stderr").read_text()[-1500:])
+            if r.get("permission_denials"):
+                print("permission denials:", json.dumps(r["permission_denials"])[:1500])
+            print("--- final message of the session (what the human sees) ---")
+            print(r.get("result") or "(none)")
+            print("--- end ---")
+            print(lmc_summary(d))
+            print("STATE: TURN_DONE")
+            return
+        if not driver_pid(d) and n and not res.exists():
+            time.sleep(2)
+            if not res.exists():
+                print(f"turn {n}: the driver exited without a result")
+                print((d / "turns" / f"turn-{n}.stderr").read_text()[-2000:])
+                print("STATE: TURN_DIED")
+                return
+        if time.time() - t0 > secs:
+            el = time.time() - (d / "turns" / f"turn-{n}.prompt.txt").stat().st_mtime
+            print(f"turn {n} still running after {int(el)} s. Latest tool calls:")
+            print(progress(d, n))
+            print(lmc_summary(d))
+            print("STATE: RUNNING")
+            return
+        time.sleep(2)
+
+
+def cmd_wait(a):
+    wait(rd(a[0]), int(a[1]) if len(a) > 1 else 500)
+
+
+def cmd_answer(a):
+    d = rd(a[0])
+    q = open_question(d)
+    if not q:
+        sys.exit("no open question")
+    qs = q["questions"]
+    if len(a) - 1 != len(qs):
+        sys.exit(f"{len(qs)} question(s) are open; give exactly {len(qs)} answer(s), in order")
+    answers = {x["question"]: ans for x, ans in zip(qs, a[1:])}
+    (d / "ask" / f"a-{q['n']}.json").write_text(json.dumps({"answers": answers, "answered_at": time.time()}, indent=1))
+    print(f"answered question #{q['n']}: {json.dumps(answers)}")
+    time.sleep(2)
+    wait(d, 500)
+
+
+def cmd_kill(a):
+    d = rd(a[0])
+    pid = driver_pid(d)
+    if not pid:
+        print("no turn running")
+        return
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+        time.sleep(3)
+        if alive(pid):
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except OSError:
+        pass  # already gone
+    n = cur_turn(d)
+    # Keep the session id so a later turn can resume it, as a human reopening the session would.
+    sid = None
+    for l in (d / "turns" / f"turn-{n}.jsonl").read_text().splitlines():
+        m = json.loads(l)
+        sid = m.get("session_id") or (m.get("data") or {}).get("session_id") or sid
+    if sid:
+        (d / "session_id").write_text(sid)
+    r = d / "turns" / f"turn-{n}.result.json"
+    if not r.exists():
+        r.write_text(json.dumps({"killed": True, "session_id": sid}))
+    # an unanswered question dies with the turn
+    q = open_question(d)
+    if q:
+        (d / "ask" / f"a-{q['n']}.json").write_text(json.dumps({"answers": None, "killed": True}))
+    print(f"killed turn {n}; session {sid}")
+    print(lmc_summary(d))
+
+
+def cmd_status(a):
+    d = rd(a[0])
+    print(lmc_summary(d))
+    print("turn running:", bool(driver_pid(d)), "| turns so far:", cur_turn(d), "| session:", session_id(d) or "-")
+    print(subprocess.run(["git", "-C", str(d / "proj"), "status", "--short"], capture_output=True, text=True).stdout[:3000])
+    ol = d / "open.log"
+    if ol.exists():
+        print("open (stubbed) was called with:\n" + ol.read_text()[-800:])
+
+
+def short(v, n):
+    s = v if isinstance(v, str) else json.dumps(v, default=str)
+    return s if len(s) <= n else s[:n] + f" …[+{len(s) - n} chars]"
+
+
+def cmd_transcript(a):
+    d = rd(a[0])
+    n = int(a[1]) if len(a) > 1 else cur_turn(d)
+    lim = int(a[2]) if len(a) > 2 else 1500
+    for l in (d / "turns" / f"turn-{n}.jsonl").read_text().splitlines():
+        m = json.loads(l)
+        t = m.get("_type")
+        sub = " [subagent]" if m.get("parent_tool_use_id") else ""
+        if t == "HarnessTurnStart":
+            print(f"=== turn {n} | resume={m.get('resume')} ===\nHUMAN: {m.get('prompt')}")
+        elif t == "AssistantMessage":
+            for b in m.get("content", []):
+                if "text" in b and b.get("text"):
+                    print(f"ASSISTANT{sub}: {short(b['text'], lim * 2)}")
+                elif "name" in b and "input" in b:
+                    print(f"TOOL_USE{sub} {b['name']}: {short(b['input'], lim)}")
+        elif t == "UserMessage":
+            c = m.get("content")
+            if isinstance(c, str):
+                print(f"USER{sub}: {short(c, lim)}")
+            else:
+                for b in c or []:
+                    if "tool_use_id" in b:
+                        print(f"TOOL_RESULT{sub}{' ERROR' if b.get('is_error') else ''}: {short(b.get('content'), lim)}")
+                    elif b.get("text"):
+                        print(f"USER{sub}: {short(b['text'], lim)}")
+        elif t in ("HookEventMessage", "SystemMessage"):
+            s = json.dumps(m, default=str)
+            if "lmc" in s and ("hook_response" in s or t == "HookEventMessage"):
+                data = m.get("data") or m
+                name = data.get("hook_name") or data.get("hook_event") or m.get("subtype")
+                body = {k: data.get(k) for k in ("stdout", "stderr", "exit_code", "outcome", "output") if data.get(k) not in (None, "")}
+                if body.get("stdout") or body.get("stderr") or body.get("exit_code"):
+                    print(f"HOOK {name}: {short(body, lim)}")
+        elif t in ("HarnessQuestion", "HarnessAnswer", "HarnessError", "HarnessPermission"):
+            if t == "HarnessPermission":
+                print(f"PERMISSION_PROMPT(auto-allowed by harness) {m.get('tool')}: {short(m.get('input'), 200)}")
+            else:
+                print(f"{t}: {short({k: v for k, v in m.items() if k != '_type'}, lim * 2)}")
+        elif t == "ResultMessage":
+            print(f"RESULT: subtype={m.get('subtype')} is_error={m.get('is_error')} turns={m.get('num_turns')} cost={m.get('total_cost_usd')}\n{m.get('result')}")
+        elif t == "Stderr":
+            print(f"STDERR: {short(m.get('text'), 400)}")
+
+
+def cmd_payloads(a):
+    d = rd(a[0])
+    ps = sorted((d / "ask").glob("payload-*"), key=lambda p: p.stat().st_mtime)
+    if not ps:
+        print("no AskUserQuestion hook events captured")
+    for p in ps:
+        print(f"--- {p.name}")
+        print(p.read_text()[:6000])
+
+
+def cmd_cost(a):
+    """USD spent by `h turn` sessions. total_cost_usd is cumulative per session, so take the
+    largest value per session and add the sessions up. The `h tui` leg is not counted."""
+    d = rd(a[0])
+    per = {}
+    for r in (d / "turns").glob("turn-*.result.json"):
+        j = read_json(r, {}) or {}
+        sid = j.get("session_id") or r.name
+        per[sid] = max(per.get(sid, 0.0), j.get("total_cost_usd") or 0.0)
+    print(f"{sum(per.values()):.2f}")
+
+
+def clip(v, n):
+    s = v if isinstance(v, str) else json.dumps(v, default=str)
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[:n] + "…"
+
+
+def cmd_digest(a):
+    """A short account of every turn: what the human sent, what the coordinator ran, what lmc
+    answered, which agents ran, what hooks said, what was asked and answered. For detail, grep
+    the full transcript (`h transcript <run> N > file`)."""
+    d = rd(a[0])
+    only = int(a[1]) if len(a) > 1 else None
+    for n in range(1, cur_turn(d) + 1):
+        if only and n != only:
+            continue
+        f = d / "turns" / f"turn-{n}.jsonl"
+        if not f.exists():
+            continue
+        uses = {}
+        sub = {}
+        for l in f.read_text().splitlines():
+            m = json.loads(l)
+            t = m.get("_type")
+            par = m.get("parent_tool_use_id")
+            if t == "HarnessTurnStart":
+                print(f"\n=== turn {n} ({'fresh session' if not m.get('resume') else 'resumed'}) HUMAN: {clip(m.get('prompt'), 300)}")
+            elif t == "AssistantMessage":
+                for b in m.get("content", []):
+                    if "name" in b and "input" in b:
+                        inp = b["input"] if isinstance(b["input"], dict) else {}
+                        uses[b.get("id")] = (b["name"], inp, bool(par))
+                        if par:
+                            c = sub.setdefault(par, {})
+                            c[b["name"]] = c.get(b["name"], 0) + 1
+                            if ".checkpoint/lmc" in inp.get("command", ""):
+                                print(f"    [subagent] Bash: {clip(inp['command'], 160)}")
+                        elif b["name"] in ("Agent", "Task"):
+                            print(f"  AGENT {inp.get('subagent_type')}: {clip(inp.get('description'), 80)} | prompt {len(inp.get('prompt') or '')} chars")
+                        elif b["name"] == "AskUserQuestion":
+                            pass
+                        else:
+                            print(f"  {b['name']}: {clip(inp.get('command') if 'command' in inp else inp, 170)}")
+                    elif b.get("text") and not par:
+                        print(f"  SAYS: {clip(b['text'], 320)}")
+            elif t == "UserMessage" and isinstance(m.get("content"), list):
+                for b in m["content"]:
+                    if "tool_use_id" not in b:
+                        continue
+                    name, inp, is_sub = uses.get(b["tool_use_id"], ("?", {}, bool(par)))
+                    txt = b.get("content")
+                    if isinstance(txt, list):
+                        txt = " ".join(x.get("text", "") for x in txt if isinstance(x, dict))
+                    txt = txt or ""
+                    cmd = inp.get("command", "")
+                    if name in ("Agent", "Task") and not is_sub:
+                        print(f"    -> reply {len(txt)} chars; subagent tools {json.dumps(sub.get(b['tool_use_id'], {}))}; ends: {clip(txt[-260:], 260)}")
+                    elif ".checkpoint/lmc" in cmd or "scripts/lmc" in cmd:
+                        v = None
+                        for line in reversed(txt.splitlines()):
+                            i = line.find('{"')
+                            if i >= 0:
+                                try:
+                                    v = json.loads(line[i:])
+                                    break
+                                except Exception:
+                                    pass
+                        who = "    [subagent] " if is_sub else "    "
+                        if isinstance(v, dict):
+                            kinds = [str(x.get("kind")) + (":" + str(x.get("agent")) if x.get("agent") else "") for x in v.get("actions", []) if isinstance(x, dict)]
+                            extra = {k: v[k] for k in ("ok", "phase", "reason") if k in v}
+                            print(f"{who}-> lmc {json.dumps(extra)[:300]} actions={kinds}")
+                        else:
+                            print(f"{who}-> {clip(txt, 200)}")
+                    elif b.get("is_error"):
+                        print(f"    -> ERROR {clip(txt, 240)}")
+            elif t in ("HookEventMessage", "SystemMessage"):
+                sj = json.dumps(m, default=str)
+                if "lmc-sdlc" in sj:
+                    data = m.get("data") or m
+                    body = data.get("stdout") or data.get("output") or data.get("stderr") or ""
+                    if "lmc-sdlc" in str(body):
+                        print(f"  HOOK {data.get('hook_name') or data.get('hook_event')}{' [subagent]' if par else ''}: {clip(body, 300)}")
+            elif t == "HarnessQuestion":
+                for q in m.get("questions", []):
+                    print(f"  QUESTION #{m.get('n')} [{q.get('header')}] {clip(q.get('question'), 260)} | options: {[o.get('label') for o in q.get('options', [])]}")
+            elif t == "HarnessAnswer":
+                print(f"  HUMAN ANSWERED #{m.get('n')}: {clip(list((m.get('answers') or {}).values()), 300)}")
+            elif t == "HarnessPermission":
+                print(f"  PERMISSION PROMPT (auto-allowed): {m.get('tool')} {clip(m.get('input'), 120)}")
+            elif t == "ResultMessage":
+                print(f"  END: is_error={m.get('is_error')} api_turns={m.get('num_turns')} session_cost_so_far={m.get('total_cost_usd')}\n  FINAL MESSAGE: {clip(m.get('result'), 900)}")
+            elif t == "HarnessError":
+                print(f"  HARNESS ERROR: {clip(m.get('error'), 300)}")
+        r = read_json(d / "turns" / f"turn-{n}.result.json", {}) or {}
+        if r.get("killed"):
+            print("  (turn killed by the human)")
+    tl = d / "tui.log"
+    if tl.exists():
+        print("\n=== real-terminal (h tui) legs: keys sent by the human ===\n" + tl.read_text()[-3000:])
+
+
+# ---------------------------------------------------------------- the real interactive UI, in tmux
+
+def tmux(*args, check=False):
+    return subprocess.run(["tmux", "-L", "lmc-harness", *args], capture_output=True, text=True, check=check)
+
+
+def tname(d):
+    return "lmc-" + d.name.replace(".", "-")
+
+
+def screen_text(s, n=30):
+    """The last n non-empty lines of the terminal, clipped: enough to read a pop-up, cheap to read."""
+    lines = [l[:180] for l in tmux("capture-pane", "-p", "-t", s).stdout.splitlines() if l.strip()]
+    return "\n".join(lines[-n:])
+
+
+def tui_alive(d):
+    return tmux("has-session", "-t", tname(d)).returncode == 0
+
+
+TUI_HELP = """h tui <run> start            open the run's session in the real interactive Claude Code UI (resumes it; a
+                             brand-new session if the run has none). Do not run `h turn` while it is open.
+h tui <run> screen           print what the terminal shows now
+h tui <run> keys <k...>      send keys, tmux names: Enter Up Down Escape Tab Space C-c ... Anything else is typed as text.
+                             e.g.  h tui r1 keys '/lmc-sdlc:plan docs/spec.md' Enter
+                                   h tui r1 keys Down Enter          (move in a pop-up and choose)
+h tui <run> stop             close the UI (the session can be resumed by `h turn` or `h tui start`)
+First start in a new project shows a folder-trust dialog: `keys Down Enter` accepts it. A "Teach auto mode"
+dialog may appear once: `keys Down Enter` (Not now). Greyed text in the input box is a suggestion, not typed text.
+After keys, wait a few seconds and read `screen` again (it prints the last 30 lines). The AskUserQuestion pop-up lists the options and a
+'Type something' / other entry for the human's own words. Hook events are captured as in `h turn`
+(`h payloads`), and lmc state shows in `h status`."""
+
+
+def cmd_tui(a):
+    d = rd(a[0])
+    op = a[1] if len(a) > 1 else "help"
+    s = tname(d)
+    if op == "start":
+        if driver_pid(d):
+            sys.exit("a turn is running; wait or kill it first")
+        if tui_alive(d):
+            sys.exit("already open")
+        ask = d / "ask"
+        hook = lambda ev: {"matcher": "AskUserQuestion", "hooks": [{"type": "command", "timeout": 10,
+                           "command": f'cat > "$(mktemp "{ask}/payload-tui-{ev}-XXXXXX")"'}]}
+        settings = {"enabledPlugins": {"lmc-sdlc@lmc-sdlc-rs": False, "caveman@caveman": False, "floorplan@floorplan": False,
+                                       "ui-ux-pro-max@ui-ux-pro-max-skill": False, "cc-plugin-you-should-know@builtin": False},
+                    "hooks": {"PreToolUse": [hook("pre")], "PostToolUse": [hook("post")]}}
+        sf = d / "tui-settings.json"
+        sf.write_text(json.dumps(settings))
+        cmd = [CLI, "--plugin-dir", PLUGIN, "--settings", str(sf), "--strict-mcp-config",
+               "--allowedTools", "Bash,Edit,Write,Read,Glob,Grep,Agent,Skill,NotebookEdit,TodoWrite"]
+        sid = session_id(d)
+        if sid and "--fresh" not in a:
+            cmd += ["--resume", sid]
+        env = clean_env(d)
+        envargs = []
+        for k in ("PATH", "LMC_T_RUN", "LMC_T_PLUGIN", "LMC_T_CLI"):
+            envargs += ["-e", f"{k}={env[k]}"]
+        # tmux server inherits this process's environment: start it clean.
+        subprocess.run(["tmux", "-L", "lmc-harness", "new-session", "-d", "-s", s, "-x", "200", "-y", "50",
+                        "-c", str(d / "proj"), *envargs, *cmd], env=env, check=True)
+        time.sleep(6)
+        print(screen_text(s))
+    elif op == "screen":
+        if not tui_alive(d):
+            sys.exit("TUI not running")
+        print(screen_text(s))
+        print("---\n" + lmc_summary(d))
+    elif op == "keys":
+        if not tui_alive(d):
+            sys.exit("TUI not running")
+        with (d / "tui.log").open("a") as tl:
+            tl.write(time.strftime("%H:%M:%S ") + json.dumps(a[2:]) + "\n")
+        special = {"Enter", "Up", "Down", "Left", "Right", "Escape", "Tab", "Space", "BSpace", "BTab"}
+        for k in a[2:]:
+            if k in special or (len(k) == 3 and k[:2] in ("C-", "M-")):
+                tmux("send-keys", "-t", s, k)
+            else:
+                tmux("send-keys", "-t", s, "-l", k)
+            time.sleep(0.4)
+        time.sleep(2)
+        print(screen_text(s))
+    elif op == "stop":
+        if tui_alive(d):
+            # remember the session id the UI used, so `h turn` resumes the same conversation
+            tmux("send-keys", "-t", s, "C-c")
+            time.sleep(0.5)
+            tmux("send-keys", "-t", s, "C-c")
+            time.sleep(2)
+            out = tmux("capture-pane", "-p", "-S", "-200", "-t", s).stdout if tui_alive(d) else ""
+            tmux("kill-session", "-t", s)
+            print(out[-600:])
+        proj = d / "proj"
+        slug = str(proj.resolve()).replace("/", "-").replace(".", "-")
+        pd = Path.home() / ".claude/projects" / slug
+        if pd.is_dir():
+            js = sorted(pd.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)
+            if js:
+                (d / "session_id").write_text(js[-1].stem)
+                print("session:", js[-1].stem)
+        print("closed")
+    else:
+        print(TUI_HELP)
+
+
+def cmd_commit(a):
+    d = rd(a[0])
+    git = ["git", "-C", str(d / "proj")]
+    subprocess.run(git + ["add", "-A"], check=True)
+    r = subprocess.run(git + ["commit", "-q", "-m", " ".join(a[1:]) or "human commit"], capture_output=True, text=True)
+    print((r.stdout + r.stderr).strip() or "committed")
+
+
+def cmd_git(a):
+    d = rd(a[0])
+    r = subprocess.run(["git", "-C", str(d / "proj"), *a[1:]], capture_output=True, text=True)
+    print((r.stdout + r.stderr).rstrip()[:20000])
+
+
+CMDS = {"digest": cmd_digest, "commit": cmd_commit, "git": cmd_git, "new": cmd_new, "turn": cmd_turn, "wait": cmd_wait, "answer": cmd_answer, "kill": cmd_kill,
+        "status": cmd_status, "transcript": cmd_transcript, "payloads": cmd_payloads, "cost": cmd_cost,
+        "tui": cmd_tui}
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3 or sys.argv[1] not in CMDS:
+        print(HELP)
+        sys.exit(0 if len(sys.argv) > 1 and sys.argv[1] == "help" else 2)
+    CMDS[sys.argv[1]](sys.argv[2:])

@@ -5,19 +5,30 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" --version >/dev/null",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" --version </dev/null >/dev/null || exit; \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook session-start >/dev/null 2>&1 || true",
             "timeout": 600
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -x \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" ] && exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" hook prompt; exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook prompt",
+            "timeout": 10
           }
         ]
       }
     ],
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|AskUserQuestion",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|AskUserQuestion|mcp__.*",
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook pre-tool",
+            "command": "[ -x \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" ] && exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" hook pre-tool; exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook pre-tool",
             "timeout": 10,
             "onFailure": "block"
           }
@@ -30,7 +41,18 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook post-edit",
+            "command": "[ -x \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" ] && exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" hook post-edit; exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook post-edit",
+            "timeout": 10,
+            "onFailure": "block"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -x \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" ] && exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" hook post-bash; exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook post-bash",
             "timeout": 10,
             "onFailure": "block"
           }
@@ -41,7 +63,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook post-ask",
+            "command": "[ -x \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" ] && exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" hook post-ask; exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook post-ask",
             "timeout": 10,
             "onFailure": "block"
           }
@@ -53,7 +75,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook subagent-stop",
+            "command": "[ -x \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" ] && exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" hook subagent-stop; exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook subagent-stop",
             "timeout": 30
           }
         ]
@@ -64,7 +86,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook stop",
+            "command": "[ -x \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" ] && exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" hook stop; exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook stop",
             "timeout": 30
           }
         ]

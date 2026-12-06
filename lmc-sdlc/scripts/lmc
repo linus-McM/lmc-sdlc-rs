@@ -1,17 +1,31 @@
 #!/bin/sh
 # lmc launcher. Builds the Rust binary (scripts/lmc-bin) on first use and whenever the cli/
 # sources are newer, then runs it. Build output goes to stderr: hooks read only stdout.
+# Hook fast path, before anything that forks: run the binary next to this script. A $0 without a
+# slash (`sh lmc` inside scripts/) skips it and takes the path below.
+case "$1:$0" in hook:*/*) b="${0%/*}/lmc-bin"; [ -x "$b" ] && exec "$b" "$@" ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 bin="$here/lmc-bin"
 cli="$here/../cli"
 stale() {
   [ ! -x "$bin" ] || [ -n "$(find "$cli/src" "$cli/Cargo.toml" "$cli/Cargo.lock" -newer "$bin" 2>/dev/null | head -n 1)" ]
 }
-# A hook never builds: its timeout (10 s) is shorter than a release build, and a hook killed
-# mid-build would leave the lock behind and block every later tool call. Hooks run the binary
-# that exists; the SessionStart hook and `.checkpoint/lmc` calls rebuild it.
-if [ "$1" = hook ] && [ -x "$bin" ]; then
-  exec "$bin" "$@"
+# A gate hook never builds: its timeout (10 s) is shorter than a release build, and a hook killed
+# mid-build would leave the lock behind and block every later tool call. Gate hooks run the
+# binary that exists; the SessionStart hook (`--version`, not `hook`) builds a missing or stale
+# one, and `.checkpoint/lmc` calls rebuild a stale one. With no binary, a project without an
+# active feature (no state.json, or phase done, which an abandoned feature also has) has nothing
+# to guard; with one, PreToolUse fails closed (exit 2), so only a new session can rebuild. Every
+# other hook exits 0 silently: PreToolUse already said it once and stops every tool call, and a
+# blocked Stop would loop.
+if [ "$1" = hook ]; then
+  [ -x "$bin" ] && exec "$bin" "$@"
+  st="${LMC_ROOT:-${CLAUDE_PROJECT_DIR:-$PWD}}/.checkpoint/state.json"
+  [ -f "$st" ] || exit 0
+  grep -q '"phase": *"done"' "$st" && exit 0
+  [ "$2" = pre-tool ] || exit 0
+  echo "lmc-sdlc: lmc is not built, so its gates cannot run; a new Claude Code session builds it." >&2
+  exit 2
 fi
 if [ -d "$cli" ] && stale; then
   if command -v cargo >/dev/null 2>&1; then

@@ -8,14 +8,40 @@ use crate::ctx::*;
 use crate::decide;
 use crate::diagram;
 use crate::plan::{self, Plan, Question};
+use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
 pub const PRE_APPROVAL: [&str; 3] = ["planning", "questions", "ready"];
-const CLI: &str = ".checkpoint/lmc";
-const QUESTIONS_INTRO: &str = "These are all of the unanswered questions or ambiguous parts of the plan that need to be resolved before progressing.";
+pub const CLI: &str = ".checkpoint/lmc";
+const SLUG_MAX: usize = 24;
+/// Spec file names that say nothing about the feature; the slug then comes from the spec's heading.
+const GENERIC_STEMS: [&str; 9] = [
+    "spec",
+    "specification",
+    "feature",
+    "readme",
+    "index",
+    "plan",
+    "design",
+    "requirements",
+    "prd",
+];
+/// AskUserQuestion takes at most this many questions in one call.
+const ASK_MAX: usize = 4;
+/// The longest final message of a planner or a worker, in characters. The coordinator keeps every
+/// reply in its context, and the ledger already holds the result.
+pub const PLANNER_REPLY_MAX: usize = 300;
+pub const WORKER_REPLY_MAX: usize = 600;
+/// What a worker is told to aim for: three long sentences pass 600 characters, so the prompt
+/// names a count well under the limit.
+const WORKER_REPLY_AIM: usize = 400;
+/// A reviewer's reply names what passed by id and spells out only what failed and what it found.
+pub const REVIEWER_REPLY_MAX: usize = 2000;
+/// A task check this short is shown whole in the approval question; a longer one is in plan.md.
+const BRIEF_CHECK_MAX: usize = 60;
 
 fn is_pre(st: &State) -> bool {
     PRE_APPROVAL.contains(&st.phase.as_str())
@@ -51,7 +77,104 @@ fn tampered(ctx: &Ctx, st: &State) -> Option<String> {
     if sha_file(&w.join("spec.md")).as_deref() != Some(a.spec.as_str()) {
         bad.push("spec.md");
     }
-    (!bad.is_empty()).then(|| format!("approved {} changed after approval", bad.join(" and ")))
+    if bad.is_empty() {
+        return None;
+    }
+    // The question names what changed in the plan, so the human need not hunt for it.
+    let mut fields = vec![];
+    if bad.contains(&"plan.json") {
+        let now = fs::read_to_string(w.join("plan.json")).ok();
+        let parse = |t: &str| serde_json::from_str::<Value>(t).ok();
+        match (
+            a.plan_text.as_deref().and_then(parse),
+            now.as_deref().and_then(parse),
+        ) {
+            (Some(was), Some(is)) => json_diff(&was, &is, String::new(), &mut fields),
+            (_, None) => fields.push("plan.json is missing or not JSON".to_string()),
+            _ => {}
+        }
+    }
+    let mut r = format!("approved {} changed after approval", bad.join(" and "));
+    if !fields.is_empty() {
+        const MAX: usize = 5;
+        let more = fields.len().saturating_sub(MAX);
+        fields.truncate(MAX);
+        r += &format!(" (changed: {}", fields.join(", "));
+        if more > 0 {
+            r += &format!(" and {more} more");
+        }
+        r.push(')');
+    }
+    Some(r)
+}
+
+/// The paths at which two JSON values differ. A list of objects with an `id` pairs them by id.
+fn json_diff(was: &Value, is: &Value, at: String, out: &mut Vec<String>) {
+    let join = |k: &str| {
+        if at.is_empty() {
+            k.to_string()
+        } else {
+            format!("{at}.{k}")
+        }
+    };
+    match (was, is) {
+        (Value::Object(a), Value::Object(b)) => {
+            let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+            for k in keys {
+                let n = Value::Null;
+                json_diff(a.get(k).unwrap_or(&n), b.get(k).unwrap_or(&n), join(k), out);
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            let id = |v: &Value| v["id"].as_str().map(str::to_string);
+            if a.iter().chain(b).all(|v| id(v).is_some()) {
+                let mut ids: Vec<String> = a.iter().filter_map(id).collect();
+                ids.extend(
+                    b.iter()
+                        .filter_map(id)
+                        .filter(|i| !a.iter().any(|v| id(v).as_ref() == Some(i))),
+                );
+                for i in ids {
+                    let find =
+                        |l: &Vec<Value>| l.iter().find(|v| id(v).as_deref() == Some(&i)).cloned();
+                    match (find(a), find(b)) {
+                        (Some(x), Some(y)) => json_diff(&x, &y, format!("{at} {i}"), out),
+                        (Some(_), None) => out.push(format!("{at} {i} removed")),
+                        (None, _) => out.push(format!("{at} {i} added")),
+                    }
+                }
+            } else if a != b {
+                out.push(at);
+            }
+        }
+        _ if was != is => out.push(at),
+        _ => {}
+    }
+}
+
+/// Put back the approved plan.json and spec.md, as the human chose.
+fn restore_approved(ctx: &Ctx, st: &mut State) {
+    let Some(a) = st.approved.clone() else { return };
+    let w = ctx.work(st);
+    let mut put = vec![];
+    for (file, text) in [("plan.json", &a.plan_text), ("spec.md", &a.spec_text)] {
+        if let Some(t) = text {
+            if fs::write(w.join(file), t).is_ok() {
+                put.push(file);
+            }
+        }
+    }
+    let back = tampered(ctx, st).is_none();
+    if back {
+        st.alarm = None;
+    }
+    ctx.record(
+        &st.slug,
+        "restore",
+        if back { "pass" } else { "fail" },
+        &format!("the human restored the approved {}", put.join(" and ")),
+        json!({"files": put}),
+    );
 }
 
 fn guard_tamper(ctx: &Ctx, st: &State) -> Res<()> {
@@ -65,8 +188,11 @@ fn guard_tamper(ctx: &Ctx, st: &State) -> Res<()> {
 
 // ------------------------------------------------------------------ actions
 
+/// An agent runs in the foreground: the loop goes on only when its result is back. An agent in
+/// the background is still at work when `lmc next` runs again, which would start it a second time.
 fn agent(agent: &str, description: &str, prompt: String) -> Value {
-    json!({"kind": "agent", "agent": format!("lmc-sdlc:{agent}"), "description": description, "prompt": prompt})
+    json!({"kind": "agent", "agent": format!("lmc-sdlc:{agent}"), "description": description, "prompt": prompt,
+           "run_in_background": false})
 }
 
 fn run(command: String, timeout_ms: u64) -> Value {
@@ -79,8 +205,24 @@ fn wait_human(message: String, commands: Vec<String>) -> Value {
 
 /// The plan stage is over: the plan is approved, and /lmc-sdlc:run builds it.
 fn handoff(st: &State) -> Value {
+    let started = st.phase != "building" || st.tasks.values().any(|t| t.status != "pending");
+    let what = if started {
+        "continue the build where it stopped, or say what to change in the plan"
+    } else {
+        "build it until done"
+    };
+    // The feature's one name, and no internal phase name: the human reads this.
     json!({"kind": "handoff", "command": "/lmc-sdlc:run",
-           "message": format!("The plan for {} is approved (phase {}). Run /lmc-sdlc:run to build it until done; it resumes where the build stopped.", st.slug, st.phase)})
+           "message": format!("The plan for {} is approved. Run /lmc-sdlc:run to {what}.", st.title)})
+}
+
+/// `1 task`, `2 tasks`.
+fn n(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
 }
 
 /// The `lmc next` call the coordinator makes after the actions, in the stage it is driving.
@@ -102,29 +244,47 @@ fn verdict(st: &State, actions: Vec<Value>) -> Value {
     v
 }
 
-fn answers_block(st: &State) -> String {
-    if st.answers.is_empty() {
-        return String::new();
-    }
+/// The answers the planner still has to apply. An answer the plan already reflects (`st.applied`)
+/// is not sent again: every byte of a prompt enters the coordinator's context twice. A plan
+/// written from nothing (`all`) gets every answer.
+fn answers_block(st: &State, all: bool) -> String {
     let lines: Vec<String> = st
         .answers
         .iter()
+        .filter(|(k, _)| all || !st.applied.contains(*k))
         .map(|(k, a)| format!("- {k}: {} → {}", a.question, a.text))
         .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let earlier = if all || st.applied.is_empty() {
+        ""
+    } else {
+        "Earlier answers are already in the plan; keep what they decided.\n"
+    };
     format!(
-        "\nThe human's answers (apply every one):\n{}\n",
+        "\nThe human's answers (apply every one):\n{}\n{earlier}",
         lines.join("\n")
     )
 }
 
-fn planner_action(st: &State, mode: &str, errors: &[String], pending: &[Question]) -> Value {
+fn planner_action(
+    ctx: &Ctx,
+    st: &State,
+    mode: &str,
+    errors: &[String],
+    pending: &[Question],
+) -> Value {
     let slug = &st.slug;
+    // The original is named so the planner knows the copy is the same document, not a second one.
+    let origin = ctx.rel(std::path::Path::new(&st.spec));
     let mut p = format!(
-        "Feature `{slug}`. Spec: {WORK}/{slug}/spec.md. Plan file: {WORK}/{slug}/plan.json.\n{}\n",
+        "Feature `{slug}`. Spec: {WORK}/{slug}/spec.md (lmc's copy of {origin}; read the copy only, once). \
+         Plan file: {WORK}/{slug}/plan.json.\n{}\n",
         match mode {
             "write" => "Write plan.json from the spec and the code it touches.",
             "fix" => "plan.json fails validation. Fix every error below and change nothing else.",
-            _ => "Revise plan.json: apply every answer below, then remove the questions and assumptions they settle.",
+            _ => "Revise plan.json with Edit: apply every answer below, then remove the questions and assumptions they settle.",
         }
     );
     if !errors.is_empty() {
@@ -138,21 +298,20 @@ fn planner_action(st: &State, mode: &str, errors: &[String], pending: &[Question
         );
     }
     if !pending.is_empty() {
+        // Ids only: the answers block below carries each question and its answer once.
         p += &format!(
-            "\nAnswered, but the plan still shows the issue:\n{}\n",
+            "\nAnswered, but still in the plan: {}. Apply each answer, then remove the question or assumption.\n",
             pending
                 .iter()
-                .map(|q| format!(
-                    "- {}: {} → {}",
-                    q.id,
-                    q.text,
-                    q.answer.clone().unwrap_or_default()
-                ))
+                .map(|q| q.id.as_str())
                 .collect::<Vec<_>>()
-                .join("\n")
+                .join(", ")
         );
     }
-    p += &answers_block(st);
+    p += &answers_block(st, mode == "write");
+    // The task count only: lmc counts the open points itself (it adds a question per undecided
+    // irreversible action; an assumption is not a question, the approval covers it).
+    p += "\nYour final message is one line, `<n> tasks`, and nothing else.";
     agent("planner", &format!("{mode} plan for {slug}"), p)
 }
 
@@ -184,29 +343,300 @@ fn open_action(ctx: &Ctx, st: &State) -> Value {
            "message": format!("Plan diagram: {path}")})
 }
 
-fn ask_action(open: &[Question]) -> Value {
+/// The plan's open questions, at most `ASK_MAX` at a time. The action carries no `record`: the
+/// PostToolUse hook records each answer (`record_plan_answers`), so no model types one.
+fn ask_action(st: &State, open: &[Question]) -> Value {
     let qs: Vec<Value> = open
         .iter()
-        .take(4)
+        .take(ASK_MAX)
         .map(|q| {
             let options: Vec<Value> = q
                 .options
                 .iter()
-                .map(|o| {
-                    let label: String = o.chars().take(40).collect();
-                    json!({"label": label, "description": o})
-                })
+                .map(|o| json!({"label": o.label, "description": o.description}))
                 .collect();
-            json!({"header": q.id, "question": q.text, "multiSelect": false, "options": options})
+            json!({"header": q.header, "question": q.text, "multiSelect": false, "options": options})
         })
         .collect();
+    // The count runs within the current round: a change the human asked for starts a new one, so
+    // the questions it raises are "1 to 4 of 4", not "8 to 11 of 11". So does a planner revision
+    // for the answers: the points it raises are "1 of 1 after your answers", not "9 of 9" after
+    // "5 to 8 of 8".
+    let answered = answered_questions(st).saturating_sub(st.round_base);
+    let (first, last, total) = (answered + 1, answered + qs.len(), answered + open.len());
+    let mut range = if first == last {
+        format!("Question {first} of {total}")
+    } else {
+        format!("Questions {first} to {last} of {total}")
+    };
+    range += match st.round_after.as_deref() {
+        Some("answers") => " after your answers",
+        Some(_) => " after your change",
+        None if !changes(st).is_empty() => " after your change",
+        None => "",
+    };
     json!({
         "kind": "ask",
-        "intro": QUESTIONS_INTRO,
+        "intro": format!("{range}: open points of the plan that need your answer before it can be approved."),
         "remaining": open.len(),
         "questions": qs,
-        "record": format!("{CLI} answer <header> '<the chosen label, or the human's own words>'"),
     })
+}
+
+/// How many plan questions the human has answered. Changes they asked for (`C<n>`) are answers
+/// too, but not answers to a question. Nor is an assumption confirmed one by one in a state
+/// written before the approval covered the assumptions.
+fn answered_questions(st: &State) -> usize {
+    st.answers
+        .iter()
+        .filter(|(k, a)| !k.starts_with('C') && !a.question.starts_with(OLD_ASSUMPTION))
+        .count()
+}
+
+/// How an assumption question began when each assumption was asked on its own.
+const OLD_ASSUMPTION: &str = "The planner assumed: ";
+
+/// The changes the human asked for before approval, oldest first: (`C<n>`, their words).
+fn changes(st: &State) -> Vec<(&str, &str)> {
+    let mut out: Vec<(usize, &str, &str)> = st
+        .answers
+        .iter()
+        .filter_map(|(k, a)| {
+            let n = k.strip_prefix('C')?.parse().ok()?;
+            Some((n, k.as_str(), a.text.as_str()))
+        })
+        .collect();
+    out.sort();
+    out.into_iter().map(|(_, k, t)| (k, t)).collect()
+}
+
+/// What a task asks for, as one hash: the requirements it cites, each with its text, and the
+/// task's files, order, check, notes and who does it. The title is a label and not part of it.
+fn task_print(plan: &Plan, t: &plan::Task) -> String {
+    let sorted = |v: &[String]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v
+    };
+    // A rule that limits the whole change is no part of it: no task cites it, the final checks
+    // and the FINAL review test it, and a new one does not send every passed task back.
+    let texts: Vec<(&str, &str)> = plan
+        .requirements
+        .iter()
+        .filter(|r| t.req.contains(&r.id))
+        .map(|r| (r.id.as_str(), r.text.as_str()))
+        .collect();
+    sha_str(
+        &json!({"req": sorted(&t.req), "files": sorted(&t.files), "depends_on": sorted(&t.depends_on),
+                "check": t.check, "notes": t.notes, "by": t.by, "texts": texts})
+        .to_string(),
+    )
+}
+
+fn baseline_of(plan: &Plan) -> Baseline {
+    Baseline {
+        reqs: plan
+            .requirements
+            .iter()
+            .map(|r| (r.id.clone(), r.text.clone()))
+            .collect(),
+        tasks: plan
+            .tasks
+            .iter()
+            .map(|t| (t.id.clone(), task_print(plan, t)))
+            .collect(),
+    }
+}
+
+/// The passed tasks a new approval keeps: the plan asks of each exactly what the approved plan
+/// asked, and every task it builds on is kept too. A later task that edits the same files does
+/// not undo a pass, as in any build: `lmc verify` runs every task check again, and the FINAL
+/// review reads the whole change.
+fn kept_tasks(st: &State, plan: &Plan) -> BTreeSet<String> {
+    let mut kept = BTreeSet::new();
+    let Some(base) = &st.baseline else {
+        return kept;
+    };
+    loop {
+        let before = kept.len();
+        for t in &plan.tasks {
+            if !kept.contains(&t.id)
+                && st.tasks.get(&t.id).is_some_and(|s| s.status == "passed")
+                && base.tasks.get(&t.id) == Some(&task_print(plan, t))
+                && t.depends_on.iter().all(|d| kept.contains(d))
+            {
+                kept.insert(t.id.clone());
+            }
+        }
+        if kept.len() == before {
+            return kept;
+        }
+    }
+}
+
+/// Ids in the order a human counts them: `R2` before `R10`.
+fn by_number(mut ids: Vec<&str>) -> Vec<&str> {
+    ids.sort_by_key(|id| {
+        let digits = id.trim_start_matches(|c: char| !c.is_ascii_digit());
+        (digits.parse::<u64>().unwrap_or(u64::MAX), id.to_string())
+    });
+    ids
+}
+
+/// What the plan changes against the one the human approved before they replanned: the
+/// requirements and tasks that went, came or changed, and what happens to the passed tasks. Empty
+/// before the first approval.
+fn replan_note(ctx: &Ctx, st: &State, plan: &Plan) -> String {
+    const REMOVED: usize = 3;
+    let Some(base) = &st.baseline else {
+        return String::new();
+    };
+    let new = baseline_of(plan);
+    /// The keys that went, came and changed their value.
+    type Ids<'a> = Vec<&'a str>;
+    fn diff<'a>(
+        old: &'a BTreeMap<String, String>,
+        now: &'a BTreeMap<String, String>,
+    ) -> (Ids<'a>, Ids<'a>, Ids<'a>) {
+        let ids = |m: &'a BTreeMap<String, String>, keep: &dyn Fn(&String, &String) -> bool| {
+            by_number(
+                m.iter()
+                    .filter(|(k, v)| keep(k, v))
+                    .map(|(k, _)| k.as_str())
+                    .collect(),
+            )
+        };
+        (
+            ids(old, &|k, _| !now.contains_key(k)),
+            ids(now, &|k, _| !old.contains_key(k)),
+            ids(now, &|k, v| old.get(k).is_some_and(|o| o != v)),
+        )
+    }
+    let (r_gone, r_new, r_changed) = diff(&base.reqs, &new.reqs);
+    let (t_gone, t_new, t_changed) = diff(&base.tasks, &new.tasks);
+    let mut parts = vec![];
+    if !r_gone.is_empty() {
+        // A removed requirement is in no plan file any more: its words are said here.
+        let mut said: Vec<String> = r_gone
+            .iter()
+            .take(REMOVED)
+            .map(|id| format!("{id} ('{}')", plain(&base.reqs[*id], 70)))
+            .collect();
+        if r_gone.len() > REMOVED {
+            said.push(format!("{} more", r_gone.len() - REMOVED));
+        }
+        parts.push(format!("removed {}", said.join(", ")));
+    }
+    for (what, ids) in [
+        ("added", &r_new),
+        ("changed", &r_changed),
+        ("removed task", &t_gone),
+        ("new task", &t_new),
+        ("changed task", &t_changed),
+    ] {
+        if !ids.is_empty() {
+            let s = if what.ends_with("task") && ids.len() > 1 {
+                "s"
+            } else {
+                ""
+            };
+            parts.push(format!("{what}{s} {}", id_list(ids)));
+        }
+    }
+    let mut s = if parts.is_empty() {
+        " The plan is as you approved it before.".to_string()
+    } else {
+        format!(
+            " Against the plan you approved before: {}.",
+            parts.join("; ")
+        )
+    };
+    let kept = kept_tasks(st, plan);
+    let passed: Vec<&str> = st
+        .tasks
+        .iter()
+        .filter(|(_, t)| t.status == "passed")
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let stay = by_number(
+        passed
+            .iter()
+            .copied()
+            .filter(|id| kept.contains(*id))
+            .collect(),
+    );
+    let again = by_number(
+        passed
+            .iter()
+            .copied()
+            .filter(|id| !kept.contains(*id) && new.tasks.contains_key(*id))
+            .collect(),
+    );
+    if !stay.is_empty() {
+        let verb = if stay.len() == 1 { "stays" } else { "stay" };
+        s += &format!(" {} {verb} passed.", id_list(&stay));
+    }
+    if !again.is_empty() {
+        // Every task the new plan builds again is named: the human weighs each lost pass.
+        let verb = if again.len() == 1 { "is" } else { "are" };
+        s += &format!(" {} passed before and {verb} built again.", all_ids(&again));
+        // A changed requirement resets every task that cites it, the tasks the change is not
+        // about too: say which, and how the human keeps them passed.
+        let citing = by_number(
+            plan.tasks
+                .iter()
+                .filter(|t| again.contains(&t.id.as_str()))
+                .filter(|t| t.req.iter().any(|r| r_changed.contains(&r.as_str())))
+                .map(|t| t.id.as_str())
+                .collect(),
+        );
+        if !citing.is_empty() {
+            let reqs: Vec<&str> = r_changed
+                .iter()
+                .copied()
+                .filter(|r| {
+                    plan.tasks
+                        .iter()
+                        .any(|t| citing.contains(&t.id.as_str()) && t.req.iter().any(|x| x == r))
+                })
+                .collect();
+            let (verb, it) = if citing.len() == 1 {
+                ("cites", "it")
+            } else {
+                ("cite", "them")
+            };
+            s += &format!(
+                " {} {verb} the changed {}: to keep {it} passed, ask for the change as a new requirement.",
+                all_ids(&citing),
+                all_ids(&reqs)
+            );
+        }
+    }
+    // A task the replan stopped while it ran starts again, whatever the change is about: the
+    // human is told so for each one the plan does not already name as new or changed.
+    let led = ctx.ledger_of(&st.slug);
+    let from = led.iter().rposition(|r| r["gate"] == "replan").unwrap_or(0);
+    let stopped: Vec<&str> = led[from..]
+        .iter()
+        .filter(|r| r["gate"] == "task-reset" && r["why"] == "replan")
+        .filter_map(|r| r["task"].as_str())
+        .filter(|id| new.tasks.contains_key(*id) && !t_changed.contains(id) && !t_new.contains(id))
+        .filter(|id| st.tasks.get(*id).is_some_and(|t| t.status != "passed"))
+        .collect();
+    let mut stopped = by_number(stopped);
+    stopped.dedup();
+    if !stopped.is_empty() {
+        let (was, is) = if stopped.len() == 1 {
+            ("was", "is")
+        } else {
+            ("were", "are")
+        };
+        s += &format!(
+            " {} {was} in progress when you replanned and {is} built again.",
+            all_ids(&stopped)
+        );
+    }
+    s
 }
 
 // ------------------------------------------------------------------ init / settings
@@ -227,14 +657,42 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
         Ok(t) => t,
         Err(_) => return fail(format!("spec not found: {}", spec.display())),
     };
+    let mut decision_seq = 0;
     if ctx.has_state() {
-        let st = ctx.state()?;
-        if st.phase != "done" {
-            return fail(format!(
-                "feature {} is active in phase {}; finish it, or the human runs `lmc abandon`",
-                st.slug, st.phase
-            ));
+        let mut st = ctx.state()?;
+        // The active feature's own spec is no other feature: the plan loop goes on.
+        let same = |a: &str| {
+            let a = PathBuf::from(a);
+            a == spec
+                || fs::canonicalize(&a).is_ok_and(|c| fs::canonicalize(&spec).is_ok_and(|d| c == d))
+        };
+        if st.phase != "done" && same(&st.spec) {
+            return Ok(json!({"ok": true, "slug": st.slug, "resumed": true,
+                "message": format!("{} is the active feature; its plan loop goes on.", st.title)}));
         }
+        if st.phase != "done" {
+            // The human asked for another spec, not for this build: the turn ends at the refusal,
+            // as after a handoff, and the Stop hook does not send it into the active feature.
+            let (doing, with) = if is_pre(&st) {
+                ("being planned", "/lmc-sdlc:plan")
+            } else {
+                ("being built", "/lmc-sdlc:run")
+            };
+            if !is_pre(&st) && !st.handoff {
+                st.handoff = true;
+                ctx.save(&st)?;
+            }
+            return fail_with(
+                format!(
+                    "{} is still {doing}, and one feature is active at a time. Finish it with {with}, or tell \
+                     Claude to abandon it.",
+                    st.title
+                ),
+                json!({"abandon": format!("{CLI} abandon")}),
+            );
+        }
+        // Decision ids go on counting: no question of this feature has the id of an earlier one.
+        decision_seq = st.decision_seq;
     }
     let title = text
         .lines()
@@ -244,23 +702,41 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default()
         });
+    // A short, readable slug: the spec's file name, or its heading when the file name says nothing.
+    let stem = slugify(
+        &spec
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        SLUG_MAX,
+    );
     let slug = args
         .iter()
         .position(|a| a == "--slug")
         .and_then(|i| args.get(i + 1))
-        .map(|s| slugify(s))
-        .unwrap_or_else(|| slugify(&title));
+        .map(|s| slugify(s, 48))
+        .unwrap_or_else(|| {
+            if GENERIC_STEMS.contains(&stem.as_str()) {
+                slugify(&title, SLUG_MAX)
+            } else {
+                stem
+            }
+        });
     let work = ctx.root.join(WORK).join(&slug);
     io("create work dir", fs::create_dir_all(&work))?;
     io("copy spec", fs::write(work.join("spec.md"), &text))?;
-    let st = State {
+    let mut st = State {
         version: 2,
         slug: slug.clone(),
         title: title.clone(),
         phase: "planning".into(),
         spec: spec.display().to_string(),
+        decision_seq,
         ..State::default()
     };
+    // What was uncommitted before this feature began is not its work: the final report names
+    // such a file apart.
+    st.earlier = changed_files(ctx, &st);
     ctx.save(&st)?;
     let exe = io("locate lmc", std::env::current_exe())?;
     // Point the shim at the launcher next to the binary, so it rebuilds after a source change.
@@ -289,7 +765,9 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
             fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)),
         )?;
     }
+    let had_settings = ctx.root.join(".claude").join("settings.json").exists();
     let settings = crate::settings::protect(&ctx.root)?;
+    let excluded = exclude_own_paths(ctx, !had_settings);
     ctx.record(
         &slug,
         "init",
@@ -299,38 +777,110 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
     );
     Ok(
         json!({"ok": true, "slug": slug, "title": title, "spec": format!("{WORK}/{slug}/spec.md"),
-              "cli": CLI, "settings": settings, "after": format!("run `{CLI} next`")}),
+              "cli": CLI, "settings": settings, "git_excluded": excluded,
+              "after": format!("run `{CLI} next --stage plan`")}),
     )
+}
+
+/// lmc's working files are not project files. List them in the clone's `.git/info/exclude`, so
+/// `git status`, and any check built on it, does not count them. Nothing is committed and no
+/// tracked file changes. `.claude/settings.json` is listed only when lmc created it.
+fn exclude_own_paths(ctx: &Ctx, own_settings: bool) -> Vec<String> {
+    let (Some(file), Some(prefix)) = (
+        ctx.git(&["rev-parse", "--git-path", "info/exclude"]),
+        ctx.git(&["rev-parse", "--show-prefix"]),
+    ) else {
+        return vec![]; // not a git repository
+    };
+    let path = ctx.root.join(file.trim());
+    let mut body = fs::read_to_string(&path).unwrap_or_default();
+    let mut own = vec![
+        format!("{GATE}/"),
+        format!("{WORK}/"),
+        ".claude/jobs/".to_string(),
+    ];
+    if own_settings {
+        own.push(".claude/settings.json".into());
+    }
+    let added: Vec<String> = own
+        .iter()
+        .map(|p| format!("/{}{p}", prefix.trim()))
+        .filter(|p| !body.lines().any(|l| l.trim() == p))
+        .collect();
+    if added.is_empty() {
+        return added;
+    }
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body += "# lmc-sdlc working files (added by `lmc init`)\n";
+    for p in &added {
+        body += p;
+        body.push('\n');
+    }
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    match fs::write(&path, body) {
+        Ok(()) => added,
+        Err(_) => vec![],
+    }
+}
+
+/// A short hash of the named files as they are now, so a ledger row identifies the code it
+/// checked even when nothing is committed and every row carries the same HEAD.
+fn files_hash(ctx: &Ctx, files: &[String]) -> String {
+    let mut all = String::new();
+    for f in files {
+        let body = sha_file(&ctx.root.join(f)).unwrap_or_else(|| "absent".into());
+        all += &format!("{f}\0{body}\0");
+    }
+    sha_str(&all)[..12].to_string()
 }
 
 // ------------------------------------------------------------------ next: the state machine
 
 pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
     let mut st = ctx.state()?;
+    // The coordinator takes the result of every agent that has ended.
+    let took = std::mem::take(&mut st.ended);
+    st.ended_n = 0;
+    let prompted = std::mem::take(&mut st.prompted);
+    let stored = st.stage.clone();
     match args {
         [] => {}
         [flag, stage] if flag == "--stage" && (stage == "plan" || stage == "build") => {
             st.stage = Some(stage.clone());
+            if stage == "plan" {
+                st.replanned = false;
+            }
         }
         _ => return fail("usage: lmc next [--stage plan|build]"),
     }
-    if let Some((kind, answer)) = decide::take(ctx, &mut st) {
-        apply(ctx, &mut st, &kind, &answer)?;
-    } else if st.pending.take().is_some() {
-        st.held = true; // asked, but the human dismissed the question
-    }
+    let answered = match decide::take(ctx, &mut st) {
+        Some((kind, answer)) => {
+            apply(ctx, &mut st, &kind, &answer)?;
+            true
+        }
+        None => false,
+    };
     if let Some(why) = ctx.broken_seal() {
+        raise_alarm(ctx, &mut st, "seal", &why);
+        // The question names the edited file or row: the human must see what they accept.
         let a = decide::ask(
-                &mut st,
-                "seal",
-                "Tampering",
-                format!("{why}. Look at .checkpoint/state.json and .checkpoint/log.jsonl before you answer."),
-                ".checkpoint/ was changed outside lmc. Accept it as it is now?",
-                &[
-                    ("Accept it", "Treat the current state and ledger as genuine and continue"),
-                    ("Abandon", "End the feature"),
-                ],
-            );
+            &mut st,
+            "seal",
+            "Tampering",
+            "Look at .checkpoint/state.json and .checkpoint/log.jsonl before you answer.".into(),
+            &format!("{why}. Accept it as it is now?"),
+            &[
+                (
+                    "Accept it",
+                    "Treat the current state and ledger as genuine and continue",
+                ),
+                ("Abandon", "End the feature"),
+            ],
+        );
         let v = verdict(&st, vec![a]);
         ctx.save(&st)?;
         return Ok(v);
@@ -341,15 +891,60 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
             ctx.save(&st)?;
             return Ok(verdict(&st, vec![handoff(&st)]));
         }
+        // The human withdrew the approval in this build: the loop that asked them goes on in the
+        // plan stage, where the pause says how to change the plan. Only once: a later
+        // /lmc-sdlc:run before approval is refused as always.
+        Some("build") if is_pre(&st) && st.replanned => {
+            st.replanned = false;
+            st.stage = Some("plan".into());
+        }
         Some("build") if is_pre(&st) => {
-            ctx.save(&st)?;
+            // A refusal changes nothing: the stage, an open question and the pause flag stay as
+            // they were. Only an answer the human already gave is kept.
+            if answered {
+                st.stage = stored;
+                ctx.save(&st)?;
+            }
             return fail(format!(
-                "the plan for {} is not approved yet (phase {}); finish it with /lmc-sdlc:plan, then run /lmc-sdlc:run",
-                st.slug, st.phase
+                "the plan for {} is not approved yet; finish it with /lmc-sdlc:plan, then run /lmc-sdlc:run",
+                st.title
             ));
         }
         Some("build") => st.handoff = false,
         _ => {}
+    }
+    // The human paused with `lmc pause`. Only a message from them since then ends the pause; a
+    // hand-back that wakes the coordinator starts nothing, and the pause is not announced again.
+    if st.paused && st.phase != "done" {
+        if !prompted {
+            let message = if took {
+                "The result of the agent that finished is recorded."
+            } else {
+                "Nothing new is started."
+            };
+            let mut v = verdict(&st, vec![wait_human(message.into(), vec![next_cmd(&st)])]);
+            v["paused"] = json!(
+                "the human paused: start nothing, do not say again that it is paused, show `message` in one \
+                 line and end your turn"
+            );
+            ctx.save(&st)?;
+            return Ok(v);
+        }
+        st.paused = false;
+    }
+    // An open question the human has not answered yet is neither cancelled nor a pause (only
+    // "Not yet" pauses). The state machine runs again; when it reaches the same kind of question
+    // it keeps the id, so a repeated `lmc next` returns the same ask.
+    st.reask = st.pending.take();
+    if let Some(kind) = st
+        .reask
+        .as_ref()
+        .map(|p| p.kind.clone())
+        .filter(|k| CONFIRM.iter().any(|c| c.0 == k))
+    {
+        let a = confirm_ask(&mut st, &kind);
+        ctx.save(&st)?;
+        return Ok(verdict(&st, vec![a]));
     }
     if st.held && st.phase != "done" {
         let commands = if is_pre(&st) {
@@ -361,14 +956,35 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
                 format!("{CLI} abandon"),
             ]
         };
+        let plan_md = ctx.work(&st).join("plan.md");
+        let message = match (is_pre(&st), plan_md.exists()) {
+            (true, true) => format!(
+                "Paused. The plan is in {}. Say what to change, or say continue.",
+                ctx.rel(&plan_md)
+            ),
+            (true, false) => "Paused. Say what to change, or say continue.".to_string(),
+            // After approval the pause names where the plan is too: the sign-off file once
+            // the sign-off has been asked, plan.md before it.
+            (false, _) => {
+                let signoff = ctx.work(&st).join("signoff.md");
+                let (what, file) = if signoff.exists() {
+                    ("The sign-off summary", signoff)
+                } else {
+                    ("The plan", plan_md)
+                };
+                // A pause lmc made itself says why again, in every session that finds it.
+                let why = st
+                    .hold_reason
+                    .as_deref()
+                    .map_or(String::new(), |r| format!(": {r}"));
+                format!(
+                    "Paused{why}. {what} is in {}. Say continue, replan or abandon.",
+                    ctx.rel(&file)
+                )
+            }
+        };
         ctx.save(&st)?;
-        return Ok(verdict(
-            &st,
-            vec![wait_human(
-                "Paused for you. Tell Claude what to change, or to continue.".into(),
-                commands,
-            )],
-        ));
+        return Ok(verdict(&st, vec![wait_human(message, commands)]));
     }
     let v = if is_pre(&st) {
         next_plan(ctx, &mut st)?
@@ -384,7 +1000,13 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
         Ok(x) => x,
         Err(errs) => {
             let missing = !plan_path(ctx, st).exists();
+            if !missing {
+                // A plan that does not parse is a failed plan-check, like one that does not validate.
+                let text = fs::read_to_string(plan_path(ctx, st)).unwrap_or_default();
+                record_check(ctx, st, &text, &errs, 0, 0);
+            }
             return planner_round(
+                ctx,
                 st,
                 if missing { "write" } else { "fix" },
                 &if missing { vec![] } else { errs },
@@ -396,12 +1018,21 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
     if !errors.is_empty() {
         st.phase = "planning".into();
         record_check(ctx, st, &text, &errors, 0, 0);
-        return planner_round(st, "fix", &errors, &[]);
+        return planner_round(ctx, st, "fix", &errors, &[]);
     }
     if st.revise {
         st.revise = false;
-        return planner_round(st, "revise", &[], &pending);
+        return planner_round(ctx, st, "revise", &[], &pending);
     }
+    // The plan is valid and no change waits: it reflects every answer whose question it no
+    // longer holds. Those answers are not sent to the planner again.
+    let waiting: BTreeSet<&str> = pending.iter().map(|q| q.id.as_str()).collect();
+    st.applied = st
+        .answers
+        .keys()
+        .filter(|k| !waiting.contains(k.as_str()))
+        .cloned()
+        .collect();
     st.phase = if open.is_empty() && pending.is_empty() {
         "ready"
     } else {
@@ -412,13 +1043,14 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
         "write plan.md",
         fs::write(
             ctx.work(st).join("plan.md"),
-            plan::render_md(&plan, &st.answers),
+            plan::render_md(&plan, &st.title, &st.answers),
         ),
     )?;
     record_check(ctx, st, &text, &[], open.len(), pending.len());
 
-    // Diagram: the drawio skill draws it; `lmc diagram --check` proves it shows the plan; after
-    // DIAGRAM_TRIES failed drawings lmc lays it out itself.
+    // Diagram: lmc lays it out itself, at no cost to the coordinator's context. With
+    // LMC_DIAGRAM=skill the drawio skill draws it; `lmc diagram --check` proves it shows the plan;
+    // after DIAGRAM_TRIES failed drawings lmc lays it out.
     let shown: Vec<Question> = open.iter().chain(pending.iter()).cloned().collect();
     let key = sha_str(&format!(
         "{text}|{}|{}",
@@ -438,7 +1070,7 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
         };
     }
     if !st.diagram.ok {
-        if st.diagram.attempts < DIAGRAM_TRIES {
+        if skill_diagram() && st.diagram.attempts < DIAGRAM_TRIES {
             st.diagram.attempts += 1;
             return Ok(verdict(
                 st,
@@ -454,11 +1086,11 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
         actions.push(open_action(ctx, st));
     }
     if !open.is_empty() {
-        actions.push(ask_action(&open));
+        actions.push(ask_action(st, &open));
         return Ok(verdict(st, actions));
     }
     if !pending.is_empty() {
-        return planner_round(st, "revise", &[], &pending).map(|mut v| {
+        return planner_round(ctx, st, "revise", &[], &pending).map(|mut v| {
             if let Some(a) = v["actions"].as_array_mut() {
                 a.splice(0..0, actions);
             }
@@ -466,25 +1098,43 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
         });
     }
     st.planner_rounds = 0;
-    let summary = summary(ctx, st, &plan)?;
+    let approve = if st.stage.as_deref() == Some("plan") {
+        "Approve the plan; you then run /lmc-sdlc:run to build it"
+    } else {
+        "Approve the plan; workers then implement its tasks"
+    };
+    // The sentence the human answers comes first: a pop-up cuts the end of a long question.
+    const ASK: &str = "Approve this plan, or type what to change?";
+    let question = format!(
+        "{ASK} {}",
+        brief(ctx, st, &plan, QUESTION_MAX - TAG_ROOM - ASK.len() - 1)
+    );
     actions.push(decide::ask(
         st,
         "approve",
         "Approve",
-        format!("{summary}\n\nThe plan is ready."),
-        &format!("Approve the plan for {}? Or type what to change.", st.slug),
+        // One line: the question carries the plan, so the intro does not carry it again.
+        if changes(st).is_empty() {
+            "The plan is ready.".into()
+        } else {
+            "The plan is ready, revised for your change.".into()
+        },
+        &question,
         &[
-            (
-                "Approve",
-                "Start the build: workers implement the approved tasks",
-            ),
-            ("Not yet", "Pause; tell Claude what to change"),
+            ("Approve", approve),
+            ("Not yet", "Pause; then say what to change"),
         ],
     ));
     Ok(verdict(st, actions))
 }
 
+/// The drawio skill draws the plan only when the human opts in; lmc's own layout is the default.
+fn skill_diagram() -> bool {
+    std::env::var("LMC_DIAGRAM").is_ok_and(|v| v == "skill")
+}
+
 fn planner_round(
+    ctx: &Ctx,
     st: &mut State,
     mode: &str,
     errors: &[String],
@@ -499,13 +1149,25 @@ fn planner_round(
         return Ok(verdict(
             st,
             vec![wait_human(
-                format!("The planner failed {PLANNER_CAP} rounds in a row:\n- {}\nEdit the spec or answer differently, then run `{CLI} next`.", detail.join("\n- ")),
-                vec![],
+                // The human reads this: plain words, no internal command. What they say is
+                // recorded with `lmc change`, which starts a fresh planner round.
+                format!("The planner could not finish the plan in {PLANNER_CAP} rounds:\n- {}\nTell me what to change in the plan.", detail.join("\n- ")),
+                vec![format!("{CLI} change '<what>'")],
             )],
         ));
     }
     st.planner_rounds += 1;
-    Ok(verdict(st, vec![planner_action(st, mode, errors, pending)]))
+    // The planner revises for answers given since the round began: the points its revision
+    // raises are a new round, counted from 1.
+    let answered = answered_questions(st);
+    if answered > st.round_base {
+        st.round_base = answered;
+        st.round_after = Some("answers".into());
+    }
+    Ok(verdict(
+        st,
+        vec![planner_action(ctx, st, mode, errors, pending)],
+    ))
 }
 
 fn record_check(
@@ -557,6 +1219,7 @@ fn ready_batch(plan: &Plan, st: &State) -> Vec<String> {
             continue;
         };
         if s.status != "pending"
+            || t.by_human()
             || t.depends_on
                 .iter()
                 .any(|d| st.tasks.get(d).map_or(true, |x| x.status != "passed"))
@@ -572,6 +1235,30 @@ fn ready_batch(plan: &Plan, st: &State) -> Vec<String> {
     batch
 }
 
+/// The steps the human does themselves that can be done now: pending, every dependency passed,
+/// and no running task holds one of their files. No worker is sent for them.
+fn ready_human(plan: &Plan, st: &State) -> Vec<String> {
+    let busy: BTreeSet<&str> = st
+        .tasks
+        .iter()
+        .filter(|(_, s)| s.status == "in_progress")
+        .filter_map(|(id, _)| plan.task(id))
+        .flat_map(|t| t.files.iter().map(String::as_str))
+        .collect();
+    plan.tasks
+        .iter()
+        .filter(|t| t.by_human())
+        .filter(|t| st.tasks.get(&t.id).is_some_and(|s| s.status == "pending"))
+        .filter(|t| {
+            t.depends_on
+                .iter()
+                .all(|d| st.tasks.get(d).is_some_and(|x| x.status == "passed"))
+        })
+        .filter(|t| !t.files.iter().any(|f| busy.contains(f.as_str())))
+        .map(|t| t.id.clone())
+        .collect()
+}
+
 fn count(st: &State, status: &str) -> Vec<String> {
     st.tasks
         .iter()
@@ -582,7 +1269,7 @@ fn count(st: &State, status: &str) -> Vec<String> {
 
 /// True when the build has work Claude can do now (the Stop hook blocks only then).
 pub fn actionable(ctx: &Ctx, st: &State) -> bool {
-    if st.held || st.handoff || st.pending.is_some() || tampered(ctx, st).is_some() {
+    if st.held || st.paused || st.handoff || st.pending.is_some() || tampered(ctx, st).is_some() {
         return false;
     }
     match st.phase.as_str() {
@@ -592,13 +1279,50 @@ pub fn actionable(ctx: &Ctx, st: &State) -> bool {
             };
             !count(st, "in_progress").is_empty()
                 || !ready_batch(&plan, st).is_empty()
+                || !ready_human(&plan, st).is_empty()
                 || st.tasks.values().all(|s| s.status == "passed")
         }
         "verifying" => !st.verify_escalated,
         "final_review" => true,
+        // The planner has ended and `lmc next` has not taken its plan yet.
+        p if PRE_APPROVAL.contains(&p) => st.ended,
         _ => false,
     }
 }
+
+/// The tasks an agent is at work on: in progress, and not a step the human does.
+pub fn in_flight(ctx: &Ctx, st: &State) -> Vec<String> {
+    if st.phase != "building" {
+        return vec![];
+    }
+    let plan = load_plan(ctx, st).ok();
+    count(st, "in_progress")
+        .into_iter()
+        .filter(|id| {
+            !plan
+                .as_ref()
+                .and_then(|p| p.task(id))
+                .is_some_and(|t| t.by_human())
+        })
+        .collect()
+}
+
+/// True when the session was cut off after row `since`: another Claude Code session took over
+/// (`session`), or the human wrote while an agent was at work and the turn before had not ended
+/// by itself (`interrupt`: Esc, or Claude Code killed and resumed). The hooks record both. An
+/// agent that ran before such a row is gone, whatever it had finished. A message typed while the
+/// session sat idle, waiting on agents in the background, writes no row: they go on.
+fn cut_off(led: &[Value], since: Option<u64>) -> bool {
+    led.iter().any(|r| {
+        (r["gate"] == "session" || r["gate"] == "interrupt")
+            && since.map_or(true, |a| r["seq"].as_u64().unwrap_or(0) > a)
+    })
+}
+
+/// What the reviewer and the dependent workers read in place of a report the worker never gave.
+const NO_REPORT: &str =
+    "No report: the worker stopped after its check passed and before it reported. The task's \
+                         files are unchanged since that check.";
 
 fn task_json(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Value {
     let t = plan.task(id).cloned().unwrap_or_default();
@@ -607,25 +1331,229 @@ fn task_json(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Value {
         .iter()
         .filter(|r| t.req.contains(&r.id))
         .collect();
-    let led = ctx.ledger();
-    let failure = led
+    let led = ctx.ledger_of(&st.slug);
+    let failure = failures(&led, id).last().map(|r| r["detail"].clone());
+    // The latest check row of this attempt, so a reviewer does not read the ledger for it.
+    let start = st.tasks.get(id).and_then(|s| s.start);
+    let check = last(&led, "task-check", id, start).map(row_brief);
+    // Rules that limit the whole change. No task cites them, so every worker and reviewer is
+    // shown them here; the final checks and the FINAL review test them.
+    let constraints: Vec<&plan::Req> = plan.requirements.iter().filter(|r| r.global).collect();
+    // What the workers said when they finished: this task's own note for its reviewer (what it
+    // assumed, what it changed in its tests), and the notes of the tasks it builds on.
+    let depends_on: Vec<Value> = t
+        .depends_on
         .iter()
-        .rev()
-        .find(|r| r["gate"] == "task-done" && r["task"] == id && r["result"] == "fail")
-        .map(|r| r["detail"].clone());
-    json!({"task": t, "status": st.tasks.get(id), "requirements": reqs, "answers": st.answers,
-           "last_failure": failure, "spec": format!("{WORK}/{}/spec.md", st.slug), "cli": CLI})
+        .filter_map(|d| worker_report(&led, d, None).map(|r| json!({"task": d, "report": r})))
+        .collect();
+    // The human's decision is a field of its own, said once.
+    let mut status = json!(st.tasks.get(id));
+    let decision = status
+        .as_object_mut()
+        .and_then(|m| m.remove("decision"))
+        .unwrap_or(Value::Null);
+    // The human approved the plan's assumptions with the plan: they are decided, as answers are.
+    let mut v = json!({"task": t, "tier": plan.tier(), "status": status, "requirements": reqs, "constraints": constraints,
+           "answers": st.answers, "approved_assumptions": plan.assumptions, "check": check, "report": worker_report(&led, id, start),
+           "depends_on_reports": depends_on, "last_failure": failure,
+           "spec": format!("{WORK}/{}/spec.md", st.slug), "cli": CLI});
+    if !decision.is_null() {
+        v["decision"] = decision;
+    }
+    let keep = work_in_files(&led, plan, id);
+    if !keep.is_empty() {
+        v["keep_work_of"] = json!(keep);
+    }
+    v
 }
 
-fn worker_action(ctx: &Ctx, st: &State, plan: &Plan, id: &str, note: Option<&str>) -> Value {
+/// The tasks whose work can already be in the files of `id` although `id` does not build on
+/// them: each lists one of its files and was started before (the ledger has its `task-start`).
+/// After a replan a passed task is built again on a tree that holds the work of the tasks after
+/// it; nothing is committed, so what its worker removes there is lost.
+fn work_in_files(led: &[Value], plan: &Plan, id: &str) -> Vec<Value> {
+    let Some(t) = plan.task(id) else {
+        return vec![];
+    };
+    let mut before: BTreeSet<&str> = BTreeSet::new();
+    let mut todo: Vec<&str> = t.depends_on.iter().map(String::as_str).collect();
+    while let Some(d) = todo.pop() {
+        if before.insert(d) {
+            todo.extend(
+                plan.task(d)
+                    .into_iter()
+                    .flat_map(|x| x.depends_on.iter().map(String::as_str)),
+            );
+        }
+    }
+    plan.tasks
+        .iter()
+        .filter(|o| o.id != id && !before.contains(o.id.as_str()))
+        .filter(|o| {
+            led.iter()
+                .any(|r| r["gate"] == "task-start" && r["task"] == o.id.as_str())
+        })
+        .filter_map(|o| {
+            let shared: Vec<&String> = o.files.iter().filter(|f| t.files.contains(f)).collect();
+            (!shared.is_empty()).then(|| json!({"task": o.id, "title": o.title, "files": shared}))
+        })
+        .collect()
+}
+
+/// The times `id` came back in its current run of attempts, oldest first: the failed `task-done`
+/// rows since the task last passed, since the last approval and since a replan reset it. A
+/// failure from before any of these is about work that was accepted or about another plan. A
+/// human Retry starts no new run: the next attempt is still a retry of what failed.
+fn failures<'a>(led: &'a [Value], id: &str) -> Vec<&'a Value> {
+    let base = led
+        .iter()
+        .rev()
+        .find(|r| {
+            r["gate"] == "approve"
+                || (r["task"] == id
+                    && ((r["gate"] == "task-done" && r["result"] == "pass")
+                        || (r["gate"] == "task-reset" && r["detail"] != "human retry")))
+        })
+        .and_then(|r| r["seq"].as_u64());
+    led.iter()
+        .filter(|r| {
+            r["gate"] == "task-done"
+                && r["result"] == "fail"
+                && r["task"] == id
+                && base.map_or(true, |b| r["seq"].as_u64().unwrap_or(0) > b)
+        })
+        .collect()
+}
+
+/// How often `id` came back over the whole feature, as the ledger has it. The state's counter is
+/// the one the return cap reads: a human Retry and a new approval start it again.
+fn returns_total(led: &[Value], id: &str) -> usize {
+    led.iter()
+        .filter(|r| r["gate"] == "task-done" && r["result"] == "fail" && r["task"] == id)
+        .count()
+}
+
+/// What the earlier reviews of this run of attempts returned, for the next reviewer: it judges
+/// first whether each was fixed, and does not start from nothing in every round.
+fn earlier_findings(led: &[Value], id: &str) -> Vec<Value> {
+    let mut out = vec![];
+    for (i, row) in failures(led, id).iter().enumerate() {
+        let Ok(v) = serde_json::from_str::<Value>(row["detail"].as_str().unwrap_or("")) else {
+            continue;
+        };
+        let failed = |c: &&Value| {
+            !c["result"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case("PASS"))
+        };
+        for c in v["criteria"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(failed)
+        {
+            out.push(json!({"round": i + 1, "req": c["req"], "evidence": c["evidence"]}));
+        }
+        for f in v["findings"].as_array().into_iter().flatten() {
+            if f["severity"] != "nit" {
+                out.push(json!({"round": i + 1, "problem": f["problem"], "path": f["path"], "line": f["line"]}));
+            }
+        }
+    }
+    out
+}
+
+/// The final message of the worker that finished `task`, as the SubagentStop hook recorded it.
+fn worker_report(led: &[Value], task: &str, after: Option<u64>) -> Option<String> {
+    last(led, "task-report", task, after)
+        .and_then(|r| r["detail"].as_str())
+        .filter(|d| !d.is_empty())
+        .map(String::from)
+}
+
+/// Every file git reports as changed or new, by name, without lmc's own paths and the spec the
+/// human gave. A collapsed `dir/` entry is not a file, so untracked files are listed one by one.
+fn changed_files(ctx: &Ctx, st: &State) -> Vec<String> {
+    let spec = ctx.rel(std::path::Path::new(&st.spec));
+    ctx.dirty()
+        .into_iter()
+        .filter(|f| f != &spec && !own_path(f) && !ctx.root.join(f).is_dir())
+        .collect()
+}
+
+/// The changed files that are gone from the working tree: git reports a deletion like any change.
+fn deleted_files(ctx: &Ctx, files: &[String]) -> Vec<String> {
+    files
+        .iter()
+        .filter(|f| !ctx.root.join(f).exists())
+        .cloned()
+        .collect()
+}
+
+/// True for a path lmc or Claude Code owns, not the project: `.checkpoint/`, `lmc/`, `.claude/`.
+pub fn own_path(f: &str) -> bool {
+    [GATE, WORK, ".claude"]
+        .iter()
+        .any(|d| f == *d || f.starts_with(&format!("{d}/")))
+}
+
+/// A ledger row for a reviewer: what ran, when, on which code, and the end of its output.
+fn row_brief(r: &Value) -> Value {
+    json!({"seq": r["seq"], "ts": r["ts"], "gate": r["gate"], "result": r["result"], "exit": r["exit"],
+           "head": r["head"], "files_sha": r["files_sha"], "tail": tail(r["detail"].as_str().unwrap_or(""), 5)})
+}
+
+/// What a FINAL reviewer reads in place of plan.md and the ledger: every requirement, every task
+/// with its state, the changed files, and the latest verify row.
+fn final_json(ctx: &Ctx, st: &State, plan: &Plan, files: &[String]) -> Value {
+    let led = ctx.ledger_of(&st.slug);
+    let tasks: Vec<Value> = plan
+        .tasks
+        .iter()
+        .map(|t| {
+            json!({"id": t.id, "title": t.title, "req": t.req, "files": t.files, "check": t.check,
+                   "status": st.tasks.get(&t.id), "report": worker_report(&led, &t.id, None)})
+        })
+        .collect();
+    let verify = st
+        .verify_seq
+        .and_then(|seq| led.iter().find(|r| r["seq"].as_u64() == Some(seq)))
+        .map(row_brief);
+    // What the task reviews found and passed anyway. FINAL sees the whole change, so it is the
+    // one review that can act on such a note, and it does not report the same remark again.
+    let findings: Vec<Value> = open_findings(&led, st)
+        .into_iter()
+        .filter(|f| f["task"] != "FINAL")
+        .collect();
+    json!({"task": "FINAL", "title": st.title, "tier": plan.tier(), "requirements": plan.requirements,
+           "tasks": tasks, "checks": plan.checks, "files": files, "verify": verify, "answers": st.answers,
+           "approved_assumptions": plan.assumptions, "findings": findings,
+           "spec": format!("{WORK}/{}/spec.md", st.slug)})
+}
+
+/// The prompt points at the task instead of carrying it: the coordinator reads this prompt and
+/// types it again for the Agent call, so every byte here costs its context twice.
+fn worker_action(led: &[Value], st: &State, plan: &Plan, id: &str, note: Option<&str>) -> Value {
     let t = plan.task(id).map(|t| t.title.clone()).unwrap_or_default();
     let mut p = format!(
-        "Task JSON:\n{}\n\nDo exactly this task. Run `{CLI} task check {id}` until it passes. End your final message with \
-         `TASK: {id}`, or `BLOCKED: {id} <reason>` if you need a human decision.",
-        serde_json::to_string_pretty(&task_json(ctx, st, plan, id)).unwrap_or_default()
+        "Task {id} of feature `{}`: {t}.\nFirst run `{CLI} task show {id}`: it prints the task as JSON (requirements, files, \
+         check, the human's answers, and `last_failure` on a retry).\nDo exactly this task. Run `{CLI} task check {id}` until \
+         it passes. Your final message is at most three short sentences, {WORKER_REPLY_AIM} characters or fewer in all, then \
+         the line `TASK: {id}`, or `BLOCKED: {id} <reason>` if you need a human decision. A hook refuses more than \
+         {WORKER_REPLY_MAX} characters.",
+        st.slug
     );
     if let Some(n) = note {
         p += &format!("\n\nThis is a retry: {n}");
+    }
+    let keep = work_in_files(led, plan, id);
+    let ids: Vec<&str> = keep.iter().filter_map(|k| k["task"].as_str()).collect();
+    if !ids.is_empty() {
+        p += &format!(
+            "\n\nYour files already hold the work of {}: keep it, also where your notes say that part comes later \
+             (`keep_work_of` in the task JSON).",
+            id_list(&ids)
+        );
     }
     agent(
         "worker",
@@ -634,20 +1562,34 @@ fn worker_action(ctx: &Ctx, st: &State, plan: &Plan, id: &str, note: Option<&str
     )
 }
 
-/// The diff a read-only reviewer reads: tracked files against the approved head, untracked files whole.
+/// The diff a read-only reviewer reads: tracked files against the approved head. A file git does
+/// not track yet is named, not copied: the reviewer reads the file itself, once, with line numbers.
 fn write_patch(ctx: &Ctx, st: &State, name: &str, files: &[String]) -> Res<String> {
     let base = st.approved.as_ref().and_then(|a| a.head.clone());
     let mut out = String::new();
     for f in files {
         let tracked = ctx.git(&["ls-files", "--error-unmatch", f]).is_some();
         match (&base, tracked) {
+            // A file the change deletes is named with its size. Its content is not copied: a
+            // deletion must leave no copy of what it removed in lmc's own files.
+            (Some(b), true) if !ctx.root.join(f).exists() => {
+                let lines = ctx
+                    .git(&["show", &format!("{b}:./{f}")])
+                    .map_or(0, |body| body.lines().count());
+                out += &format!(
+                    "--- deleted file {f} ({} at the approved commit): the change removes it; its content is not copied here\n",
+                    n(lines, "line")
+                );
+            }
             (Some(b), true) => {
                 out += &ctx.git(&["diff", b.as_str(), "--", f]).unwrap_or_default();
             }
             _ => match fs::read_to_string(ctx.root.join(f)) {
                 Ok(body) => {
-                    let body: String = body.chars().take(200_000).collect();
-                    out += &format!("--- new file {f}\n{body}\n");
+                    out += &format!(
+                        "--- new file {f} ({}): every line is new; read the file\n",
+                        n(body.lines().count(), "line")
+                    );
                 }
                 Err(_) => out += &format!("--- {f}: absent\n"),
             },
@@ -660,116 +1602,870 @@ fn write_patch(ctx: &Ctx, st: &State, name: &str, files: &[String]) -> Res<Strin
     Ok(ctx.rel(&path))
 }
 
+/// Delete the changes file of a review that has been recorded (`id`), or every one (`None`). A
+/// diff holds the lines the change removed, and nothing reads it after its review.
+fn drop_patches(ctx: &Ctx, st: &State, id: Option<&str>) {
+    let dir = ctx.work(st).join("review");
+    match id {
+        Some(id) => {
+            let _ = fs::remove_file(dir.join(format!("{id}.patch")));
+        }
+        None => {
+            for f in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                if f.path().extension().is_some_and(|e| e == "patch") {
+                    let _ = fs::remove_file(f.path());
+                }
+            }
+        }
+    }
+}
+
 fn reviewer_action(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Res<Value> {
-    let (files, scope) = if id == "FINAL" {
+    let dir = ctx.work(st).join("review");
+    io("create review dir", fs::create_dir_all(&dir))?;
+    // What the reviewer must know goes in one file, not in the prompt (the reviewer has no shell
+    // to ask lmc for it) and not in plan.md or the ledger, which grow with every task.
+    let path = dir.join(format!("{id}.json"));
+    let (files, scope, body) = if id == "FINAL" {
         let mut files: BTreeSet<String> = plan
             .tasks
             .iter()
             .flat_map(|t| t.files.iter().cloned())
             .collect();
-        if let Some(s) = ctx.git(&["status", "--porcelain"]) {
-            for l in s.lines() {
-                let f = l.get(3..).unwrap_or("").trim().to_string();
-                let spec = ctx.rel(std::path::Path::new(&st.spec));
-                if !f.is_empty()
-                    && f != spec
-                    && !f.starts_with(GATE)
-                    && !f.starts_with(WORK)
-                    && !f.starts_with(".claude")
-                {
-                    files.insert(f);
-                }
-            }
-        }
+        // Every untracked file by name: a collapsed `dir/` entry is not a file the reviewer can read.
+        files.extend(changed_files(ctx, st));
+        let files = files.into_iter().collect::<Vec<_>>();
+        let body = final_json(ctx, st, plan, &files);
         (
-            files.into_iter().collect::<Vec<_>>(),
-            "the whole change: every requirement in plan.md".to_string(),
+            files,
+            "the whole change (task FINAL): every requirement in the task file and every rule in the spec"
+                .to_string(),
+            body,
         )
     } else {
         let t = plan.task(id).cloned().unwrap_or_default();
-        (
-            t.files.clone(),
-            format!(
-                "task {id}: {}",
-                serde_json::to_string(&task_json(ctx, st, plan, id)).unwrap_or_default()
-            ),
-        )
+        let mut body = task_json(ctx, st, plan, id);
+        let earlier = earlier_findings(&ctx.ledger_of(&st.slug), id);
+        if !earlier.is_empty() {
+            body["earlier_findings"] = json!(earlier);
+        }
+        (t.files.clone(), format!("task {id}"), body)
     };
+    io(
+        "write task file",
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&body).unwrap_or_default() + "\n",
+        ),
+    )?;
     let patch = write_patch(ctx, st, id, &files)?;
     let p = format!(
-        "Review {scope}\n\nChanges: {patch}\nPlan: {WORK}/{slug}/plan.md\nLedger: .checkpoint/log.jsonl\n\
-         End with exactly one JSON object whose \"task\" is \"{id}\".",
-        slug = st.slug
+        "Review {scope} of feature `{slug}`.\nTask: {task}\nChanges: {patch}\nSpec: {WORK}/{slug}/spec.md\n\
+         Reply with exactly one JSON object whose \"task\" is \"{id}\", and nothing else: `passed` ids, failed \
+         `criteria`, `findings`. A hook refuses more than {REVIEWER_REPLY_MAX} characters.",
+        slug = st.slug,
+        task = ctx.rel(&path)
     );
     Ok(agent("reviewer", &format!("review {id}"), p))
 }
 
+/// How often `lmc next` sends the reviewer of one task with no verdict in between.
+const REVIEW_TRIES: u32 = 2;
+
+/// The reviewer of `id`, or a pause once `REVIEW_TRIES` reviewers in a row left no verdict: the
+/// loop says what is missing and does not send the same review without end.
+fn review_or_pause(ctx: &Ctx, st: &mut State, plan: &Plan, id: &str) -> Res<Value> {
+    let sent = st.review_sent.get(id).copied().unwrap_or(0);
+    if sent < REVIEW_TRIES {
+        st.review_sent.insert(id.to_string(), sent + 1);
+        return reviewer_action(ctx, st, plan, id);
+    }
+    st.review_sent.remove(id);
+    st.held = true;
+    let detail = format!("{sent} reviews of {id} ended and lmc recorded no verdict");
+    st.hold_reason = Some(detail.clone());
+    ctx.record(
+        &st.slug,
+        "review-lost",
+        "fail",
+        &detail,
+        json!({"task": id}),
+    );
+    Ok(wait_human(
+        format!(
+            "Paused: {detail}. A verdict is recorded when the reviewer ends with its JSON object, as its \
+             final message or in its handback; run it in the foreground (`run_in_background` false). Say continue \
+             to review {id} again."
+        ),
+        vec![format!("{CLI} resume")],
+    ))
+}
+
 fn next_build(ctx: &Ctx, st: &mut State) -> Res<Value> {
     if let Some(r) = tampered(ctx, st) {
-        return Ok(stop_ask(st, &format!("{r}. Restore it, or replan.")));
+        raise_alarm(ctx, st, "tamper", &r);
+        let restore = st.approved.as_ref().is_some_and(|a| a.plan_text.is_some());
+        let what = if restore {
+            "Restore the approved version, or replan."
+        } else {
+            "Restore it by hand, or replan."
+        };
+        return Ok(stop_ask(st, &format!("{r}. {what}"), restore));
     }
+    clear_alarm(
+        ctx,
+        st,
+        "tamper",
+        "the approved plan.json and spec.md are in place again",
+    );
     let plan = load_plan(ctx, st)?;
     match st.phase.as_str() {
         "building" => next_building(ctx, st, &plan),
-        "verifying" if st.verify_escalated => Ok(stop_ask(
-            st,
-            "A final check fails while every task check passes. Fix the plan's final checks (replan) or the environment.",
-        )),
+        "verifying" if st.verify_escalated => {
+            let why = verify_blocked(ctx, st, &plan);
+            Ok(stop_ask(st, &why, false))
+        }
         "verifying" => Ok(verdict(st, vec![run(format!("{CLI} verify"), 600_000)])),
         "final_review" => next_final(ctx, st, &plan),
-        "signoff" => {
-            let tier = st.approved.as_ref().map_or(0, |a| a.tier);
-            let need = tier - st.signoffs.len() as i64;
-            let a = decide::ask(
-                st,
-                "signoff",
-                "Sign off",
-                format!("The work passed review. Tier {tier} needs {need} more sign-off(s) from distinct people."),
-                "To sign off, type your name. Otherwise pick an option.",
-                &[("Not yet", "Pause the sign-off"), ("Replan", "Withdraw approval and change the plan")],
-            );
-            Ok(verdict(st, vec![a]))
-        }
-        _ => Ok(verdict(st, vec![json!({"kind": "done", "report": report(ctx, st)})])),
+        "signoff" => signoff_ask(ctx, st),
+        _ => Ok(verdict(
+            st,
+            vec![json!({"kind": "done", "report": report(ctx, st)})],
+        )),
     }
 }
 
+/// Text for a question: one line, cut at a word. Double quotes stay as written: the text form of
+/// an answer event is read at the question's tag (see `decide::PAIR`), so they cannot break it.
+fn plain(text: &str, max: usize) -> String {
+    clip_words(&text.split_whitespace().collect::<Vec<_>>().join(" "), max)
+}
+
+/// `text` on one line. Longer than `max` characters, it ends at the last whole sentence that
+/// fits; only a text without one is cut at a word.
+fn sentences(text: &str, max: usize) -> String {
+    let t = plain(text, usize::MAX);
+    if t.chars().count() <= max {
+        return t;
+    }
+    let head: String = t.chars().take(max).collect();
+    let end = [". ", "! ", "? "]
+        .iter()
+        .filter_map(|p| head.rfind(p))
+        .max();
+    match end {
+        Some(i) => head[..=i].to_string(),
+        None => clip_words(&t, max),
+    }
+}
+
+/// The longest one finding is shown: a reviewer's `problem` is at most this long.
+const WHY_MAX: usize = 300;
+
+/// Why a task came back, in words: every failed requirement and every finding that failed the
+/// review (the ledger keeps a review as JSON), each whole, or else the text as it is. The human
+/// decides on this text, so it is never one finding of several and never cut inside a sentence.
+fn why_text(detail: &str) -> String {
+    const SHOWN: usize = 4;
+    let Ok(v) = serde_json::from_str::<Value>(detail) else {
+        return sentences(detail, WHY_MAX);
+    };
+    let all: Vec<&Value> = v["findings"].as_array().into_iter().flatten().collect();
+    let mut found: Vec<&str> = all
+        .iter()
+        .filter(|f| f["severity"] != "nit")
+        .filter_map(|f| f["problem"].as_str())
+        .collect();
+    let failed: Vec<&str> = v["criteria"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|x| {
+            !x["result"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case("PASS"))
+        })
+        .map(|c| c["req"].as_str().unwrap_or("?"))
+        .collect();
+    if found.is_empty() && failed.is_empty() {
+        found.extend(all.first().and_then(|f| f["problem"].as_str()));
+    }
+    let mut parts = vec![];
+    match failed.as_slice() {
+        [] => {}
+        [one] => parts.push(format!("requirement {one} failed")),
+        many => parts.push(format!("requirements {} failed", id_list(many))),
+    }
+    let whole = |p: &str| {
+        let mut p = sentences(p, WHY_MAX);
+        if !p.ends_with(['.', '…', '!', '?']) {
+            p.push('.');
+        }
+        p
+    };
+    match found.as_slice() {
+        [] => {}
+        [one] => parts.push(whole(one)),
+        many => {
+            let mut list: Vec<String> = many
+                .iter()
+                .take(SHOWN)
+                .enumerate()
+                .map(|(i, p)| format!("({}) {}", i + 1, whole(p)))
+                .collect();
+            if many.len() > SHOWN {
+                list.push(format!("And {} more in the ledger.", many.len() - SHOWN));
+            }
+            parts.push(format!("{} findings: {}", many.len(), list.join(" ")));
+        }
+    }
+    if parts.is_empty() {
+        return "the review failed; the ledger has it".into();
+    }
+    parts.join("; ")
+}
+
+/// The sign-off question. The first one carries what is signed, as the approval question carries
+/// the plan, and keeps it in `signoff.md`. Once the human has answered one (a name, a refused
+/// name, "Not yet"), a later one is short and points at that brief: every byte of a question
+/// enters the session's context three times (verdict, tool call, answer).
+///
+/// What the human must know is in the question, never only in `intro`: how many sign-offs are
+/// still needed, from whom, and that a name was refused.
+fn signoff_ask(ctx: &Ctx, st: &mut State) -> Res<Value> {
+    const HOW: &str = "To sign off, type your name. Otherwise pick an option.";
+    const WHAT: &str = "A sign-off is the name you type, recorded with this machine's git and OS \
+                        user; lmc cannot verify who typed it.";
+    let tier = st.approved.as_ref().map_or(0, |a| a.tier);
+    let need = (tier - st.signoffs.len() as i64).max(0) as usize;
+    let mut needs = format!(
+        "Tier {tier} needs {}",
+        n(
+            need,
+            if st.signoffs.is_empty() {
+                "sign-off"
+            } else {
+                "more sign-off"
+            }
+        )
+    );
+    needs += &match (tier > 1, st.signoffs.is_empty()) {
+        (false, _) => ".".to_string(),
+        (true, true) => " from different people.".to_string(),
+        (true, false) => format!(", from someone other than {}.", st.signoffs.join(", ")),
+    };
+    let file = ctx.work(st).join("signoff.md");
+    let (intro, question) = if st.briefed {
+        let open = open_findings(&ctx.ledger_of(&st.slug), st).len();
+        let refused = st
+            .refused
+            .as_deref()
+            .map(|name| {
+                format!(
+                    "{} has already signed. A different person must sign. ",
+                    plain(name, 80)
+                )
+            })
+            .unwrap_or_default();
+        let question = format!(
+            "{refused}{needs} What is signed has not changed: {}, {} of {} passed, {}. The full brief is in {}. {HOW}",
+            st.title,
+            count(st, "passed").len(),
+            n(st.tasks.len(), "task"),
+            if open == 0 {
+                "no open findings".to_string()
+            } else {
+                format!("{} not fixed", n(open, "review finding"))
+            },
+            ctx.rel(&file)
+        );
+        (String::new(), plain(&question, 1200))
+    } else {
+        // The file holds every finding. The question holds what fits a pop-up, and names the file.
+        let rel = ctx.rel(&file);
+        let all = signoff_brief(ctx, st, None, &rel);
+        io(
+            "write signoff.md",
+            fs::write(&file, format!("# Sign-off: {}\n\n{all}\n", st.title)),
+        )?;
+        // What the human answers comes first: a pop-up cuts the end of a long question. Fewer
+        // findings are shown until it fits; the file has every one.
+        let ask = format!("{needs} {WHAT} {HOW}");
+        let room = QUESTION_MAX - TAG_ROOM - ask.chars().count() - 1;
+        let mut brief = String::new();
+        for k in (0..=FINDINGS_SHOWN).rev() {
+            brief = signoff_brief(ctx, st, Some(k), &rel);
+            if brief.chars().count() <= room {
+                break;
+            }
+        }
+        (
+            "The work passed review.".to_string(),
+            format!("{ask}\n{brief}"),
+        )
+    };
+    let a = decide::ask(
+        st,
+        "signoff",
+        "Sign off",
+        intro,
+        &question,
+        &[
+            ("Not yet", "Pause the sign-off"),
+            ("Replan", "Withdraw approval and change the plan"),
+        ],
+    );
+    Ok(verdict(st, vec![a]))
+}
+
+/// How long the session lets `lmc task check` run for a step the human did, in milliseconds.
+fn check_timeout(plan: &Plan, id: &str) -> u64 {
+    let secs = plan.task(id).and_then(|t| t.timeout).unwrap_or(600);
+    (secs * 1000 + 30_000).min(600_000)
+}
+
+/// Why a step is the human's again, if it is: its check failed after they did it, or a review
+/// returned it.
+fn again(led: &[Value], id: &str) -> Option<String> {
+    let row = led.iter().rev().find(|r| {
+        r["task"] == id
+            && ["task-check", "task-done", "task-start", "task-reset"]
+                .iter()
+                .any(|g| r["gate"] == *g)
+    })?;
+    let detail = row["detail"].as_str().unwrap_or("");
+    match (row["gate"].as_str()?, row["result"].as_str()?) {
+        ("task-check", "fail") => {
+            let line = detail.lines().rev().find(|l| !l.trim().is_empty());
+            Some(match line {
+                Some(l) => format!("Last time its check failed: {}", plain(l, 160)),
+                None => "Last time its check failed".to_string(),
+            })
+        }
+        ("task-done", "fail") => Some(format!("A review returned it: {}", why_text(detail))),
+        _ => None,
+    }
+}
+
+/// The steps the plan gives to the human, such as an irreversible action it denies to every
+/// agent: lmc says which steps are theirs and waits. On "Done" it runs each check; no worker is
+/// sent.
+fn manual_ask(ctx: &Ctx, st: &mut State, plan: &Plan, led: &[Value], ids: &[String]) -> Value {
+    const FILES: usize = 4;
+    let lines: Vec<String> = ids
+        .iter()
+        .filter_map(|id| plan.task(id))
+        .map(|t| {
+            let mut files = t
+                .files
+                .iter()
+                .take(FILES)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            if t.files.len() > FILES {
+                files += &format!(" +{} more", t.files.len() - FILES);
+            }
+            let files = if t.files.is_empty() {
+                "no repo file".to_string()
+            } else {
+                format!("files: {files}")
+            };
+            let mut l = format!("- {} {} ({files}", t.id, plain(&t.title, 120));
+            if let Some(a) = st.rules.iter().find(|a| a.task.as_deref() == Some(&t.id)) {
+                l += &format!("; irreversible, rule `{}`", plain(&a.rule, 120));
+            }
+            l += ").";
+            if let Some(notes) = t.notes.as_deref().filter(|x| !x.trim().is_empty()) {
+                l += &format!(" {}", plain(notes, 240));
+            }
+            if let Some(why) = again(led, &t.id) {
+                if !l.ends_with(['.', '…', '!', '?']) {
+                    l.push('.');
+                }
+                l += &format!(" {why}");
+            }
+            l
+        })
+        .collect();
+    let (lead, close) = if lines.len() == 1 {
+        (
+            "This step is yours to do. The plan gives it to no agent:",
+            "Do it now, then pick Done: lmc runs its check.",
+        )
+    } else {
+        (
+            "These steps are yours to do. The plan gives them to no agent:",
+            "Do them now, then pick Done: lmc runs each check.",
+        )
+    };
+    let question = format!(
+        "{lead}\n{}\nThe plan: {}. {close}",
+        lines.join("\n"),
+        ctx.rel(&ctx.work(st).join("plan.md"))
+    );
+    decide::ask(
+        st,
+        "manual",
+        "Your step",
+        String::new(),
+        &question,
+        &[
+            ("Done", "I did it; lmc runs the check now"),
+            ("Not yet", "Pause; do the step later, then say continue"),
+            ("Replan", "Withdraw approval and change the plan"),
+        ],
+    )
+}
+
+/// The task check of an irreversible action passed and its review passed: the ledger says that
+/// the action ran, who ran it, under which rule, and which check row verified it.
+fn record_irreversible(ctx: &Ctx, st: &State, led: &[Value], id: &str, human: bool, chk: &Value) {
+    for a in st.rules.iter().filter(|a| a.task.as_deref() == Some(id)) {
+        // The human's "Done" for the step, and their answer to the Deny-or-Ask question.
+        let confirmed = led
+            .iter()
+            .rev()
+            .find(|r| r["gate"] == "human" && r["kind"] == "manual" && r["detail"] == "Done")
+            .filter(|_| human)
+            .map(|r| r["seq"].clone());
+        let question = plan::rule_question(&a.action);
+        ctx.record(
+            &st.slug,
+            "irreversible",
+            "pass",
+            &a.action,
+            json!({"task": id, "rule": a.rule, "by": if human { "human" } else { "agent" },
+                   "check": chk["seq"], "confirmed": confirmed,
+                   "question": st.answers.contains_key(&question).then_some(question)}),
+        );
+    }
+}
+
+/// The longest the baseline may run inside `lmc next`, and the longest a final check runs to
+/// show that it can start. `lmc next` runs with a Bash timeout of 600 seconds: the whole step
+/// stays under it.
+const BASELINE_MAX_SECS: u64 = 480;
+const PROBE_SECS: u64 = 15;
+const BASELINE_BUDGET_SECS: u64 = 570;
+
+/// True when a task of this feature has started since its `init`: from then on the tree holds
+/// work in progress, and the baseline no longer tests the project as it was.
+fn any_task_started(led: &[Value]) -> bool {
+    led.iter().any(|r| r["gate"] == "task-start")
+}
+
+/// True when `cmd` names a file that a task of the plan writes and that does not exist yet: the
+/// shell cannot run it before the build (`sh greet.sh` exits 127), and that is expected.
+fn names_unbuilt_file(ctx: &Ctx, plan: &Plan, cmd: &str) -> bool {
+    let planned: BTreeSet<&str> = plan
+        .tasks
+        .iter()
+        .flat_map(|t| t.files.iter().map(String::as_str))
+        .collect();
+    cmd.split(|c: char| c.is_whitespace() || ";&|()<>".contains(c))
+        .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
+        .map(|w| w.trim_start_matches("./"))
+        .any(|w| planned.contains(w) && !ctx.root.join(w).exists())
+}
+
+/// The baseline step: after approval, before the first task, lmc runs the plan's `baseline` on
+/// the project as it is, and runs each final check once to see that it can start at all (exit
+/// 126 or 127 from the shell means it cannot). Each failure is a `baseline` fail row; a passing
+/// baseline is a pass row. Returns whether nothing failed.
+fn run_baseline(ctx: &Ctx, st: &State, plan: &Plan) -> bool {
+    let started = std::time::Instant::now();
+    let mut ok = true;
+    let base = plan.baseline.as_ref().map(|b| b.check.trim().to_string());
+    if let Some(b) = &plan.baseline {
+        let secs = b.timeout.unwrap_or(600).min(BASELINE_MAX_SECS);
+        let (code, out) = run_shell(&ctx.root, &b.check, secs);
+        let result = if code == 0 { "pass" } else { "fail" };
+        ok &= code == 0;
+        ctx.record(
+            &st.slug,
+            "baseline",
+            result,
+            &if code == 0 {
+                String::new()
+            } else {
+                tail(&out, 20)
+            },
+            json!({"command": b.check, "exit": code, "head": ctx.head()}),
+        );
+    }
+    for (i, c) in plan.checks.iter().enumerate() {
+        // The baseline ran this very command: it can start.
+        if base.as_deref() == Some(c.trim()) {
+            continue;
+        }
+        if started.elapsed().as_secs() + PROBE_SECS > BASELINE_BUDGET_SECS {
+            break;
+        }
+        let (code, out) = run_shell(&ctx.root, c, PROBE_SECS);
+        // Any other exit, pass or fail, is expected before the build: no verdict.
+        if (code == 126 || code == 127) && !names_unbuilt_file(ctx, plan, c) {
+            ok = false;
+            ctx.record(
+                &st.slug,
+                "baseline",
+                "fail",
+                &tail(&out, 20),
+                json!({"command": c, "exit": code, "check": format!("F{}", i + 1)}),
+            );
+        }
+    }
+    ok
+}
+
+/// The `baseline` fail rows of the latest baseline step.
+fn baseline_failures(ctx: &Ctx, st: &State) -> Vec<Value> {
+    let Some(run) = &st.baseline_run else {
+        return vec![];
+    };
+    ctx.ledger_of(&st.slug)
+        .into_iter()
+        .filter(|r| {
+            r["gate"] == "baseline"
+                && r["result"] == "fail"
+                && r["seq"].as_u64().is_some_and(|q| q >= run.since)
+        })
+        .collect()
+}
+
+/// One failure of the baseline step in words: the command, and what went wrong.
+fn baseline_failure_line(r: &Value) -> String {
+    let cmd = plain(r["command"].as_str().unwrap_or(""), 160);
+    let code = r["exit"].as_i64().unwrap_or(1);
+    if r["unfinished"] == true {
+        return "the baseline step did not finish: `lmc next` was stopped while it ran".into();
+    }
+    match r["check"].as_str() {
+        Some(f) => format!("final check {f} `{cmd}` cannot run (exit {code})"),
+        None if code == 124 => format!("the baseline `{cmd}` timed out"),
+        None => format!("the baseline `{cmd}` failed (exit {code})"),
+    }
+}
+
+/// A sentence for the status, the sign-off brief and the report when the human built on a
+/// baseline that failed. `None` when it passed, or did not run.
+fn baseline_accepted(ctx: &Ctx, st: &State) -> Option<String> {
+    if st.baseline_run.as_ref()?.result != "accepted" {
+        return None;
+    }
+    let lines: Vec<String> = baseline_failures(ctx, st)
+        .iter()
+        .map(baseline_failure_line)
+        .collect();
+    Some(format!(
+        "Before the build, {}; you chose Build anyway.",
+        if lines.is_empty() {
+            "the baseline failed".to_string()
+        } else {
+            lines.join("; ")
+        }
+    ))
+}
+
+/// Before the first task of a feature: run the baseline step once, and ask the human when it
+/// fails. `None` when the build may go on.
+fn baseline_step(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Option<Value>> {
+    match st.baseline_run.as_ref().map(|b| b.result.as_str()) {
+        Some("pass" | "accepted") => return Ok(None),
+        Some("fail") => {}
+        Some("running") => {
+            // An earlier `lmc next` was stopped while the step ran (a Bash timeout): running it
+            // again would be stopped again. It is a failure, and the human decides.
+            ctx.record(
+                &st.slug,
+                "baseline",
+                "fail",
+                "",
+                json!({"command": plan.baseline.as_ref().map_or("", |b| b.check.as_str()), "exit": 124, "unfinished": true}),
+            );
+            if let Some(b) = st.baseline_run.as_mut() {
+                b.result = "fail".into();
+            }
+        }
+        _ => {
+            // Work in progress may fail the baseline for good reason: once a task has started
+            // (an older state, or a replan during the build), the step does not run.
+            if any_task_started(&ctx.ledger_of(&st.slug))
+                || st.tasks.values().any(|t| t.status != "pending")
+            {
+                return Ok(None);
+            }
+            let since = ctx.ledger().len() as u64;
+            // Saved before it runs: a call that is killed midway leaves `running`, and the next
+            // call asks the human instead of running the step again.
+            st.baseline_run = Some(BaselineRun {
+                result: "running".into(),
+                since,
+            });
+            ctx.save(st)?;
+            let ok = run_baseline(ctx, st, plan);
+            st.baseline_run = Some(BaselineRun {
+                result: if ok { "pass" } else { "fail" }.into(),
+                since,
+            });
+            if ok {
+                return Ok(None);
+            }
+        }
+    }
+    // What failed and what it printed are in the question itself: the end of each output, fewer
+    // lines of it when the question would not fit the pop-up.
+    let failures = baseline_failures(ctx, st);
+    // The question is asked again after a resume, when the human may have fixed the project
+    // since: it says when the failure was seen, not that the project fails now.
+    let seen = failures.first().map_or(String::new(), |r| {
+        format!(
+            " at {} (ledger row {})",
+            r["ts"].as_str().unwrap_or("?"),
+            r["seq"].as_u64().unwrap_or(0)
+        )
+    });
+    let lines = |tail: usize| {
+        let mut lines = vec![];
+        for r in &failures {
+            let out: Vec<String> = r["detail"]
+                .as_str()
+                .unwrap_or("")
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| format!("  {}", plain(l, 160)))
+                .collect();
+            if out.is_empty() || tail == 0 {
+                lines.push(format!("- {}.", baseline_failure_line(r)));
+            } else {
+                lines.push(format!("- {}. It printed:", baseline_failure_line(r)));
+                lines.extend(out[out.len().saturating_sub(tail)..].iter().cloned());
+            }
+        }
+        lines.join("\n")
+    };
+    // A final check that runs the baseline command fails verify too: Build anyway does not
+    // carry the accepted failure past the build.
+    let same = same_as_baseline(plan);
+    // The choice comes first: a pop-up cuts the end of a long question.
+    let mut ask = format!(
+        "No task has run yet: the build has not started, because the project failed when lmc ran the \
+         baseline{seen}. Fix the project and pick Retry: lmc runs the baseline again. If you have fixed it \
+         since, pick Retry now. Or pick Build anyway to accept the failure."
+    );
+    let mut anyway =
+        "Accept the failure; the build starts, and the sign-off and the report say so".to_string();
+    if !same.is_empty() {
+        let ids = id_list(&same.iter().map(String::as_str).collect::<Vec<_>>());
+        ask += &format!(
+            " Final check {ids} runs the baseline command: verify runs it after the build and \
+             fails until it passes, Build anyway or not."
+        );
+        anyway += &format!("; {ids} must still pass at verify");
+    }
+    let mut question = String::new();
+    for tail in (0..=8).rev() {
+        question = format!("{ask}\n{}", lines(tail));
+        if question.chars().count() <= QUESTION_MAX - TAG_ROOM {
+            break;
+        }
+    }
+    let a = decide::ask(
+        st,
+        "baseline",
+        "Baseline",
+        String::new(),
+        &question,
+        &[
+            (
+                "Retry",
+                "lmc runs the baseline again: pick it once you have fixed the project",
+            ),
+            ("Build anyway", anyway.as_str()),
+            ("Replan", "Withdraw approval and change the plan"),
+            ("Not yet", "Pause"),
+        ],
+    );
+    Ok(Some(verdict(st, vec![a])))
+}
+
+/// The final checks (`F1`, …) that run the plan's baseline command.
+fn same_as_baseline(plan: &Plan) -> Vec<String> {
+    let Some(b) = &plan.baseline else {
+        return vec![];
+    };
+    plan.checks
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.trim() == b.check.trim())
+        .map(|(i, _)| format!("F{}", i + 1))
+        .collect()
+}
+
+/// The final checks that failed in the latest `lmc verify`: its rows follow one another.
+fn last_verify_failures(led: &[Value]) -> Vec<String> {
+    let Some(end) = led.iter().rposition(|r| r["gate"] == "verify") else {
+        return vec![];
+    };
+    led[..=end]
+        .iter()
+        .rev()
+        .take_while(|r| r["gate"] == "verify")
+        .filter_map(|r| r["id"].as_str().map(String::from))
+        .collect()
+}
+
+/// Why verify is blocked, for the Blocked question. A failing final check that runs the baseline
+/// the human accepted with Build anyway is named: that acceptance held for the build only.
+fn verify_blocked(ctx: &Ctx, st: &State, plan: &Plan) -> String {
+    let mut why = "A final check fails while every task check passes. Fix the plan's final checks (replan) or the environment.".to_string();
+    if st
+        .baseline_run
+        .as_ref()
+        .is_some_and(|b| b.result == "accepted")
+    {
+        let failed = last_verify_failures(&ctx.ledger_of(&st.slug));
+        let all = same_as_baseline(plan);
+        let same: Vec<&str> = all
+            .iter()
+            .filter(|f| failed.contains(f))
+            .map(|f| f.as_str())
+            .collect();
+        if let (false, Some(b)) = (same.is_empty(), &plan.baseline) {
+            why += &format!(
+                " {} runs the baseline `{}`, which failed before the build; you chose Build anyway, \
+                 which let the build start but does not let a final check fail.",
+                id_list(&same),
+                plain(&b.check, 160)
+            );
+        }
+    }
+    why
+}
+
 fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
-    let led = ctx.ledger();
+    if let Some(v) = baseline_step(ctx, st, plan)? {
+        return Ok(v);
+    }
+    let led = ctx.ledger_of(&st.slug);
     let mut actions = vec![];
     for id in count(st, "in_progress") {
         let s = st.tasks[&id].clone();
-        let chk = last(&led, "task-check", &id, s.start).filter(|r| r["result"] == "pass");
+        let human = plan.task(&id).is_some_and(|t| t.by_human());
+        let latest = last(&led, "task-check", &id, s.start);
+        let chk = latest.filter(|r| r["result"] == "pass");
         if let Some(chk) = chk {
             match last(&led, "review", &id, chk["seq"].as_u64()) {
                 Some(rev) if rev["result"] == "pass" => {
+                    st.review_sent.remove(&id);
                     st.tasks.get_mut(&id).unwrap().status = "passed".into();
                     ctx.record(&st.slug, "task-done", "pass", "", json!({"task": id}));
+                    record_irreversible(ctx, st, &led, &id, human, chk);
+                    drop_patches(ctx, st, Some(&id));
                 }
                 Some(rev) => {
+                    st.review_sent.remove(&id);
                     let detail = rev["detail"].as_str().unwrap_or("").to_string();
                     bounce(ctx, st, &id, &detail);
+                    drop_patches(ctx, st, Some(&id));
                 }
-                None => actions.push(reviewer_action(ctx, st, plan, &id)?),
+                // The worker's SubagentStop hook records its report. No report after a passing
+                // check: the worker was cut off between the two. The pass counts only for the
+                // files it saw, so the check runs again when they have changed since; otherwise
+                // the review goes on, and a row says why the task has no report.
+                None if !human && last(&led, "task-report", &id, s.start).is_none() => {
+                    let files = plan.task(&id).map(|t| t.files.clone()).unwrap_or_default();
+                    if chk["files_sha"].as_str() == Some(files_hash(ctx, &files).as_str()) {
+                        ctx.record(
+                            &st.slug,
+                            "task-report",
+                            "fail",
+                            NO_REPORT,
+                            json!({"task": id, "by": "lmc"}),
+                        );
+                        actions.push(review_or_pause(ctx, st, plan, &id)?);
+                    } else {
+                        actions.push(run(
+                            format!("{CLI} task check {id}"),
+                            check_timeout(plan, &id),
+                        ));
+                    }
+                }
+                None => actions.push(review_or_pause(ctx, st, plan, &id)?),
+            }
+        } else if human {
+            match latest {
+                // The human said the step is done and its check fails: the step is theirs again,
+                // and the next question says what the check printed. No return is counted.
+                Some(_) => {
+                    let s = st.tasks.get_mut(&id).unwrap();
+                    s.status = "pending".into();
+                    s.start = None;
+                    s.dispatched = false;
+                }
+                None => actions.push(run(
+                    format!("{CLI} task check {id}"),
+                    check_timeout(plan, &id),
+                )),
             }
         } else if s.dispatched {
-            bounce(ctx, st, &id, "the worker ended without a passing check");
+            // A worker that was cut off did not fail: the task starts again and no return is
+            // counted. Only once for each cut: the `task-resume` row is the new mark.
+            let mark = last(&led, "task-resume", &id, s.start)
+                .and_then(|r| r["seq"].as_u64())
+                .or(s.start);
+            if cut_off(&led, mark) {
+                ctx.record(
+                    &st.slug,
+                    "task-resume",
+                    "pass",
+                    "the worker was not started or was cut off before a passing check; the task starts again and no return is counted",
+                    json!({"task": id}),
+                );
+                actions.push(worker_action(
+                    &led,
+                    st,
+                    plan,
+                    &id,
+                    Some(
+                        "an earlier worker of this task was not started or was cut off before its check passed. The \
+                         task's files may hold its unfinished work: read them before you write",
+                    ),
+                ));
+            } else {
+                bounce(ctx, st, &id, "the worker ended without a passing check");
+            }
         } else {
             st.tasks.get_mut(&id).unwrap().dispatched = true;
-            actions.push(worker_action(ctx, st, plan, &id, None));
+            actions.push(worker_action(&led, st, plan, &id, None));
         }
     }
+    // The rows this call wrote count from here on: a task returned just now is a retry, and the
+    // question about a stuck task quotes the review that made it stuck, not the one before.
+    let led = ctx.ledger_of(&st.slug);
     for id in ready_batch(plan, st) {
-        let retry = st.tasks[&id].returns > 0;
+        // After a human Retry the counter is 0 and the attempt is still a retry.
+        let retry = st.tasks[&id].returns > 0 || !failures(&led, &id).is_empty();
         let seq = ctx.record(&st.slug, "task-start", "pass", "", json!({"task": id}));
         let s = st.tasks.get_mut(&id).unwrap();
         s.status = "in_progress".into();
         s.start = Some(seq);
         s.dispatched = true;
-        let note = retry.then(|| {
-            "the previous attempt failed; `last_failure` in the task JSON says why".to_string()
-        });
-        actions.push(worker_action(ctx, st, plan, &id, note.as_deref()));
+        // What the human decided when the task was stuck goes with the attempt.
+        let note = match (retry, s.decision.is_some()) {
+            (true, false) => {
+                Some("the previous attempt failed; `last_failure` in the task JSON says why")
+            }
+            (true, true) => Some(
+                "the previous attempt failed; `last_failure` in the task JSON says why, and `decision` is what the \
+                 human decided about it: follow it",
+            ),
+            (false, true) => Some(
+                "the task was stuck; `decision` in the task JSON is what the human decided: follow it",
+            ),
+            (false, false) => None,
+        };
+        actions.push(worker_action(&led, st, plan, &id, note));
     }
     write_diagram_quiet(ctx, st, plan);
     if !actions.is_empty() {
@@ -777,6 +2473,13 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
     }
     if st.tasks.values().all(|s| s.status == "passed") {
         return Ok(verdict(st, vec![run(format!("{CLI} verify"), 600_000)]));
+    }
+    // The human's own steps come when no agent has work left: they are asked once for every step
+    // that is ready, not once per step while workers still run.
+    let mine = ready_human(plan, st);
+    if !mine.is_empty() {
+        let a = manual_ask(ctx, st, plan, &led, &mine);
+        return Ok(verdict(st, vec![a]));
     }
     let stuck: Vec<String> = st
         .tasks
@@ -793,19 +2496,72 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                             || r["gate"] == "task-return")
                 })
                 .and_then(|r| r["detail"].as_str())
-                .unwrap_or("")
-                .to_string();
-            format!("- {id} {} after {} return(s): {why}", s.status, s.returns)
+                .map(why_text)
+                .unwrap_or_default();
+            let what = if s.status == "blocked" {
+                "is blocked".to_string()
+            } else {
+                // Every return the ledger has: a Retry starts the cap's counter again, not this.
+                format!(
+                    "was returned {}",
+                    n(returns_total(&led, id).max(s.returns as usize), "time")
+                )
+            };
+            if why.is_empty() {
+                format!("- {id} {what}.")
+            } else {
+                format!("- {id} {what}: {why}")
+            }
         })
         .collect();
+    // The human typed their own answer: it is their decision, and they say how lmc uses it.
+    if let Some(text) = st.typed.clone() {
+        let question = format!(
+            "You typed: \"{}\" How should lmc use it?",
+            sentences(&text, TYPED_MAX)
+        );
+        let a = decide::ask(
+            st,
+            "typed",
+            "Your answer",
+            String::new(),
+            &question,
+            &[
+                (
+                    RETRY_WITH,
+                    "Start each stuck task again; its worker and reviewer get your words as your decision",
+                ),
+                (
+                    REPLAN_WITH,
+                    "Withdraw approval; the planner changes the plan as your words say",
+                ),
+                ("Not yet", "Pause; your words are dropped"),
+            ],
+        );
+        return Ok(verdict(st, vec![a]));
+    }
+    // The list is in the question: the human must see which tasks are stuck and why, whatever
+    // the session printed before it asked.
+    let question = format!(
+        "{}:\n{}\nHow should the build continue? If a task waits for your decision, type it.",
+        if stuck.len() == 1 {
+            "1 task is stuck".to_string()
+        } else {
+            format!("{} tasks are stuck", stuck.len())
+        },
+        stuck.join("\n")
+    );
     let a = decide::ask(
         st,
         "stuck",
         "Stuck tasks",
-        format!("These tasks need a human decision:\n{}", stuck.join("\n")),
-        "How should the build continue?",
+        String::new(),
+        &question,
         &[
-            ("Retry", "Reset the stuck tasks' returns and try again"),
+            (
+                "Retry",
+                "Start each stuck task again; first do what a blocked task waits for",
+            ),
             ("Replan", "Withdraw approval and change the plan"),
             ("Abandon", "End the feature"),
             ("Not yet", "Pause"),
@@ -813,6 +2569,12 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
     );
     Ok(verdict(st, vec![a]))
 }
+
+/// The two uses of a typed answer to the question about stuck tasks.
+const RETRY_WITH: &str = "Retry with it";
+const REPLAN_WITH: &str = "Replan with it";
+/// The most of a typed answer its question quotes; lmc keeps and passes on the whole text.
+const TYPED_MAX: usize = 400;
 
 /// A failed review or a worker that stopped without a pass: return the task, escalate at the cap.
 fn bounce(ctx: &Ctx, st: &mut State, id: &str, detail: &str) {
@@ -836,21 +2598,30 @@ fn bounce(ctx: &Ctx, st: &mut State, id: &str, detail: &str) {
     );
 }
 
+/// Show task status in the diagram. A drawing lmc did not lay out (the drawio skill's) is kept
+/// and only its task nodes are recoloured; lmc's own layout is redrawn.
 fn write_diagram_quiet(ctx: &Ctx, st: &State, plan: &Plan) {
-    let _ = fs::write(
-        ctx.work(st).join("plan.drawio"),
-        diagram::render(plan, st, &[]),
-    );
+    let path = ctx.work(st).join("plan.drawio");
+    let body = match fs::read_to_string(&path) {
+        Ok(xml) if !xml.contains(diagram::LMC_HOST) && diagram::check(&xml, plan).is_empty() => {
+            diagram::recolour(&xml, plan, st)
+        }
+        _ => diagram::render(plan, st, &[]),
+    };
+    let _ = fs::write(path, body);
 }
 
 fn next_final(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
-    let led = ctx.ledger();
+    let led = ctx.ledger_of(&st.slug);
     let Some(rev) = last(&led, "review", "FINAL", st.verify_seq) else {
-        return Ok(verdict(st, vec![reviewer_action(ctx, st, plan, "FINAL")?]));
+        let a = review_or_pause(ctx, st, plan, "FINAL")?;
+        return Ok(verdict(st, vec![a]));
     };
+    st.review_sent.remove("FINAL");
+    // The review is recorded: nothing reads its diff again.
+    drop_patches(ctx, st, Some("FINAL"));
     if rev["result"] == "pass" {
         let tier = st.approved.as_ref().map_or(0, |a| a.tier);
-        st.phase = if tier == 0 { "done" } else { "signoff" }.into();
         ctx.record(
             &st.slug,
             "final",
@@ -858,6 +2629,13 @@ fn next_final(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
             &format!("tier {tier}"),
             json!({}),
         );
+        if tier == 0 {
+            finish(ctx, st);
+        } else {
+            st.phase = "signoff".into();
+            st.briefed = false;
+            st.refused = None;
+        }
         write_diagram_quiet(ctx, st, plan);
         return next_build(ctx, st);
     }
@@ -871,17 +2649,27 @@ fn next_final(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                 .collect()
         })
         .unwrap_or_default();
-    ctx.record(
-        &st.slug,
-        "final",
-        "fail",
-        &detail,
-        json!({"reopen": reopen}),
-    );
+    // Once per failed review: `lmc next` may run again while the human's decision is open.
+    let noted = led
+        .iter()
+        .any(|r| r["gate"] == "final" && r["seq"].as_u64() > rev["seq"].as_u64());
+    if !noted {
+        ctx.record(
+            &st.slug,
+            "final",
+            "fail",
+            &detail,
+            json!({"reopen": reopen}),
+        );
+    }
     if reopen.is_empty() {
         return Ok(stop_ask(
             st,
-            &format!("The final review failed without naming a task to reopen:\n{detail}"),
+            &format!(
+                "The final review failed without naming a task to reopen: {}",
+                why_text(&detail)
+            ),
+            false,
         ));
     }
     for id in &reopen {
@@ -891,62 +2679,359 @@ fn next_final(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
     next_building(ctx, st, plan)
 }
 
+/// The latest review row of every task and of FINAL, in that order.
+fn latest_reviews<'a>(led: &'a [Value], st: &State) -> Vec<&'a Value> {
+    st.tasks
+        .keys()
+        .map(String::as_str)
+        .chain(["FINAL"])
+        .filter_map(|id| last(led, "review", id, None))
+        .collect()
+}
+
+/// The findings the latest reviews left open: a review passes with nits, and nobody fixes them.
+/// A remark two reviews made about the same file in the same words is listed once.
+fn open_findings(led: &[Value], st: &State) -> Vec<Value> {
+    let mut out = vec![];
+    let mut seen = BTreeSet::new();
+    for r in latest_reviews(led, st) {
+        for f in r["findings"].as_array().into_iter().flatten() {
+            let words: String = f["problem"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect();
+            if !seen.insert((f["path"].as_str().unwrap_or("").to_string(), words)) {
+                continue;
+            }
+            out.push(
+                json!({"task": r["task"], "severity": f["severity"], "problem": f["problem"],
+                            "path": f["path"], "line": f["line"]}),
+            );
+        }
+    }
+    out
+}
+
+/// The most open findings the sign-off question prints in full. `signoff.md` has no limit.
+const FINDINGS_SHOWN: usize = 6;
+
+/// What the human signs: tasks, verify, review verdicts, the irreversible actions that ran, and
+/// every open finding once, on a line of its own.
+///
+/// `shown` is the most findings printed in full: `None` (signoff.md) prints every one. The
+/// question prints the first `FINDINGS_SHOWN`; for the rest it says how many each task has and
+/// that `full` (signoff.md) holds them, so the human knows what to read before signing.
+fn signoff_brief(ctx: &Ctx, st: &State, shown: Option<usize>, full: &str) -> String {
+    let led = ctx.ledger_of(&st.slug);
+    let mut s = format!(
+        "{}: {} of {} passed",
+        st.title,
+        count(st, "passed").len(),
+        n(st.tasks.len(), "task")
+    );
+    // Counted from the ledger: the state's counter starts again at a Retry and at a new approval.
+    let returned: Vec<String> = st
+        .tasks
+        .keys()
+        .map(|id| (id, returns_total(&led, id)))
+        .filter(|(_, count)| *count > 0)
+        .map(|(id, count)| format!("{id} returned {}", n(count, "time")))
+        .collect();
+    if !returned.is_empty() {
+        s += &format!(" ({})", returned.join(", "));
+    }
+    s.push('.');
+    if let Some(b) = baseline_accepted(ctx, st) {
+        s += &format!(" {b}");
+    }
+    let (replans, changed) = replan_history(&led);
+    if replans > 0 {
+        s += &format!(
+            " The plan was changed {} after its first approval{}.",
+            n(replans, "time"),
+            match changed.as_slice() {
+                [] => String::new(),
+                [one] => format!(" (your change {one})"),
+                many => format!(" (your changes {})", id_list(many)),
+            }
+        );
+    }
+    if let Some(v) = st
+        .verify_seq
+        .and_then(|seq| led.iter().find(|r| r["seq"].as_u64() == Some(seq)))
+    {
+        s += &format!(" Verify passed: {}.", v["detail"].as_str().unwrap_or(""));
+    }
+    let verdicts: Vec<String> = latest_reviews(&led, st)
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {}",
+                r["task"].as_str().unwrap_or("?"),
+                r["result"].as_str().unwrap_or("?").to_uppercase()
+            )
+        })
+        .collect();
+    s += &format!(" Reviews: {}.", verdicts.join(", "));
+    // The latest `irreversible` row of each task: who ran the action that cannot be undone.
+    let ran: Vec<String> = st
+        .tasks
+        .keys()
+        .filter_map(|id| last(&led, "irreversible", id, None))
+        .map(|r| {
+            format!(
+                "{} by {}",
+                r["task"].as_str().unwrap_or("?"),
+                if r["by"] == "human" {
+                    "a human"
+                } else {
+                    "an agent"
+                }
+            )
+        })
+        .collect();
+    if !ran.is_empty() {
+        s += &format!("\nIrreversible actions done: {}.", ran.join(", "));
+    }
+    let findings = open_findings(&led, st);
+    if findings.is_empty() {
+        s += " No open findings.";
+    } else {
+        s += &format!("\n{} not fixed:", n(findings.len(), "review finding"));
+        let shown = shown.unwrap_or(findings.len());
+        for f in findings.iter().take(shown) {
+            let at = match (f["path"].as_str(), f["line"].as_u64()) {
+                (Some(p), Some(l)) => format!(" {p}:{l}"),
+                (Some(p), None) => format!(" {p}"),
+                _ => String::new(),
+            };
+            // The finding as the hook stored it, in full: the human reads it before signing.
+            s += &format!(
+                "\n- [{} {}{at}] {}",
+                f["task"].as_str().unwrap_or("?"),
+                f["severity"].as_str().unwrap_or("finding"),
+                f["problem"].as_str().unwrap_or("").trim()
+            );
+            if !s.ends_with(['.', '…', '!', '?']) {
+                s.push('.');
+            }
+        }
+        if findings.len() > shown {
+            // In the order of the list above, each task once.
+            let mut rest: Vec<(&str, usize)> = vec![];
+            for f in &findings[shown..] {
+                let task = f["task"].as_str().unwrap_or("?");
+                match rest.iter_mut().find(|(t, _)| *t == task) {
+                    Some((_, count)) => *count += 1,
+                    None => rest.push((task, 1)),
+                }
+            }
+            let rest: Vec<String> = rest.iter().map(|(t, c)| format!("{t}: {c}")).collect();
+            s += &format!(
+                "\nAnd {} more ({}), not shown here. Read them in {full} before you sign.",
+                findings.len() - shown,
+                rest.join(", ")
+            );
+        }
+    }
+    s + &format!("\nLedger: {}.", ctx.rel(&ctx.ledger_path()))
+}
+
+/// How often the human withdrew an approval, and the changes they asked for after the first time.
+fn replan_history(led: &[Value]) -> (usize, Vec<&str>) {
+    let rows: Vec<&Value> = led.iter().filter(|r| r["gate"] == "replan").collect();
+    let Some(first) = rows.first().and_then(|r| r["seq"].as_u64()) else {
+        return (0, vec![]);
+    };
+    let changed = led
+        .iter()
+        .filter(|r| r["gate"] == "change" && r["seq"].as_u64().unwrap_or(0) > first)
+        .filter_map(|r| r["question"].as_str())
+        .collect();
+    (rows.len(), changed)
+}
+
 fn report(ctx: &Ctx, st: &State) -> Value {
-    let led = ctx.ledger();
+    let led = ctx.ledger_of(&st.slug);
+    let (replans, changed) = replan_history(&led);
     let reviews: Vec<Value> = led
         .iter()
         .filter(|r| r["gate"] == "review")
         .map(|r| json!({"task": r["task"], "result": r["result"]}))
         .collect();
-    json!({
+    // lmc commits nothing: the report names what is left in the working tree for the human. A
+    // deleted file is named as deleted, not as "changed or new".
+    let planned: BTreeSet<String> = load_plan(ctx, st)
+        .map(|p| p.tasks.into_iter().flat_map(|t| t.files).collect())
+        .unwrap_or_default();
+    // A file that was uncommitted when the feature began, and that no task lists, is not this
+    // feature's: an earlier feature left it, or the human did.
+    let (earlier, all): (Vec<String>, Vec<String>) = changed_files(ctx, st)
+        .into_iter()
+        .partition(|f| st.earlier.contains(f) && !planned.contains(f));
+    let deleted = deleted_files(ctx, &all);
+    // A file no task lists is not the planned work: a check wrote it (bytecode, a cache), or it
+    // was there before. It is named apart, so the list of the work is the work.
+    let (files, other): (Vec<String>, Vec<String>) = all
+        .iter()
+        .filter(|f| !deleted.contains(f))
+        .cloned()
+        .partition(|f| planned.is_empty() || planned.contains(f));
+    let are = |count: usize, what: &str| {
+        if count == 1 {
+            format!("1 file is {what}")
+        } else {
+            format!("{count} files are {what}")
+        }
+    };
+    let commit = if ctx.git(&["rev-parse", "--git-dir"]).is_none() {
+        "This folder is not a git repository; nothing was committed.".to_string()
+    } else if all.is_empty() && earlier.is_empty() {
+        "The working tree has no uncommitted change.".to_string()
+    } else {
+        let mut parts = vec![];
+        if !files.is_empty() {
+            parts.push(are(files.len(), "changed or new"));
+        }
+        if !deleted.is_empty() {
+            parts.push(are(deleted.len(), "deleted"));
+        }
+        if !other.is_empty() {
+            parts.push(are(
+                other.len(),
+                "in no task's list (`other_files`: for example what a check wrote)",
+            ));
+        }
+        if !earlier.is_empty() {
+            parts.push(are(
+                earlier.len(),
+                "from before this feature began (`earlier_files`: not its work)",
+            ));
+        }
+        let list = match parts.split_last() {
+            Some((last, rest)) if rest.len() > 1 => format!("{} and {last}", rest.join(", ")),
+            _ => parts.join(" and "),
+        };
+        format!("Nothing is committed: lmc never commits. {list}; review and commit them yourself.")
+    };
+    let mut v = json!({
         "title": st.title, "abandoned": st.abandoned,
-        "tasks": st.tasks.iter().map(|(k, s)| json!({"id": k, "status": s.status, "returns": s.returns})).collect::<Vec<_>>(),
-        "reviews": reviews, "signoffs": st.signoffs,
+        // Returns as the ledger counts them: the state's counter starts again at a Retry and at
+        // a new approval, and would understate the run.
+        "tasks": st.tasks.iter().map(|(k, s)| json!({"id": k, "status": s.status, "returns": returns_total(&led, k)})).collect::<Vec<_>>(),
+        "reviews": reviews, "findings": open_findings(&led, st), "signoffs": st.signoffs,
+        "files": files, "deleted": deleted, "commit": commit,
         "ledger": ctx.rel(&ctx.ledger_path()),
         "diagram": ctx.rel(&ctx.work(st).join("plan.drawio")),
-    })
+    });
+    if !other.is_empty() {
+        v["other_files"] = json!(other);
+    }
+    if !earlier.is_empty() {
+        v["earlier_files"] = json!(earlier);
+    }
+    if replans > 0 {
+        v["replans"] = json!(replans);
+        v["changes"] = json!(changed);
+    }
+    if let Some(b) = baseline_accepted(ctx, st) {
+        v["baseline"] = json!(b);
+    }
+    v
 }
 
 // ------------------------------------------------------------------ plan-phase commands
 
-pub fn cmd_answer(ctx: &Ctx, args: &[String]) -> Res<Value> {
-    if args.len() < 2 {
-        return fail("usage: lmc answer <question-id> <answer text>");
-    }
-    let mut st = ctx.state()?;
-    if !is_pre(&st) {
-        return fail("answers are taken before approval only");
-    }
-    let plan = load_plan(ctx, &st)?;
-    let (_, open, pending) = plan::triage(&plan, &st.answers);
-    let Some(q) = open.iter().chain(pending.iter()).find(|q| q.id == args[0]) else {
-        return fail(format!(
-            "{} is not an open question; `lmc next` lists them",
-            args[0]
-        ));
+/// PostToolUse on AskUserQuestion, before approval: record the human's answers to the plan's open
+/// questions as `human` rows. There is no command for this, so no model types an answer.
+///
+/// A question is matched by its exact text: an answer counts only for a question the human saw
+/// as lmc issued it. A picked option is recorded as the planner wrote it in full; typed text is
+/// recorded as typed. Returns whether the state changed, and what Claude must be told when the
+/// event answered questions but none of them is an open plan question.
+fn record_plan_answers(ctx: &Ctx, st: &mut State, ev: &Value) -> (bool, Option<String>) {
+    let Ok((plan, _)) = read_plan(ctx, st) else {
+        return (false, None);
     };
-    let text = args[1..].join(" ").trim().to_string();
-    if text.is_empty() {
-        return fail("the answer is empty");
+    let (errors, open, _) = plan::triage(&plan, &st.answers);
+    if !errors.is_empty() || open.is_empty() {
+        return (false, None);
     }
-    st.answers.insert(
-        args[0].clone(),
-        Answer {
-            text: text.clone(),
-            question: q.text.clone(),
-        },
+    let (mut changed, mut unread) = (false, vec![]);
+    for q in &open {
+        let given = decide::answer_to(ev, &q.text)
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty());
+        let Some(given) = given else {
+            if decide::asks(ev, &q.text) {
+                unread.push(q.id.clone());
+            }
+            continue;
+        };
+        let text = q
+            .options
+            .iter()
+            .find(|o| o.label == given)
+            .map_or(given, |o| o.answer.clone());
+        let seq = ctx.record(
+            &st.slug,
+            "human",
+            "pass",
+            &text,
+            json!({"question": q.id, "kind": "answer"}),
+        );
+        st.answers.insert(
+            q.id.clone(),
+            Answer {
+                text: text.clone(),
+                question: q.text.clone(),
+                seq,
+                tasks: None,
+            },
+        );
+        changed = true;
+    }
+    if changed {
+        // New answers start the planner's rounds again.
+        st.planner_rounds = 0;
+    }
+    if !unread.is_empty() {
+        ctx.record(
+            &st.slug,
+            "human-unread",
+            "fail",
+            "the AskUserQuestion event asked these plan questions but lmc found no answer to them in it",
+            json!({"questions": unread}),
+        );
+    }
+    // Answers to questions lmc did not issue in these words: nothing is recorded, and without
+    // this note the same questions would be asked again with no reason given.
+    let untagged = decide::answers_of(ev)
+        .iter()
+        .filter(|(q, _)| !decide::TAG.is_match(q))
+        .count();
+    if changed || (untagged == 0 && unread.is_empty()) {
+        return (changed, None);
+    }
+    if unread.is_empty() {
+        ctx.record(
+            &st.slug,
+            "human-unmatched",
+            "fail",
+            "the answered questions do not have the text of any open plan question",
+            json!({"answers": untagged, "open": open.len()}),
+        );
+    }
+    let note = format!(
+        "no answer was recorded: lmc matches an answer to a plan question by the question's exact text, and {} still open. \
+         Run `{}` and ask its `questions` exactly as given.",
+        if open.len() == 1 { "1 question is".to_string() } else { format!("{} questions are", open.len()) },
+        next_cmd(st)
     );
-    ctx.save(&st)?;
-    ctx.record(
-        &st.slug,
-        "answer",
-        "pass",
-        &text,
-        json!({"question": args[0]}),
-    );
-    Ok(
-        json!({"ok": true, "id": args[0], "answer": text, "after": format!("record the other answers, then run `{CLI} next`")}),
-    )
+    (false, Some(note))
 }
 
 pub fn cmd_change(ctx: &Ctx, args: &[String]) -> Res<Value> {
@@ -961,7 +3046,7 @@ pub fn cmd_change(ctx: &Ctx, args: &[String]) -> Res<Value> {
     st.pending = None;
     let id = add_change(ctx, &mut st, &text);
     ctx.save(&st)?;
-    Ok(json!({"ok": true, "id": id, "after": format!("run `{CLI} next`")}))
+    Ok(json!({"ok": true, "id": id, "after": format!("run `{}`", next_cmd(&st))}))
 }
 
 /// Record a change the human asked for before approval; the planner revises next.
@@ -970,29 +3055,37 @@ fn add_change(ctx: &Ctx, st: &mut State, text: &str) -> String {
         "C{}",
         st.answers.keys().filter(|k| k.starts_with('C')).count() + 1
     );
+    let seq = ctx.record(&st.slug, "change", "pass", text, json!({"question": id}));
     st.answers.insert(
         id.clone(),
         Answer {
             text: text.to_string(),
             question: "Change the human asked for before approval".into(),
+            seq,
+            tasks: load_plan(ctx, st).ok().map(|p| baseline_of(&p).tasks),
         },
     );
     st.revise = true;
     st.held = false;
+    st.hold_reason = None;
     st.phase = "planning".into();
-    ctx.record(&st.slug, "change", "pass", text, json!({"question": id}));
+    // New words from the human start the planner's rounds again.
+    st.planner_rounds = 0;
+    // The questions this change raises are counted from 1.
+    st.round_base = answered_questions(st);
+    st.round_after = Some("change".into());
     id
 }
 
 fn summary(ctx: &Ctx, st: &State, plan: &Plan) -> Res<String> {
     let humans = ["no human", "1 human", "2 humans"][plan.tier().clamp(0, 2) as usize];
     let mut l = vec![
-        format!("{} — tier {} ({humans} at review)", plan.title, plan.tier()),
+        format!("{} — tier {} ({humans} at review)", st.title, plan.tier()),
         format!(
-            "{} requirements, {} tasks, {} answered questions",
-            plan.requirements.len(),
-            plan.tasks.len(),
-            st.answers.len()
+            "{}, {}, {}",
+            n(plan.requirements.len(), "requirement"),
+            n(plan.tasks.len(), "task"),
+            n(st.answers.len(), "answered question")
         ),
     ];
     for t in &plan.tasks {
@@ -1012,9 +3105,8 @@ fn summary(ctx: &Ctx, st: &State, plan: &Plan) -> Res<String> {
     l.push(format!("Final checks: {}", plan.checks.join("; ")));
     for a in &plan.irreversible {
         l.push(format!(
-            "Irreversible: {} → {}",
-            a.action,
-            a.rule.as_deref().unwrap_or("UNDECIDED")
+            "Irreversible: {}",
+            plan::irreversible_line(plan, a)
         ));
     }
     l.push(format!(
@@ -1023,6 +3115,216 @@ fn summary(ctx: &Ctx, st: &State, plan: &Plan) -> Res<String> {
         ctx.rel(&ctx.work(st).join("plan.drawio"))
     ));
     Ok(l.join("\n"))
+}
+
+/// The longest decision question, tag included, that the pop-up shows whole (one of 2,062
+/// characters lost its last line).
+const QUESTION_MAX: usize = 1900;
+/// Room for the ` [lmc <id>]` tag that `decide::ask` puts at the end of a question.
+const TAG_ROOM: usize = 24;
+
+/// The most assumptions the approval question prints in full. plan.md lists every one.
+const ASSUMPTIONS_SHOWN: usize = 8;
+/// A baseline command longer than this is named in plan.md, not in the approval question.
+const BASELINE_SHOWN_MAX: usize = 120;
+
+/// The key lines of the plan, and its assumptions one per line. The approval question carries them, so the human sees
+/// what they approve in the question itself, whatever Claude printed before asking.
+fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
+    const TASKS: usize = 6;
+    const FILES: usize = 4;
+    // One name throughout: the spec's heading, as in the status, the sign-off and the report.
+    let mut s = format!(
+        "{} (tier {}, {}, {}).",
+        st.title,
+        plan.tier(),
+        n(plan.requirements.len(), "requirement"),
+        n(plan.tasks.len(), "task")
+    );
+    // After a change request the question says where the change went, so the human can check it
+    // was applied without opening plan.md.
+    let mut changed = vec![];
+    for (id, text) in changes(st) {
+        let word = Regex::new(&format!(r"\b{id}\b")).expect("an id is a valid pattern");
+        let cited: Vec<&str> = plan
+            .requirements
+            .iter()
+            .filter(|r| word.is_match(&r.spec) || word.is_match(&r.text))
+            .map(|r| r.id.as_str())
+            .collect();
+        let tasks: Vec<&str> = plan
+            .tasks
+            .iter()
+            .filter(|t| t.req.iter().any(|r| cited.contains(&r.as_str())))
+            .map(|t| t.id.as_str())
+            .collect();
+        let text = clip_words(text, 120);
+        // A change that moves tasks (a split, a merge) need cite no requirement: the tasks it
+        // changed show it was applied.
+        // Removed, added and changed tasks are named apart: a removed task is not "changed".
+        let moved: Vec<String> = st
+            .answers
+            .get(id)
+            .and_then(|a| a.tasks.as_ref())
+            .map(|was| {
+                let now = baseline_of(plan).tasks;
+                let ids: BTreeSet<&String> = was.keys().chain(now.keys()).collect();
+                let pick = |f: &dyn Fn(&String) -> bool| -> Vec<&str> {
+                    by_number(ids.iter().filter(|k| f(k)).map(|k| k.as_str()).collect())
+                };
+                let changed = pick(&|k| {
+                    was.contains_key(k) && now.contains_key(k) && was.get(k) != now.get(k)
+                });
+                let removed = pick(&|k| !now.contains_key(k));
+                let added = pick(&|k| !was.contains_key(k));
+                [("changed", changed), ("removed", removed), ("added", added)]
+                    .into_iter()
+                    .filter(|(_, ids)| !ids.is_empty())
+                    .map(|(verb, ids)| format!("{verb} {}", id_list(&ids)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        changed.push(if cited.is_empty() && !moved.is_empty() {
+            let moved: Vec<&str> = moved.iter().map(String::as_str).collect();
+            format!(" Your change {id} ('{text}') {}.", moved.join(", "))
+        } else if cited.is_empty() {
+            format!(" Your change {id} ('{text}'): no requirement cites it; check plan.md before you approve.")
+        } else {
+            format!(
+                " Your change {id} ('{text}') is in {}{}.",
+                id_list(&cited),
+                if tasks.is_empty() {
+                    String::new()
+                } else {
+                    format!(", built by {}", id_list(&tasks))
+                }
+            )
+        });
+    }
+    let head = std::mem::take(&mut s);
+    // After a replan the question says what the new plan removes, adds and builds again: the
+    // requirements that cite a change do not show what the change took away.
+    s += &replan_note(ctx, st, plan);
+    for t in plan.tasks.iter().take(TASKS) {
+        let mut files = t
+            .files
+            .iter()
+            .take(FILES)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if t.files.len() > FILES {
+            files += &format!(" +{} more", t.files.len() - FILES);
+        }
+        // A short check is shown whole. A long one is not clipped to a prefix that says nothing
+        // (five checks of one plan began `python3 -m unittest -v tests.test_… && python3 -c "…`):
+        // it is in plan.md, in full.
+        // A step the human does themselves is named as theirs: no agent is sent for it.
+        let whose = if t.by_human() {
+            " (your step, no agent)"
+        } else {
+            ""
+        };
+        if t.files.is_empty() {
+            files = "no repo file".into();
+        }
+        s += &format!(" {} {}{whose}: {files}", t.id, t.title);
+        if t.check.chars().count() <= BRIEF_CHECK_MAX && !t.check.contains('\n') {
+            s += &format!("; check `{}`", t.check);
+        } else {
+            s += "; check in plan.md";
+        }
+        s.push('.');
+    }
+    if plan.tasks.len() > TASKS {
+        s += &format!(" And {} more.", n(plan.tasks.len() - TASKS, "task"));
+    }
+    for a in &plan.irreversible {
+        s += &format!(" Irreversible: {}.", plan::irreversible_line(plan, a));
+    }
+    let md = ctx.rel(&ctx.work(st).join("plan.md"));
+    // The human approves that lmc runs it before the build, so the question names it.
+    if let Some(b) = &plan.baseline {
+        let cmd = b.check.trim();
+        s += &if cmd.chars().count() <= BASELINE_SHOWN_MAX && !cmd.contains('\n') {
+            format!(
+                " Baseline: lmc runs `{}` before the first task; it must pass on the project as it is.",
+                cmd
+            )
+        } else {
+            format!(
+                " Baseline: lmc runs the command in {md} before the first task; it must pass on the project as it is."
+            )
+        };
+    }
+    // The planner's assumptions are not asked one by one: the approval covers them, so the
+    // question lists them, each on a line of its own and in full. plan.md has every one.
+    let compose = |shown_changes: usize, shown: usize| {
+        let mut t = head.clone();
+        for c in changed.iter().take(shown_changes) {
+            t += c;
+        }
+        if changed.len() > shown_changes {
+            let more = changed.len() - shown_changes;
+            t += &format!(" And {more} more of your changes: {md} lists them under Answers.");
+        }
+        t += &s;
+        if !plan.assumptions.is_empty() {
+            t += &format!(
+                "\nAssumptions ({}), approved with the plan. To reject one, do not approve: type what to change.",
+                plan.assumptions.len()
+            );
+            for a in plan.assumptions.iter().take(shown) {
+                t += &format!("\n- {}", plain(a, usize::MAX));
+            }
+            if plan.assumptions.len() > shown {
+                let more = plan.assumptions.len() - shown;
+                t += &if shown == 0 {
+                    format!("\nThey are in {md}.")
+                } else {
+                    format!("\nAnd {more} more in {md}.")
+                };
+            }
+            t.push('\n');
+        } else {
+            t.push(' ');
+        }
+        t + &format!("Full plan, with every check: {md}.")
+    };
+    // A pop-up cuts a long question: fewer assumptions, then fewer changes, until it fits.
+    let all = ASSUMPTIONS_SHOWN.min(plan.assumptions.len());
+    let tries = (0..=all)
+        .rev()
+        .map(|k| (changed.len(), k))
+        .chain((0..changed.len()).rev().map(|c| (c, 0)));
+    let mut text = String::new();
+    for (c, k) in tries {
+        text = compose(c, k);
+        if text.chars().count() <= max {
+            break;
+        }
+    }
+    text
+}
+
+/// Every id: `R1`, `R1 and R2`, `R1, R2 and R3`.
+fn all_ids(ids: &[&str]) -> String {
+    match ids {
+        [] => String::new(),
+        [a] => a.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// `R1`, `R1 and R2`, `R1, R2 and 3 more`.
+fn id_list(ids: &[&str]) -> String {
+    match ids {
+        [a] => a.to_string(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, c] => format!("{a}, {b} and {c}"),
+        [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+        [] => String::new(),
+    }
 }
 
 pub fn cmd_summary(ctx: &Ctx, _args: &[String]) -> Res<Value> {
@@ -1051,11 +3353,11 @@ pub fn cmd_diagram(ctx: &Ctx, args: &[String]) -> Res<Value> {
         if !problems.is_empty() {
             return fail_with(
                 "the diagram does not match plan.json",
-                json!({"problems": problems, "after": format!("run `{CLI} next`")}),
+                json!({"problems": problems, "after": format!("run `{}`", next_cmd(&st))}),
             );
         }
         return Ok(
-            json!({"ok": true, "diagram": ctx.rel(&path), "after": format!("run `{CLI} next`")}),
+            json!({"ok": true, "diagram": ctx.rel(&path), "after": format!("run `{}`", next_cmd(&st))}),
         );
     }
     let (errors, open, pending) = plan::triage(&plan, &st.answers);
@@ -1066,44 +3368,89 @@ pub fn cmd_diagram(ctx: &Ctx, args: &[String]) -> Res<Value> {
     write_diagram(ctx, &st, &plan, &shown)?;
     st.diagram.ok = true;
     ctx.save(&st)?;
-    Ok(json!({"ok": true, "diagram": ctx.rel(&path), "after": format!("run `{CLI} next`")}))
+    Ok(json!({"ok": true, "diagram": ctx.rel(&path), "after": format!("run `{}`", next_cmd(&st))}))
 }
 
 // ------------------------------------------------------------------ human decisions
 
 /// A blocking problem: the human picks replan or abandon.
-fn stop_ask(st: &mut State, why: &str) -> Value {
-    let a = decide::ask(
-        st,
-        "stop",
-        "Blocked",
-        why.to_string(),
-        "The build cannot continue as approved. What now?",
-        &[
-            ("Replan", "Withdraw approval and change the plan"),
-            ("Abandon", "End the feature"),
-            (
-                "Not yet",
-                "Pause; fix it outside, then tell Claude to continue",
-            ),
-        ],
-    );
+/// The stop option that puts back the approved plan.
+const RESTORE: &str = "Restore the approved plan";
+
+/// A change outside lmc gets one failed row when lmc finds it, not one per `lmc next`.
+fn raise_alarm(ctx: &Ctx, st: &mut State, gate: &str, why: &str) {
+    if st.alarm.as_deref() != Some(why) {
+        ctx.record(&st.slug, gate, "fail", why, json!({}));
+        st.alarm = Some(why.to_string());
+    }
+}
+
+/// The change outside lmc is resolved: one passing row says so.
+fn clear_alarm(ctx: &Ctx, st: &mut State, gate: &str, how: &str) {
+    if st.alarm.take().is_some() {
+        ctx.record(&st.slug, gate, "pass", how, json!({}));
+    }
+}
+
+/// A blocking problem: the human picks replan or abandon, or restores the approved plan when
+/// `restore` is set.
+fn stop_ask(st: &mut State, why: &str, restore: bool) -> Value {
+    // The reason is in the question: the human must see it, whatever the session printed first.
+    let mut question = sentences(why, 1400);
+    if !question.ends_with(['.', '…', '!', '?']) {
+        question.push('.');
+    }
+    question += " The build cannot continue as approved. What now?";
+    let mut options = vec![];
+    if restore {
+        options.push((
+            RESTORE,
+            "Put back the approved plan.json and spec.md and go on building",
+        ));
+    }
+    options.extend([
+        ("Replan", "Withdraw approval and change the plan"),
+        ("Abandon", "End the feature"),
+        ("Not yet", "Pause; fix it outside, then say continue"),
+    ]);
+    let a = decide::ask(st, "stop", "Blocked", String::new(), &question, &options);
     verdict(st, vec![a])
 }
 
 /// PostToolUse on AskUserQuestion: record the human's answer and act on it at once.
-pub fn on_answer(ctx: &Ctx, ev: &Value) -> Res<()> {
+/// Returns what Claude must be told when an answer could not be used.
+pub fn on_answer(ctx: &Ctx, ev: &Value) -> Res<Option<String>> {
     let mut st = ctx.state()?;
-    decide::record_answer(ctx, &st, ev);
-    if let Some((kind, answer)) = decide::take(ctx, &mut st) {
-        apply(ctx, &mut st, &kind, &answer)?;
-        ctx.save(&st)?;
+    let mut note = decide::record_answer(ctx, &st, ev);
+    if is_pre(&st) {
+        let (changed, unmatched) = record_plan_answers(ctx, &mut st, ev);
+        if changed {
+            ctx.save(&st)?;
+        }
+        note = note.or(unmatched);
     }
-    Ok(())
+    if let Some((kind, answer)) = decide::take(ctx, &mut st) {
+        let unused = apply(ctx, &mut st, &kind, &answer)?;
+        ctx.save(&st)?;
+        note = note.or(unused);
+    }
+    Ok(note)
 }
 
-/// Act on the human's answer to a decision.
-fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<()> {
+/// Act on the human's answer to a decision. Returns what Claude must be told when lmc could not
+/// act on it.
+fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<Option<String>> {
+    if kind == "signoff" {
+        // The human has seen the brief; a refusal is said once, in the question that follows it.
+        st.briefed = true;
+        st.refused = None;
+    }
+    // What the human typed about the stuck tasks is used once, by the answer that says how.
+    let typed = if kind == "typed" {
+        st.typed.take()
+    } else {
+        None
+    };
     match (kind, answer) {
         (_, "Not yet") => st.held = true,
         ("approve", "Approve") => approve_plan(ctx, st)?,
@@ -1111,72 +3458,351 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<()> {
             add_change(ctx, st, text);
         }
         ("seal", "Accept it") => {
+            // The row says what the human accepted, so an edited row is not accepted blind.
+            let what = ctx
+                .broken_seal()
+                .and_then(|w| w.split_once(": ").map(|(_, w)| w.to_string()));
             ctx.reseal();
+            st.alarm = None;
             ctx.record(
                 &st.slug,
                 "reseal",
                 "pass",
-                "the human accepted .checkpoint/ as it is",
+                &match what {
+                    Some(w) => format!("the human accepted .checkpoint/ as it is: {w}"),
+                    None => "the human accepted .checkpoint/ as it is".into(),
+                },
                 json!({}),
             );
         }
         ("seal", "Abandon") => {
             ctx.reseal();
+            st.alarm = None;
             abandon(ctx, st);
         }
+        ("stop", RESTORE) => restore_approved(ctx, st),
         (_, "Replan") if !is_pre(st) => {
-            st.phase = "planning".into();
-            st.approved = None;
-            st.revise = true;
-            st.held = true;
-            st.diagram = DiagramState::default();
-            ctx.record(&st.slug, "replan", "pass", "approval withdrawn", json!({}));
+            // The words the human said with the request to replan are their change: the planner
+            // revises at once, with no pause that asks for them again.
+            let words = if kind == "replan" {
+                st.replan_with.take()
+            } else {
+                None
+            };
+            withdraw(ctx, st);
+            if let Some(w) = words {
+                add_change(ctx, st, &w);
+            }
+        }
+        // The typed words are the change: the planner revises at once, with no pause that asks
+        // for them again.
+        ("typed", REPLAN_WITH) if typed.is_some() && !is_pre(st) => {
+            withdraw(ctx, st);
+            add_change(ctx, st, typed.as_deref().unwrap_or_default());
         }
         (_, "Abandon") => abandon(ctx, st),
-        ("stuck", "Retry") => {
-            for (id, t) in st.tasks.iter_mut() {
-                if t.status == "escalated" || t.status == "blocked" {
-                    *t = TaskState {
-                        status: "pending".into(),
-                        ..Default::default()
-                    };
-                    ctx.record(
+        ("stuck", "Retry") => retry_stuck(ctx, st, None),
+        // The human fixed the project: the next `lmc next` runs the baseline step again.
+        ("baseline", "Retry") if st.phase == "building" => st.baseline_run = None,
+        // The human accepts the failure; their `human` row records it, and the build starts.
+        ("baseline", "Build anyway") if st.phase == "building" => {
+            if let Some(b) = st.baseline_run.as_mut() {
+                b.result = "accepted".into();
+            }
+        }
+        ("typed", RETRY_WITH) if typed.is_some() => retry_stuck(ctx, st, typed),
+        // Typed text about stuck tasks is the human's decision, not a pause: the next question
+        // asks how lmc uses it.
+        ("stuck" | "typed", text) if st.phase == "building" && !text.is_empty() => {
+            st.typed = Some(text.to_string());
+        }
+        ("manual", "Done") if st.phase == "building" => {
+            // The human did their steps: each one is started now, and `lmc next` runs its check.
+            if let Ok(plan) = load_plan(ctx, st) {
+                for id in ready_human(&plan, st) {
+                    let seq = ctx.record(
                         &st.slug,
-                        "task-reset",
+                        "task-start",
                         "pass",
-                        "human retry",
-                        json!({"task": id}),
+                        "the human did the step; lmc runs its check",
+                        json!({"task": id, "by": "human"}),
                     );
+                    let s = st.tasks.get_mut(&id).unwrap();
+                    s.status = "in_progress".into();
+                    s.start = Some(seq);
+                    s.dispatched = true;
                 }
             }
         }
         ("signoff", name) if st.phase == "signoff" && !name.is_empty() => {
-            if st.signoffs.iter().any(|s| s == name) {
+            // Two sign-offs are two people: a name that differs only in case, spacing or
+            // punctuation is the same signer. lmc cannot verify who typed a name.
+            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            let key = signer_key(&name);
+            let earlier = st.signoffs.iter().find(|s| signer_key(s) == key).cloned();
+            if key.is_empty() {
+                ctx.record(
+                    &st.slug,
+                    "signoff",
+                    "fail",
+                    &format!("{name:?} is not a name"),
+                    json!({}),
+                );
+            } else if let Some(earlier) = earlier {
                 ctx.record(
                     &st.slug,
                     "signoff",
                     "fail",
                     &format!("{name} already signed off"),
-                    json!({}),
+                    json!({"signed_as": earlier}),
                 );
+                st.refused = Some(earlier);
             } else {
-                st.signoffs.push(name.to_string());
-                ctx.record(&st.slug, "signoff", "pass", name, json!({}));
+                st.signoffs.push(name.clone());
+                let evidence = signer_evidence(ctx);
+                ctx.record(
+                    &st.slug,
+                    "signoff",
+                    "pass",
+                    &name,
+                    json!({"evidence": evidence}),
+                );
                 if st.signoffs.len() as i64 >= st.approved.as_ref().map_or(0, |a| a.tier) {
-                    st.phase = "done".into();
+                    finish(ctx, st);
                 }
             }
         }
         ("resume", _) => {}
+        // Typed words in place of an option: lmc cannot act on them, and Claude must not guess.
+        ("stop" | "seal" | "baseline", text) if !text.is_empty() => {
+            st.held = true;
+            return Ok(Some(format!(
+                "lmc did not use the human's typed answer {text:?}: only the question's options act on it. \
+                 Nothing changed and the feature is paused. Tell the human so, and that saying continue asks \
+                 the question again with its options. Then end your turn: do not edit files, read .checkpoint/ \
+                 or run other commands to act on the words."
+            )));
+        }
         _ => st.held = true, // an answer lmc cannot act on: wait for the human
     }
-    Ok(())
+    Ok(None)
+}
+
+/// The human withdraws the approval: the plan can change, and nothing runs until it is approved
+/// again.
+fn withdraw(ctx: &Ctx, st: &mut State) {
+    st.phase = "planning".into();
+    st.approved = None;
+    st.revise = true;
+    st.held = true;
+    st.diagram = DiagramState::default();
+    st.round_base = answered_questions(st);
+    st.round_after = None;
+    st.briefed = false;
+    st.typed = None;
+    st.replan_with = None;
+    ctx.record(&st.slug, "replan", "pass", "approval withdrawn", json!({}));
+    // Before any task started the project is still as it was: the baseline step runs again
+    // after the new approval. Once one has, work in progress may fail it for good reason.
+    if !any_task_started(&ctx.ledger_of(&st.slug)) {
+        st.baseline_run = None;
+    }
+    // Nothing runs while the plan changes: a task the replan interrupted is pending again, and
+    // the ledger closes its task-start row.
+    for (id, t) in st.tasks.iter_mut() {
+        if t.status == "in_progress" {
+            t.status = "pending".into();
+            t.start = None;
+            t.dispatched = false;
+            ctx.record(
+                &st.slug,
+                "task-reset",
+                "pass",
+                "the approval was withdrawn while the task ran",
+                json!({"task": id, "why": "replan"}),
+            );
+        }
+    }
+    // The loop that asked goes on in the plan stage: see `cmd_next`.
+    if st.stage.as_deref() == Some("build") {
+        st.stage = Some("plan".into());
+        st.replanned = true;
+    }
+    release_rules(ctx, st);
+}
+
+/// The human's Retry: each stuck task starts again. With `decision`, their typed words go with
+/// the task to its next worker and reviewer; an earlier decision stays in force beside it.
+fn retry_stuck(ctx: &Ctx, st: &mut State, decision: Option<String>) {
+    for (id, t) in st.tasks.iter_mut() {
+        if t.status == "escalated" || t.status == "blocked" {
+            let said = match (t.decision.take(), &decision) {
+                (Some(old), Some(new)) => Some(format!("{old}\n{new}")),
+                (old, new) => new.clone().or(old),
+            };
+            *t = TaskState {
+                status: "pending".into(),
+                decision: said,
+                ..Default::default()
+            };
+            let mut extra = json!({"task": id});
+            if let Some(d) = &decision {
+                extra["decision"] = json!(d);
+            }
+            ctx.record(&st.slug, "task-reset", "pass", "human retry", extra);
+        }
+    }
 }
 
 fn abandon(ctx: &Ctx, st: &mut State) {
+    // The row says where the feature stood: the phase and how far each task got.
+    let passed = st.tasks.values().filter(|t| t.status == "passed").count();
+    let detail = format!(
+        "abandoned while {}; {passed} of {} passed",
+        st.phase,
+        n(st.tasks.len(), "task")
+    );
+    let tasks: BTreeMap<&String, &String> =
+        st.tasks.iter().map(|(id, t)| (id, &t.status)).collect();
+    ctx.record(
+        &st.slug,
+        "abandon",
+        "pass",
+        &detail,
+        json!({"phase": st.phase, "tasks": tasks}),
+    );
     st.phase = "done".into();
     st.abandoned = true;
-    ctx.record(&st.slug, "abandon", "pass", "", json!({}));
+    release_rules(ctx, st);
+    drop_patches(ctx, st, None);
+}
+
+/// A signer's name without case, spacing and punctuation: `dana  okafor.` is `Dana Okafor`.
+fn signer_key(name: &str) -> String {
+    name.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// What a passing sign-off row records beside the typed name: the project's git user name, left
+/// out when there is none, and the operating-system user that runs lmc. This is evidence, not
+/// authentication: it names this machine's accounts, not the person who typed the name.
+fn signer_evidence(ctx: &Ctx) -> Value {
+    let word = |s: String| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    let mut ev = serde_json::Map::new();
+    if let Some(name) = ctx.git(&["config", "user.name"]).and_then(word) {
+        ev.insert("git_user".into(), json!(name));
+    }
+    let os = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| word(String::from_utf8_lossy(&o.stdout).into_owned()))
+        .or_else(|| {
+            ["USER", "USERNAME"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().and_then(word))
+        });
+    if let Some(os) = os {
+        ev.insert("os_user".into(), json!(os));
+    }
+    Value::Object(ev)
+}
+
+/// The feature is complete: the ledger gets its closing row, the rules of its irreversible
+/// actions come out of force, and the review diffs go.
+fn finish(ctx: &Ctx, st: &mut State) {
+    let tier = st.approved.as_ref().map_or(0, |a| a.tier);
+    let detail = if st.signoffs.is_empty() {
+        format!("tier {tier}: complete, no sign-off needed")
+    } else {
+        format!(
+            "tier {tier}: complete, signed off by {}",
+            st.signoffs.join(" and ")
+        )
+    };
+    st.phase = "done".into();
+    ctx.record(
+        &st.slug,
+        "done",
+        "pass",
+        &detail,
+        json!({"tier": tier, "signoffs": st.signoffs}),
+    );
+    release_rules(ctx, st);
+    drop_patches(ctx, st, None);
+}
+
+/// At approval the rule of every irreversible action comes into force: the PreToolUse hook
+/// enforces it from the state, and Claude Code enforces it from `.claude/settings.json`
+/// (`permissions.deny` or `permissions.ask`). Each rule is a `rule` row in the ledger.
+fn install_rules(ctx: &Ctx, st: &mut State, plan: &Plan) {
+    let parsed: Vec<(&plan::Irreversible, plan::Rule)> = plan
+        .irreversible
+        .iter()
+        .filter_map(|a| Some((a, plan::Rule::parse(a.rule_text()?).ok()?)))
+        .collect();
+    let wanted: Vec<(&str, String)> = parsed
+        .iter()
+        .map(|(_, r)| (r.mode.as_str(), r.permission()))
+        .collect();
+    let (added, problem) = match crate::settings::install(&ctx.root, &wanted) {
+        Ok(added) => (added, None),
+        Err(b) => (vec![], Some(b.reason)),
+    };
+    st.rules = parsed
+        .iter()
+        .map(|(a, r)| ActiveRule {
+            rule: a.rule_text().unwrap_or("").to_string(),
+            action: a.action.clone(),
+            task: a.task_id().map(String::from),
+            installed: added
+                .iter()
+                .any(|(m, p)| *m == r.mode && *p == r.permission()),
+        })
+        .collect();
+    for a in &st.rules {
+        let question = plan::rule_question(&a.action);
+        ctx.record(
+            &st.slug,
+            "rule",
+            "pass",
+            &a.rule,
+            json!({"action": a.action, "task": a.task,
+                   "question": st.answers.contains_key(&question).then_some(question),
+                   "settings": problem.clone().unwrap_or_else(|| ".claude/settings.json".into())}),
+        );
+    }
+}
+
+/// The rules go out of force: approval was withdrawn, or the feature ended. lmc takes back out
+/// of `.claude/settings.json` only what it put there.
+fn release_rules(ctx: &Ctx, st: &mut State) {
+    if st.rules.is_empty() {
+        return;
+    }
+    let parsed: Vec<plan::Rule> = st
+        .rules
+        .iter()
+        .filter(|a| a.installed)
+        .filter_map(|a| plan::Rule::parse(&a.rule).ok())
+        .collect();
+    let mine: Vec<(&str, String)> = parsed
+        .iter()
+        .map(|r| (r.mode.as_str(), r.permission()))
+        .collect();
+    let removed = crate::settings::remove(&ctx.root, &mine).unwrap_or(0);
+    ctx.record(
+        &st.slug,
+        "rule-end",
+        "pass",
+        &format!("{} no longer in force", n(st.rules.len(), "rule")),
+        json!({"settings_removed": removed}),
+    );
+    st.rules.clear();
 }
 
 fn approve_plan(ctx: &Ctx, st: &mut State) -> Res<()> {
@@ -1194,45 +3820,178 @@ fn approve_plan(ctx: &Ctx, st: &mut State) -> Res<()> {
         spec: sha_file(&w.join("spec.md")).unwrap_or_default(),
         tier: plan.tier(),
         head: ctx.head(),
+        plan_text: fs::read_to_string(w.join("plan.json")).ok(),
+        spec_text: fs::read_to_string(w.join("spec.md")).ok(),
     });
+    // After a replan: a passed task the new plan leaves as it was stays passed. Every other pass
+    // is discarded, and the ledger says so.
+    let kept = kept_tasks(st, &plan);
+    let old = std::mem::take(&mut st.tasks);
+    for (id, was) in &old {
+        if was.status == "passed" && !kept.contains(id) {
+            let why = if plan.task(id).is_none() {
+                "the new plan has no such task"
+            } else if st.baseline.as_ref().and_then(|b| b.tasks.get(id))
+                == plan.task(id).map(|t| task_print(&plan, t)).as_ref()
+            {
+                "a task it builds on changed in the new plan"
+            } else {
+                "the new plan changes the task"
+            };
+            ctx.record(
+                &st.slug,
+                "task-reset",
+                "pass",
+                why,
+                json!({"task": id, "why": "replan"}),
+            );
+        }
+    }
     st.tasks = plan
         .tasks
         .iter()
         .map(|t| {
-            (
-                t.id.clone(),
-                TaskState {
+            let state = match old.get(&t.id) {
+                Some(was) if kept.contains(&t.id) => was.clone(),
+                _ => TaskState {
                     status: "pending".into(),
                     ..Default::default()
                 },
-            )
+            };
+            (t.id.clone(), state)
         })
         .collect();
+    st.baseline = Some(baseline_of(&plan));
+    st.replanned = false;
     st.phase = "building".into();
     st.verify_seq = None;
     st.verify_escalated = false;
+    st.briefed = false;
+    st.refused = None;
     write_manifest(ctx, st, &plan)?;
     ctx.record(
         &st.slug,
         "approve",
         "pass",
         &format!("tier {}", plan.tier()),
-        json!({"hash": st.approved.as_ref().map(|a| &a.plan)}),
+        // The approval covers the plan's assumptions: the row counts them, and the pinned plan
+        // (its hash) holds each one.
+        json!({"hash": st.approved.as_ref().map(|a| &a.plan), "kept": kept,
+               "assumptions": plan.assumptions.len()}),
     );
+    install_rules(ctx, st, &plan);
     Ok(())
 }
 
 /// The human asks to continue after "Not yet".
 pub fn cmd_resume(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     let mut st = ctx.state()?;
+    // The ledger shows that a pause ended and how; a resume with nothing paused is not a row.
+    if st.held {
+        ctx.record(
+            &st.slug,
+            "resume",
+            "pass",
+            "the pause ended with `lmc resume`",
+            json!({"phase": st.phase}),
+        );
+    }
     st.held = false;
+    st.hold_reason = None;
     st.pending = None;
     ctx.save(&st)?;
     cmd_next(ctx, &[])
 }
 
+/// `lmc pause`: the human asked in words to stop for now. Only a message the human typed since
+/// the last `lmc next` allows it, so the coordinator cannot pause the work on its own. One `stop`
+/// row (`why: stop`) records the pause; the Stop hook then lets every turn end, and `lmc next`
+/// starts nothing until the human writes again.
+pub fn cmd_pause(ctx: &Ctx, _args: &[String]) -> Res<Value> {
+    let mut st = ctx.state()?;
+    if st.phase == "done" {
+        return fail(format!(
+            "{} is finished: there is nothing to pause",
+            st.title
+        ));
+    }
+    if !st.prompted && !st.paused {
+        return fail(format!(
+            "lmc pauses only when the human asks, and the human has written nothing since the last `lmc next`. \
+             Go on with the loop: run `{}`.",
+            next_cmd(&st)
+        ));
+    }
+    let (work, resume) = if is_pre(&st) {
+        ("plan", "/lmc-sdlc:plan")
+    } else {
+        ("build", "/lmc-sdlc:run")
+    };
+    if !st.paused {
+        let done = st.tasks.values().filter(|s| s.status == "passed").count();
+        let agents = in_flight(ctx, &st);
+        ctx.record(
+            &st.slug,
+            "stop",
+            "hold",
+            &format!(
+                "the human paused the {work} ({done}/{} tasks, phase {})",
+                st.tasks.len(),
+                st.phase
+            ),
+            json!({"session": st.session, "tasks": Some(&agents).filter(|a| !a.is_empty()),
+                   "why": "stop"}),
+        );
+    }
+    st.paused = true;
+    st.prompted = false;
+    ctx.save(&st)?;
+    let message = format!(
+        "The {work} is paused, and `{resume}` resumes it. An agent already at work may still finish; its result \
+         is recorded."
+    );
+    Ok(verdict(&st, vec![wait_human(message, vec![next_cmd(&st)])]))
+}
+
+/// The confirmations `lmc replan` and `lmc abandon` ask: kind, question, the yes option, what it does.
+const CONFIRM: [(&str, &str, &str, &str); 2] = [
+    (
+        "replan",
+        "Withdraw the approval and change the plan? A passed task that the new plan leaves as it is stays passed; a task the plan changes is built again, and so is a task in progress now, which stops.",
+        "Replan",
+        "Withdraw approval",
+    ),
+    (
+        "abandon",
+        "Abandon this feature? lmc ends it and commits nothing: the files it built stay as they are, uncommitted, in the working tree, for you to keep or discard.",
+        "Abandon",
+        "End the feature now",
+    ),
+];
+
+fn confirm_ask(st: &mut State, kind: &str) -> Value {
+    let (_, prompt, yes, does) = CONFIRM
+        .iter()
+        .find(|c| c.0 == kind)
+        .copied()
+        .unwrap_or(CONFIRM[1]);
+    // The human confirms the change they asked for too, word for word.
+    let prompt = match (kind, &st.replan_with) {
+        ("replan", Some(w)) => format!("{prompt} Your change: '{}'.", plain(w, 300)),
+        _ => prompt.to_string(),
+    };
+    decide::ask(
+        st,
+        kind,
+        "Confirm",
+        String::new(),
+        &prompt,
+        &[(yes, does), ("Keep going", "Change nothing")],
+    )
+}
+
 /// The human asks to replan or abandon; lmc confirms with them through AskUserQuestion.
-fn confirm_cmd(ctx: &Ctx, kind: &str, prompt: &str, yes: (&str, &str)) -> Res<Value> {
+fn confirm_cmd(ctx: &Ctx, kind: &str, words: &[String]) -> Res<Value> {
     let mut st = ctx.state()?;
     if st.phase == "done" {
         return fail("the feature is done");
@@ -1240,34 +3999,20 @@ fn confirm_cmd(ctx: &Ctx, kind: &str, prompt: &str, yes: (&str, &str)) -> Res<Va
     if kind == "replan" && is_pre(&st) {
         return fail("the plan is not approved yet; tell Claude the change (`lmc change`)");
     }
-    let a = decide::ask(
-        &mut st,
-        kind,
-        "Confirm",
-        String::new(),
-        prompt,
-        &[yes, ("Keep going", "Change nothing")],
-    );
+    if kind == "replan" {
+        st.replan_with = Some(words.join(" ").trim().to_string()).filter(|w| !w.is_empty());
+    }
+    let a = confirm_ask(&mut st, kind);
     ctx.save(&st)?;
     Ok(verdict(&st, vec![a]))
 }
 
-pub fn cmd_replan(ctx: &Ctx, _args: &[String]) -> Res<Value> {
-    confirm_cmd(
-        ctx,
-        "replan",
-        "Withdraw the approval and change the plan?",
-        ("Replan", "Withdraw approval"),
-    )
+pub fn cmd_replan(ctx: &Ctx, args: &[String]) -> Res<Value> {
+    confirm_cmd(ctx, "replan", args)
 }
 
 pub fn cmd_abandon(ctx: &Ctx, _args: &[String]) -> Res<Value> {
-    confirm_cmd(
-        ctx,
-        "abandon",
-        "Abandon this feature?",
-        ("Abandon", "End the feature now"),
-    )
+    confirm_cmd(ctx, "abandon", &[])
 }
 
 // ------------------------------------------------------------------ build-phase commands
@@ -1312,10 +4057,15 @@ pub fn cmd_task(ctx: &Ctx, args: &[String]) -> Res<Value> {
                 "task-check",
                 result,
                 &tail(&out, 20),
-                json!({"task": id, "exit": code, "head": ctx.head()}),
+                json!({"task": id, "exit": code, "head": ctx.head(), "files_sha": files_hash(ctx, &t.files)}),
             );
             let mut v = json!({"ok": code == 0, "task": id, "exit": code, "tail": tail(&out, 40)});
-            if code != 0 {
+            if code != 0 && t.by_human() {
+                v["reason"] = json!(format!(
+                    "{id} check failed (exit {code}); the step is the human's to do, so change nothing and run `{}`",
+                    next_cmd(&st)
+                ));
+            } else if code != 0 {
                 v["reason"] = json!(format!(
                     "{id} check failed (exit {code}); fix the code, never the check, and rerun"
                 ));
@@ -1356,18 +4106,23 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
             );
         }
     }
+    // A final check is named by its number (`F1`, as in plan.md). Its command is printed only
+    // when it fails: a passing check's command is text nobody in the session needs again.
     let mut final_fail = vec![];
-    for c in &plan.checks {
+    for (i, c) in plan.checks.iter().enumerate() {
+        let fid = format!("F{}", i + 1);
         let (code, out) = run_shell(&ctx.root, c, 1800);
-        results.push(json!({"check": c, "exit": code}));
+        results.push(json!({"check": fid, "exit": code}));
         if code != 0 {
-            final_fail.push(json!({"check": c, "tail": tail(&out, 40)}));
+            // The end of the output only: the coordinator acts on none of it, and the ledger row
+            // below keeps more for the question the human is asked.
+            final_fail.push(json!({"check": fid, "command": c, "tail": tail(&out, 8)}));
             ctx.record(
                 &st.slug,
                 "verify",
                 "fail",
                 &tail(&out, 20),
-                json!({"check": c}),
+                json!({"check": c, "id": fid}),
             );
         }
     }
@@ -1389,37 +4144,132 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
         .into();
         st.verify_escalated = reopened.is_empty();
         ctx.save(&st)?;
+        results.retain(|r| r["exit"] != 0);
         return fail_with(
             "verification failed",
-            json!({"results": results, "reopened": reopened, "final_failures": final_fail, "after": format!("run `{CLI} next`")}),
+            json!({"failed": results, "reopened": reopened, "final_failures": final_fail, "after": format!("run `{}`", next_cmd(&st))}),
         );
     }
     st.verify_escalated = false;
     st.phase = "final_review".into();
+    let all_files: Vec<String> = plan
+        .tasks
+        .iter()
+        .flat_map(|t| t.files.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let passed = format!(
+        "{} and {}",
+        n(plan.tasks.len(), "task check"),
+        n(plan.checks.len(), "final check")
+    );
     st.verify_seq = Some(ctx.record(
         &st.slug,
         "verify",
         "pass",
-        &format!("{} checks", results.len()),
-        json!({"head": ctx.head()}),
+        &passed,
+        json!({"head": ctx.head(), "files_sha": files_hash(ctx, &all_files)}),
     ));
     ctx.save(&st)?;
     Ok(
-        json!({"ok": true, "results": results, "phase": "final_review", "after": format!("run `{CLI} next`")}),
+        json!({"ok": true, "passed": passed, "phase": "final_review", "after": format!("run `{}`", next_cmd(&st))}),
     )
 }
 
 pub fn cmd_status(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     if !ctx.has_state() {
-        return Ok(json!({"ok": true, "active": false}));
+        return Ok(json!({"ok": true, "active": false,
+            "message": "No feature is active. Plan one with /lmc-sdlc:plan <spec-path>."}));
     }
     let st = ctx.state()?;
     let done = st.tasks.values().filter(|s| s.status == "passed").count();
+    let tampered = tampered(ctx, &st);
+    // Before approval the tasks are in the plan, not in the state: count them and the open
+    // questions there. `None` when there is no plan yet, or it does not validate.
+    let draft = read_plan(ctx, &st)
+        .ok()
+        .filter(|_| is_pre(&st))
+        .and_then(|(p, _)| {
+            let (errors, open, _) = plan::triage(&p, &st.answers);
+            errors.is_empty().then_some((p.tasks.len(), open.len()))
+        });
+    // `returns` is what the ledger counts over the whole feature, as in the sign-off brief and
+    // the final report.
+    let led = ctx.ledger_of(&st.slug);
+    let mut tasks = json!(st.tasks);
+    for id in st.tasks.keys() {
+        let total = returns_total(&led, id);
+        if total > 0 {
+            tasks[id]["returns"] = json!(total);
+        }
+    }
     Ok(
-        json!({"ok": true, "active": st.phase != "done", "slug": st.slug, "title": st.title, "phase": st.phase,
-              "tasks": st.tasks, "done": done, "total": st.tasks.len(), "signoffs": st.signoffs,
-              "tampered": tampered(ctx, &st), "actionable": actionable(ctx, &st)}),
+        json!({"ok": true, "active": st.phase != "done", "message": status_message(&st, done, tampered.as_deref(), draft, baseline_accepted(ctx, &st)),
+              "slug": st.slug, "title": st.title, "phase": st.phase,
+              "tasks": tasks, "done": done, "total": st.tasks.len(), "signoffs": st.signoffs,
+              "planned_tasks": draft.map(|d| d.0), "open_questions": draft.map(|d| d.1),
+              "tampered": tampered, "actionable": actionable(ctx, &st)}),
     )
+}
+
+/// The status in words, for the human: what is active, how far it is, and what happens next.
+/// `draft` is the plan before approval: its task count and its open questions.
+fn status_message(
+    st: &State,
+    done: usize,
+    tampered: Option<&str>,
+    draft: Option<(usize, usize)>,
+    baseline: Option<String>,
+) -> String {
+    let mut s = format!("{} ({}): ", st.title, st.slug);
+    if st.phase == "done" {
+        s += if st.abandoned { "abandoned." } else { "done." };
+    } else {
+        s += &format!("phase {}.", st.phase.replace('_', " "));
+    }
+    if is_pre(st) {
+        s += &match draft {
+            Some((tasks, 0)) => format!(" The plan has {}.", n(tasks, "task")),
+            Some((tasks, open)) => format!(
+                " The plan has {} and {} waiting for your answer.",
+                n(tasks, "task"),
+                n(open, "open question")
+            ),
+            None => " The planner has not finished the plan.".to_string(),
+        };
+    }
+    if !st.tasks.is_empty() {
+        s += &format!(" {done} of {} passed", n(st.tasks.len(), "task"));
+        let other: Vec<String> = st
+            .tasks
+            .iter()
+            .filter(|(_, t)| t.status != "passed" && t.status != "pending")
+            .map(|(id, t)| format!("{id} {}", t.status.replace('_', " ")))
+            .collect();
+        if !other.is_empty() {
+            s += &format!(" ({})", other.join(", "));
+        }
+        s.push('.');
+    }
+    if let Some(b) = baseline {
+        s += &format!(" {b}");
+    }
+    if st.phase == "done" {
+        return s;
+    }
+    if let Some(why) = tampered {
+        s += &format!(" Stopped: {why}.");
+    } else if st.pending.is_some() {
+        s += " Waiting for your answer to a question.";
+    } else if st.held {
+        s += " Paused for you.";
+    }
+    s + if is_pre(st) {
+        " Continue with /lmc-sdlc:plan."
+    } else {
+        " Continue with /lmc-sdlc:run, or say what to change in the plan."
+    }
 }
 
 fn write_manifest(ctx: &Ctx, st: &State, plan: &Plan) -> Res<()> {
@@ -1449,6 +4299,17 @@ fn write_manifest(ctx: &Ctx, st: &State, plan: &Plan) -> Res<()> {
         l.push(format!("    depends_on: {}", q(&t.depends_on)));
         l.push(format!("    files: {}", q(&t.files)));
         l.push(format!("    check: {}", q(&t.check)));
+        if t.by_human() {
+            l.push("    by: \"human\"".into());
+        }
+    }
+    if !plan.irreversible.is_empty() {
+        l.push("irreversible:".into());
+        for a in &plan.irreversible {
+            l.push(format!("  - action: {}", q(&a.action)));
+            l.push(format!("    rule: {}", q(&a.rule_text())));
+            l.push(format!("    task: {}", q(&a.task_id())));
+        }
     }
     l.push("checks:".into());
     l.extend(plan.checks.iter().map(|c| format!("  - {}", q(c))));

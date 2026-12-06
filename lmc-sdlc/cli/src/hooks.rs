@@ -1,22 +1,30 @@
 //! Claude Code hooks: the L3 gates. Each reads the event JSON on stdin and prints a decision.
 
 use crate::ctx::*;
-use crate::flow::{actionable, load_plan, PRE_APPROVAL};
+use crate::flow::{
+    actionable, load_plan, next_cmd, CLI, PLANNER_REPLY_MAX, PRE_APPROVAL, REVIEWER_REPLY_MAX,
+    WORKER_REPLY_MAX,
+};
 use regex::Regex;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 /// Shell calls that could forge a hook event (and so a human answer) or touch the tamper seals.
 static FORGE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\blmc["']?\s+hook\b|\.lmc/seals"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"\blmc(-bin)?["']?\s+hook\b|\.lmc/seals"#).unwrap());
 /// A shell segment that touches `.checkpoint` is allowed only as a bare `lmc` call or a plain read.
 static LMC_CALL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\./)?\.checkpoint/lmc(\s|$)").unwrap());
 static READ_ONLY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(cat|head|tail|grep|rg|jq|ls|wc|less|stat|file)\b").unwrap());
 static SEGMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||[;&|\n]").unwrap());
+/// A file-descriptor duplication such as `2>&1`: it writes no file, and its `&` ends no command.
+/// `>&` followed by anything but a descriptor number is a redirect into a file and is not matched.
+static FD_DUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d*>&\d+(\s|$|[;|&)])").unwrap());
 
 fn emit(v: Value) -> i32 {
     println!("{v}");
@@ -29,6 +37,12 @@ fn deny(reason: &str) -> i32 {
                 "permissionDecisionReason": format!("lmc-sdlc: {reason}")}}),
     )
 }
+
+/// How to take back what a shell command wrote. Reverting the whole file to HEAD would also drop
+/// the human's own uncommitted edits in it.
+const UNDO: &str =
+    "Do not run `git checkout`, `git restore` or `git stash` on it: that also drops \
+                    uncommitted edits the human made in the file.";
 
 fn block(reason: &str) -> i32 {
     emit(json!({"decision": "block", "reason": format!("lmc-sdlc: {reason}")}))
@@ -53,6 +67,15 @@ fn rel(ctx: &Ctx, p: &str) -> Option<String> {
         .map(|r| r.to_string_lossy().replace('\\', "/"))
 }
 
+/// True when the shell segment is a bare call of this project's `lmc`: by the relative path, or
+/// by the absolute path of the same file. Another folder's `.checkpoint/lmc` is not this one.
+fn lmc_call(seg: &str, root: &str) -> bool {
+    LMC_CALL.is_match(seg)
+        || seg
+            .strip_prefix(&format!("{root}/{GATE}/lmc"))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
 /// Why a Bash command may not run, if it may not.
 pub fn bash_refusal(cmd: &str, root: &str) -> Option<String> {
     if FORGE.is_match(cmd) {
@@ -62,15 +85,21 @@ pub fn bash_refusal(cmd: &str, root: &str) -> Option<String> {
         ));
     }
     if cmd.contains(GATE) {
-        for seg in SEGMENT.split(cmd) {
+        let plain = FD_DUP.replace_all(cmd, " $1");
+        for seg in SEGMENT.split(&plain) {
             let seg = seg.trim();
             if !seg.contains(GATE) {
                 continue;
             }
-            let ok = (LMC_CALL.is_match(seg) || READ_ONLY.is_match(seg)) && !seg.contains('>');
+            let ok = (lmc_call(seg, root) || READ_ONLY.is_match(seg)) && !seg.contains('>');
             if !ok {
+                // The whole command as it was sent, so the refusal names what the caller ran.
+                let sent: String = cmd.chars().take(300).collect();
                 return Some(format!(
-                    "{GATE}/ is gate-owned; only bare `.checkpoint/lmc ...` calls and plain reads may touch it (CHECKPOINT D-3). Refused: `{seg}`"
+                    "{GATE}/ is gate-owned; only bare `.checkpoint/lmc ...` calls and plain reads may touch it (CHECKPOINT D-3). \
+                     Refused: `{sent}`. Run the lmc command on its own, by the relative path `.checkpoint/lmc` from the project \
+                     root ({root}): no redirect into a file, no `cd`, no wrapper, no other path to lmc. \
+                     `2>&1` and a pipe into a reader such as `tail` are allowed."
                 ));
             }
         }
@@ -83,44 +112,309 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
     let tool = ev["tool_name"].as_str().unwrap_or("");
     let ti = &ev["tool_input"];
     if tool == "AskUserQuestion" {
-        return Ok(if crate::decide::prefilled(ev) {
-            deny("an lmc decision goes to the human unanswered; call AskUserQuestion without `answers`")
-        } else {
-            0
-        });
+        if crate::decide::prefilled(&st, ev) {
+            return Ok(deny(
+                "a question goes to the human unanswered; call AskUserQuestion without `answers`",
+            ));
+        }
+        if let Some(id) = crate::decide::stale(&st, ev) {
+            return Ok(deny(&format!(
+                "the question [lmc {id}] is stale: lmc is not waiting on it, so its answer could not be recorded. \
+                 Do not ask it. Run `{}` and ask exactly what it returns.",
+                next_cmd(&st)
+            )));
+        }
+        return Ok(0);
+    }
+    let root = ctx.root.display().to_string();
+    if tool == "Bash" {
+        if let Some(r) = bash_refusal(ti["command"].as_str().unwrap_or(""), &root) {
+            return Ok(deny(&r));
+        }
+        note_session(ctx, ev, &root);
+    }
+    let rule = irreversible_rule(ctx, &st, tool, ti, &root);
+    if let Some((true, out)) = rule {
+        return Ok(emit(out));
+    }
+    // An `ask` rule hands the call to the human; the edit gates below still judge it.
+    let pass = |rule: Option<(bool, Value)>| rule.map_or(0, |(_, out)| emit(out));
+    if tool.starts_with("mcp__") {
+        return Ok(pass(rule)); // a connector call is judged by the rules above only
     }
     if tool == "Bash" {
         let cmd = ti["command"].as_str().unwrap_or("");
-        return Ok(match bash_refusal(cmd, &ctx.root.display().to_string()) {
-            Some(r) => deny(&r),
-            None => 0,
-        });
+        // A shell command names no file, so the edit gates cannot judge it before it runs. They
+        // judge it afterwards: the tree as it is now is kept, and `post-bash` compares.
+        if edits_are_gated(&st) && !lmc_only(cmd, &root) {
+            save_tree(ctx, ev);
+        }
+        return Ok(pass(rule));
     }
-    let Some(path) = ti["file_path"].as_str().or(ti["notebook_path"].as_str()) else {
-        return Ok(0);
+    Ok(match edit_refusal(ctx, &st, ti) {
+        Some((reason, pre_approval)) => {
+            if let Some(file) = pre_approval {
+                note_denied_edit(ctx, &st, tool, &file);
+            }
+            deny(&reason)
+        }
+        None => pass(rule),
+    })
+}
+
+/// A code edit denied before approval is a `pre-approval-edit` failure in the ledger, as a shell
+/// command's write is. `denied` tells it from the Bash row: this call never ran, so there is
+/// nothing to take back. A retry of the same denied edit adds no second row.
+fn note_denied_edit(ctx: &Ctx, st: &State, tool: &str, file: &str) {
+    let again = ctx.ledger().last().is_some_and(|r| {
+        r["job"] == st.slug.as_str()
+            && r["gate"] == "pre-approval-edit"
+            && r["denied"] == true
+            && r["tool"] == tool
+            && r["detail"] == file
+    });
+    if !again {
+        ctx.record(
+            &st.slug,
+            "pre-approval-edit",
+            "fail",
+            file,
+            json!({"tool": tool, "phase": st.phase, "denied": true}),
+        );
+    }
+}
+
+/// The session a hook event names, when the event is the coordinator's own: an agent's call
+/// carries `agent_id`, and its session is the coordinator's.
+fn session_of(ev: &Value) -> Option<&str> {
+    ev["session_id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && ev["agent_id"].is_null())
+}
+
+/// The question lmc waits on, when the human has not answered it and has not said "not now".
+fn open_question(st: &State, led: &[Value]) -> Option<String> {
+    st.pending
+        .as_ref()
+        .filter(|_| !st.held)
+        .filter(|p| {
+            !led.iter()
+                .any(|r| r["gate"] == "human" && r["decision"] == p.id.as_str())
+        })
+        .map(|p| p.id.clone())
+}
+
+/// What a session left unfinished, in words: the tasks its agents worked on and its open question.
+fn unfinished(tasks: &[String], open: &Option<String>) -> Vec<String> {
+    let mut what = vec![];
+    if !tasks.is_empty() {
+        what.push(format!("{} in progress", tasks.join(", ")));
+    }
+    if let Some(id) = open {
+        what.push(format!("the question [lmc {id}] open"));
+    }
+    what
+}
+
+/// A Bash call of `lmc next` by the coordinator of another Claude Code session than the one
+/// before: that session drives the feature now, and the agents and the open question of the
+/// session before are gone. A `session` row says so and what that session left unfinished;
+/// `lmc next` then starts a cut-off worker again without counting a return. The first session of
+/// a feature is noted without a row. A session that only reads (`lmc status`) takes nothing over.
+fn note_session(ctx: &Ctx, ev: &Value, root: &str) {
+    let cmd = ev["tool_input"]["command"].as_str().unwrap_or("");
+    let plain = FD_DUP.replace_all(cmd, " $1");
+    let drives = |seg: &str| lmc_call(seg, root) && seg.split_whitespace().nth(1) == Some("next");
+    if !SEGMENT.split(&plain).any(|seg| drives(seg.trim())) {
+        return;
+    }
+    let (Some(sid), Ok(mut st)) = (session_of(ev), ctx.state()) else {
+        return;
     };
-    let Some(r) = rel(ctx, path) else {
-        return Ok(0);
+    if st.session.as_deref() == Some(sid) || ctx.broken_seal().is_some() {
+        return;
+    }
+    let before = st.session.replace(sid.to_string());
+    if ctx.save(&st).is_err() || before.is_none() || st.phase == "done" {
+        return;
+    }
+    let tasks = crate::flow::in_flight(ctx, &st);
+    let open = open_question(&st, &ctx.ledger_of(&st.slug));
+    let what = unfinished(&tasks, &open);
+    let detail = if what.is_empty() {
+        "another Claude Code session runs lmc".to_string()
+    } else {
+        format!(
+            "another Claude Code session runs lmc; the session before ended with {}",
+            what.join(" and ")
+        )
     };
+    let tasks = Some(tasks).filter(|t| !t.is_empty());
+    ctx.record(
+        &st.slug,
+        "session",
+        "pass",
+        &detail,
+        json!({"session": sid, "before": before, "tasks": tasks, "open": open}),
+    );
+}
+
+/// UserPromptSubmit. Every prompt starts a turn, so the session is no longer idle (`State::idle`).
+/// A message from the human while a task is in progress, or while a question is open, and with no
+/// turn ended by the Stop hook since the last prompt, means the turn before was cut off: the human
+/// pressed Esc, or Claude Code was killed and resumed (the SessionStart hook clears `idle`, since
+/// the agents died with the process). An `interrupt` row says so. A message typed while the
+/// session sat idle, waiting on agents in the background or paused by the human (`lmc pause`),
+/// cuts nothing off: no row. The hook notes in the state that the human wrote, which lets `lmc
+/// pause` pause and lets the next `lmc next` end a pause. It prints nothing and never blocks.
+fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
+    let (Some(sid), Ok(mut st)) = (session_of(ev), ctx.state()) else {
+        return 0;
+    };
+    let idle = std::mem::take(&mut st.idle);
+    // Claude Code delivers a background agent's result and its messages as a prompt of their own;
+    // the human typed none of it.
+    let text = ev["prompt"].as_str().unwrap_or("").trim_start();
+    if ["<task-notification", "<agent-message"].iter().any(|t| {
+        text.strip_prefix(t)
+            .is_some_and(|rest| rest.starts_with(|c: char| c == '>' || c.is_whitespace()))
+    }) {
+        if idle {
+            let _ = ctx.save(&st);
+        }
+        return 0;
+    }
+    let human = st.phase != "done" && !st.prompted;
+    if human {
+        st.prompted = true;
+    }
+    if idle || human {
+        let _ = ctx.save(&st);
+    }
+    // Another session's first `lmc` call records the change of session, with the same facts.
+    if idle || st.session.as_deref() != Some(sid) || st.phase == "done" || st.paused {
+        return 0;
+    }
+    let tasks = crate::flow::in_flight(ctx, &st);
+    let open = open_question(&st, &ctx.ledger_of(&st.slug));
+    let what = unfinished(&tasks, &open);
+    if !what.is_empty() {
+        let tasks = Some(tasks).filter(|t| !t.is_empty());
+        ctx.record(
+            &st.slug,
+            "interrupt",
+            "pass",
+            &format!("the human sent a message with {}", what.join(" and ")),
+            json!({"session": sid, "tasks": tasks, "open": open}),
+        );
+    }
+    0
+}
+
+/// Why Edit, Write or NotebookEdit may not write the file it names, if it may not, and the
+/// project-relative file when the reason is a code edit before approval.
+fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<String>)> {
+    let path = ti["file_path"].as_str().or(ti["notebook_path"].as_str())?;
+    let r = rel(ctx, path)?;
     if r == GATE || r.starts_with(&format!("{GATE}/")) {
-        return Ok(deny(".checkpoint/ is gate-owned; only lmc writes there"));
+        return Some((
+            ".checkpoint/ is gate-owned; only lmc writes there".into(),
+            None,
+        ));
     }
     let work = format!("{WORK}/{}/", st.slug);
     if PRE_APPROVAL.contains(&st.phase.as_str()) && !r.starts_with(&format!("{WORK}/")) {
-        return Ok(deny(&format!(
+        let why = format!(
             "no code edits before the plan is approved (phase {}); write only under {work}",
             st.phase
-        )));
+        );
+        return Some((why, Some(r)));
     }
     if !PRE_APPROVAL.contains(&st.phase.as_str())
         && st.phase != "done"
         && (r == format!("{work}plan.json") || r == format!("{work}spec.md"))
     {
-        return Ok(deny(
-            "the plan is approved and pinned; ask the human to replan (`.checkpoint/lmc replan`)",
+        return Some((
+            "the plan is approved and pinned; ask the human to replan (`.checkpoint/lmc replan`)"
+                .into(),
+            None,
         ));
     }
-    Ok(0)
+    None
+}
+
+/// The rules of the approved plan's irreversible actions, enforced here from approval until the
+/// feature ends: a `deny` rule refuses the tool call for every agent, an `ask` rule hands it to
+/// the human. A bare `lmc` call is never the action: it runs an approved check, not the step.
+/// Each hit is a `rule` row in the ledger.
+///
+/// Returns whether the call is denied, and the decision to print.
+fn irreversible_rule(
+    ctx: &Ctx,
+    st: &State,
+    tool: &str,
+    ti: &Value,
+    root: &str,
+) -> Option<(bool, Value)> {
+    if st.rules.is_empty() {
+        return None;
+    }
+    let cmd = ti["command"].as_str().unwrap_or("");
+    let plain = FD_DUP.replace_all(cmd, " $1");
+    let mut segments: Vec<&str> = SEGMENT
+        .split(&plain)
+        .map(|s| s.trim_matches(|c: char| c.is_whitespace() || "(){}".contains(c)))
+        .filter(|s| !s.is_empty() && !lmc_call(s, root))
+        .collect();
+    if !lmc_only(cmd, root) {
+        segments.push(cmd.trim());
+    }
+    let mut hits: Vec<(&ActiveRule, bool)> = st
+        .rules
+        .iter()
+        .filter_map(|a| {
+            let rule = crate::plan::Rule::parse(&a.rule).ok()?;
+            rule.stops(tool, &segments)
+                .then_some((a, rule.mode == "deny"))
+        })
+        .collect();
+    hits.sort_by_key(|(_, denied)| !denied); // a deny rule outranks an ask rule
+    let (a, denied) = *hits.first()?;
+    let what: String = if tool == "Bash" { cmd } else { tool }
+        .chars()
+        .take(300)
+        .collect();
+    ctx.record(
+        &st.slug,
+        "rule",
+        if denied { "fail" } else { "ask" },
+        &what,
+        json!({"rule": a.rule, "action": a.action, "task": a.task, "tool": tool}),
+    );
+    let (decision, reason) = if denied {
+        (
+            "deny",
+            format!(
+                "lmc-sdlc: the approved plan denies this irreversible action to every agent: {} (rule `{}`). Do not run \
+                 it another way. A human does this step. If your task cannot finish without it, end with \
+                 `BLOCKED: <id> a human must do this step`.",
+                a.action, a.rule
+            ),
+        )
+    } else {
+        (
+            "ask",
+            format!(
+                "lmc-sdlc: irreversible action: {} (rule `{}`). The approved plan asks you before each call.",
+                a.action, a.rule
+            ),
+        )
+    };
+    Some((
+        denied,
+        json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
+                "permissionDecisionReason": reason}}),
+    ))
 }
 
 fn post_edit(ctx: &Ctx, ev: &Value) -> Res<i32> {
@@ -148,6 +442,143 @@ fn post_edit(ctx: &Ctx, ev: &Value) -> Res<i32> {
     Ok(0)
 }
 
+// ------------------------------------------------------------------ edits made through Bash
+
+/// The phases in which a file edit is judged: before approval (no code edits at all) and during
+/// the build (only files of the plan), as for Edit and Write.
+fn edits_are_gated(st: &State) -> bool {
+    PRE_APPROVAL.contains(&st.phase.as_str()) || st.phase == "building"
+}
+
+/// True when every part of the command is a bare `lmc` call or a plain read and nothing is
+/// redirected or substituted. Such a command writes no project file of its own; what an approved
+/// check writes while `lmc task check` runs it is the plan's doing, not the caller's.
+fn lmc_only(cmd: &str, root: &str) -> bool {
+    let plain = FD_DUP.replace_all(cmd, " $1");
+    SEGMENT
+        .split(&plain)
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .all(|seg| {
+            (lmc_call(seg, root) || READ_ONLY.is_match(seg))
+                && !seg.contains(['>', '`'])
+                && !seg.contains("$(")
+        })
+}
+
+/// Files an interpreter or a package manager writes by itself. They are not code a task wrote.
+const BYPRODUCTS: [&str; 4] = ["__pycache__", ".pytest_cache", "node_modules", ".DS_Store"];
+
+/// The changed and new files of the project as git sees them, each with its size and time of
+/// change. lmc's own folders are left out. Empty outside a git repository.
+fn tree(ctx: &Ctx) -> BTreeMap<String, String> {
+    ctx.dirty()
+        .into_iter()
+        .filter(|p| ![GATE, WORK].iter().any(|d| p.starts_with(&format!("{d}/"))))
+        .map(|p| {
+            let sig = fs::metadata(ctx.root.join(&p))
+                .map(|m| format!("{}:{:?}", m.len(), m.modified().ok()))
+                .unwrap_or_else(|_| "absent".into());
+            (p, sig)
+        })
+        .collect()
+}
+
+/// Where the tree of one Bash call is kept between its PreToolUse and PostToolUse events.
+fn tree_path(ctx: &Ctx, ev: &Value) -> PathBuf {
+    let id: String = ev["tool_use_id"]
+        .as_str()
+        .unwrap_or("call")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(80)
+        .collect();
+    ctx.gate.join("tree").join(format!("{id}.json"))
+}
+
+fn save_tree(ctx: &Ctx, ev: &Value) {
+    let path = tree_path(ctx, ev);
+    let Some(dir) = path.parent() else { return };
+    let _ = fs::create_dir_all(dir);
+    // A call that never reached PostToolUse (denied later, or killed) leaves its file behind.
+    for old in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let stale = old
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() > 3600);
+        if stale {
+            let _ = fs::remove_file(old.path());
+        }
+    }
+    let _ = fs::write(path, json!(tree(ctx)).to_string());
+}
+
+/// PostToolUse on Bash: the files the command changed are judged as an Edit of them would be.
+/// Before approval any project file is a code edit; during the build a file outside every
+/// task's `files` is a `plan-sync` failure. Bash cannot be denied a write it has not made yet, so
+/// the gate records the write and tells the caller to take it back.
+fn post_bash(ctx: &Ctx, ev: &Value) -> Res<i32> {
+    let st = ctx.state()?;
+    let path = tree_path(ctx, ev);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Ok(0); // no tree was kept: an lmc call, or a phase without an edit gate
+    };
+    let _ = fs::remove_file(&path);
+    if !edits_are_gated(&st) {
+        return Ok(0);
+    }
+    let before: BTreeMap<String, String> = serde_json::from_str(&text).unwrap_or_default();
+    let mut changed: Vec<String> = tree(ctx)
+        .into_iter()
+        .filter(|(p, sig)| before.get(p) != Some(sig))
+        .map(|(p, _)| p)
+        .filter(|p| !p.split('/').any(|part| BYPRODUCTS.contains(&part)))
+        .collect();
+    let list = |files: &[String]| {
+        let mut s = files.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+        if files.len() > 8 {
+            s += &format!(" and {} more", files.len() - 8);
+        }
+        s
+    };
+    if PRE_APPROVAL.contains(&st.phase.as_str()) {
+        if changed.is_empty() {
+            return Ok(0);
+        }
+        ctx.record(
+            &st.slug,
+            "pre-approval-edit",
+            "fail",
+            &list(&changed),
+            json!({"tool": "Bash", "phase": st.phase}),
+        );
+        return Ok(block(&format!(
+            "{} changed while this Bash command ran, before the plan is approved (phase {}). No code edits before \
+             approval: if the command wrote it, undo only what it wrote, with a shell command that removes just that \
+             (Edit and Write are blocked before approval). {UNDO} Write only under {WORK}/{}/.",
+            list(&changed),
+            st.phase,
+            st.slug
+        )));
+    }
+    let plan = load_plan(ctx, &st)?;
+    changed.retain(|p| !plan.tasks.iter().any(|t| t.files.contains(p)));
+    if changed.is_empty() {
+        return Ok(0);
+    }
+    for p in &changed {
+        ctx.record(&st.slug, "plan-sync", "fail", p, json!({"tool": "Bash"}));
+    }
+    Ok(block(&format!(
+        "{} changed while this Bash command ran, and no task lists it in its files. If the command wrote it, undo \
+         only what it wrote, or end with `BLOCKED: <id> needs <file>` so the human can replan. {UNDO} Write files \
+         with Edit or Write, not through the shell.",
+        list(&changed)
+    )))
+}
+
 /// Every top-level JSON object in `text` that decodes, in order.
 fn json_objects(text: &str) -> Vec<Value> {
     let mut out = vec![];
@@ -160,54 +591,193 @@ fn json_objects(text: &str) -> Vec<Value> {
     out
 }
 
+/// The longest review finding kept in the ledger and shown, whole, in the sign-off question.
+const FINDING_MAX: usize = 300;
+/// The longest worker report kept in the ledger (a reply the size gate let through after its tries).
+const REPORT_MAX: usize = 1200;
+
 static TASK_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^TASK:\s*(T\d+)\b").unwrap());
 static BLOCKED_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^BLOCKED:\s*(T\d+)\s*[:-]?\s*(.*)$").unwrap());
 
+/// The agent's own transcript: the path the event names, or the one Claude Code keeps beside the
+/// session transcript (`<session>/subagents/agent-<agent_id>.jsonl`).
+fn agent_transcript(ev: &Value) -> Option<PathBuf> {
+    if let Some(p) = ev["agent_transcript_path"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+    {
+        return Some(PathBuf::from(p));
+    }
+    let id = ev["agent_id"].as_str().filter(|id| {
+        !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })?;
+    let session = Path::new(ev["transcript_path"].as_str()?);
+    Some(
+        session
+            .with_extension("")
+            .join("subagents")
+            .join(format!("agent-{id}.jsonl")),
+    )
+}
+
+/// The message of the agent's last `SubagentHandback` call. An agent the host runs in the
+/// background hands its result back through that tool, so its final message holds no verdict
+/// and no `TASK:` line. The transcript is the one of the agent this event names, so a handback
+/// is read only for the agent whose role the event gives.
+fn handback(ev: &Value) -> Option<String> {
+    let text = fs::read_to_string(agent_transcript(ev)?).ok()?;
+    text.lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["type"] == "assistant")
+        .flat_map(|e| {
+            let content = e["message"]["content"].as_array().cloned();
+            content.unwrap_or_default().into_iter().rev()
+        })
+        .filter(|c| c["type"] == "tool_use" && c["name"] == "SubagentHandback")
+        .find_map(|c| c["input"]["message"].as_str().map(String::from))
+}
+
+/// The event with the agent's result as its final message: the final message when it holds a
+/// verdict or a `TASK:` or `BLOCKED:` line, else the message of the agent's last handback.
+fn with_handback(ev: &Value) -> Value {
+    let mut ev = ev.clone();
+    let msg = ev["last_assistant_message"].as_str().unwrap_or("");
+    let has_result =
+        msg.contains("\"verdict\"") || TASK_LINE.is_match(msg) || BLOCKED_LINE.is_match(msg);
+    if !has_result {
+        if let Some(m) = handback(&ev) {
+            ev["last_assistant_message"] = json!(m);
+        }
+    }
+    ev
+}
+
 fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
+    let ev = &with_handback(ev);
     let mut st = ctx.state()?;
     let agent = ev["agent_type"].as_str().unwrap_or("");
     let role = agent.rsplit(':').next().unwrap_or("");
     let msg = ev["last_assistant_message"].as_str().unwrap_or("");
     if role == "reviewer" {
+        // A finding names a file relative to the project, whatever path the reviewer wrote.
+        let mut msg = msg.to_string();
+        for root in [
+            Some(ctx.root.display().to_string()),
+            ev["cwd"].as_str().map(String::from),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|r| r.len() > 1)
+        {
+            msg = msg.replace(&format!("{}/", root.trim_end_matches('/')), "");
+        }
+        let msg = msg.as_str();
         let Some(v) = json_objects(msg)
             .into_iter()
             .rev()
             .find(|o| o.get("verdict").is_some() && o.get("task").is_some())
         else {
             return Ok(block(
-                r#"end with one JSON object {"task": "<T id or FINAL>", "verdict": "PASS"|"FAIL", "criteria": [...], "reopen": [...]}"#,
+                r#"end with one JSON object {"task": "<T id or FINAL>", "verdict": "PASS"|"FAIL", "passed": [...], "criteria": [...], "findings": [...], "reopen": [...]}"#,
             ));
         };
-        let pass = v["verdict"]
-            .as_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("pass"));
+        // The coordinator keeps the reply and uses none of it: the verdict is recorded here.
+        if let Some(b) = oversize(
+            ctx,
+            &st,
+            ev,
+            REVIEWER_REPLY_MAX,
+            "one JSON object: `passed` as a list of requirement ids, `criteria` only for a requirement that fails, \
+             `evidence` as `path:line`, and each `problem` as one sentence",
+        ) {
+            return Ok(b);
+        }
+        let is = |x: &Value, want: &str| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(want));
+        let all = |list: &Value, key: &str, want: &str| {
+            list.as_array()
+                .map_or(true, |a| a.iter().all(|x| is(&x[key], want)))
+        };
+        // The verdict is not taken on trust: a PASS stands only when every criterion passed and
+        // every finding is a nit. Anything else is recorded as a failed review.
+        let clean = all(&v["criteria"], "result", "PASS") && all(&v["findings"], "severity", "nit");
+        let pass = is(&v["verdict"], "PASS") && clean;
+        let mut body =
+            json!({"passed": v["passed"], "criteria": v["criteria"], "findings": v["findings"]});
+        if is(&v["verdict"], "PASS") && !clean {
+            body = json!({"gate": "the reviewer said PASS with a failed criterion or a finding that is not a nit; recorded as FAIL",
+                          "passed": v["passed"], "criteria": v["criteria"], "findings": v["findings"]});
+        }
         let task = v["task"]
             .as_str()
             .map(String::from)
             .unwrap_or_else(|| v["task"].to_string());
-        let detail: String =
-            serde_json::to_string(&json!({"criteria": v["criteria"], "findings": v["findings"]}))
-                .unwrap_or_default()
-                .chars()
-                .take(4000)
-                .collect();
+        let detail: String = serde_json::to_string(&body)
+            .unwrap_or_default()
+            .chars()
+            .take(4000)
+            .collect();
+        // The findings as a field of their own: `detail` is cut at 4000 characters, and the
+        // sign-off question and the final report list what a passing review left open. A problem
+        // is one sentence; a longer one is cut at a word, never inside one.
+        let findings: Vec<Value> = v["findings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(20)
+            .map(|f| {
+                let problem = clip_words(f["problem"].as_str().unwrap_or(""), FINDING_MAX);
+                json!({"severity": f["severity"], "problem": problem, "path": f["path"], "line": f["line"]})
+            })
+            .collect();
         ctx.record(
             &st.slug,
             "review",
             if pass { "pass" } else { "fail" },
             &detail,
-            json!({"task": task, "reopen": v["reopen"], "agent_id": ev["agent_id"]}),
+            json!({"task": task, "reopen": v["reopen"], "agent_id": ev["agent_id"],
+                   "findings": if findings.is_empty() { Value::Null } else { json!(findings) }}),
         );
-        return Ok(0);
+        return ended(ctx);
+    }
+    if role == "planner" {
+        if let Some(b) = oversize(
+            ctx,
+            &st,
+            ev,
+            PLANNER_REPLY_MAX,
+            "one line, `<n> tasks`. What the human must know goes in the plan's `questions` or `assumptions`",
+        ) {
+            return Ok(b);
+        }
+        return ended(ctx);
     }
     if role != "worker" || st.phase != "building" {
         return Ok(0);
     }
+    let long = |ctx: &Ctx, st: &State| {
+        oversize(
+            ctx,
+            st,
+            ev,
+            WORKER_REPLY_MAX,
+            "at most three short sentences, 400 characters or fewer in all (what changed, and anything you assumed or could \
+             not reach), then the `TASK:` or `BLOCKED:` line. The ledger already holds the check result",
+        )
+    };
     if let Some(m) = BLOCKED_LINE.captures(msg) {
+        if let Some(b) = long(ctx, &st) {
+            return Ok(b);
+        }
         let id = m[1].to_string();
         if let Some(s) = st.tasks.get_mut(&id) {
             s.status = "blocked".into();
+            st.ended = true;
+            st.ended_n += 1;
             ctx.save(&st)?;
             ctx.record(
                 &st.slug,
@@ -227,32 +797,239 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
         return Ok(block("end your final message with `TASK: <id>` (or `BLOCKED: <id> <reason>` if you cannot finish)"));
     };
     let start = st.tasks[&id].start;
-    let led = ctx.ledger();
+    let led = ctx.ledger_of(&st.slug);
     let passing = last(&led, "task-check", &id, start).is_some_and(|r| r["result"] == "pass");
     if !passing {
         return Ok(block(&format!(
             "{id} has no passing check. Run `.checkpoint/lmc task check {id}`, fix the code until it passes, then finish."
         )));
     }
+    if let Some(b) = long(ctx, &st) {
+        return Ok(b);
+    }
+    // What the worker said it changed, assumed or could not reach. The coordinator does not pass
+    // it on, so it is kept here: the task's reviewer and the workers of dependent tasks read it.
+    let report = TASK_LINE.replace_all(msg, "");
+    ctx.record(
+        &st.slug,
+        "task-report",
+        "pass",
+        &clip_words(
+            &report
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            REPORT_MAX,
+        ),
+        json!({"task": id, "agent_id": ev["agent_id"]}),
+    );
+    ended(ctx)
+}
+
+/// The agent has ended and its result is recorded: `lmc next` takes it (see `State::ended`). The
+/// state is read again, so a `lmc next` that ran meanwhile for another agent is not undone.
+fn ended(ctx: &Ctx) -> Res<i32> {
+    let mut st = ctx.state()?;
+    st.ended = true;
+    st.ended_n += 1;
+    ctx.save(&st)?;
     Ok(0)
 }
 
-fn stop(ctx: &Ctx, _ev: &Value) -> Res<i32> {
-    let st = ctx.state()?;
+/// How often one agent is sent back for an over-long reply before the hook lets it through.
+const REPLY_TRIES: usize = 2;
+
+/// Block a final message longer than `max` characters: the coordinator keeps every agent reply in
+/// its context for the rest of the session. Each block is a `reply-size` ledger row; after
+/// `REPLY_TRIES` of them for one agent the reply passes, so an agent can never loop here.
+fn oversize(ctx: &Ctx, st: &State, ev: &Value, max: usize, want: &str) -> Option<i32> {
+    let len = ev["last_assistant_message"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .count();
+    if len <= max {
+        return None;
+    }
+    let tries = ctx
+        .ledger()
+        .iter()
+        .filter(|r| r["gate"] == "reply-size" && r["agent_id"] == ev["agent_id"])
+        .count();
+    if tries >= REPLY_TRIES {
+        return None;
+    }
+    ctx.record(
+        &st.slug,
+        "reply-size",
+        "fail",
+        &format!("{len} characters, limit {max}"),
+        json!({"agent": ev["agent_type"], "agent_id": ev["agent_id"]}),
+    );
+    Some(block(&format!(
+        "your final message is {len} characters and the limit is {max}. Send it again as {want}."
+    )))
+}
+
+/// How many lmc agents the coordinator has started since its last `lmc next`: the `Agent` calls
+/// after it in the session transcript. 0 when the transcript does not show one.
+fn launched(ev: &Value) -> u64 {
+    let Some(text) = ev["transcript_path"]
+        .as_str()
+        .and_then(|p| fs::read_to_string(p).ok())
+    else {
+        return 0;
+    };
+    let mut n = 0;
+    let calls = text
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["type"] == "assistant" && e["isSidechain"] != true)
+        .flat_map(|e| {
+            let content = e["message"]["content"].as_array().cloned();
+            content.unwrap_or_default().into_iter().rev()
+        })
+        .filter(|c| c["type"] == "tool_use");
+    for c in calls {
+        match c["name"].as_str() {
+            Some("Agent" | "Task")
+                if c["input"]["subagent_type"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("lmc-sdlc:")) =>
+            {
+                n += 1
+            }
+            Some("Bash")
+                if c["input"]["command"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("lmc next")) =>
+            {
+                break
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+/// The Stop hook lets the turn end: the session is idle until the next prompt (`State::idle`).
+/// The state is read again, so the rows and the state written since are kept.
+fn let_end(ctx: &Ctx) -> Res<i32> {
+    let mut st = ctx.state()?;
+    if !st.idle {
+        st.idle = true;
+        ctx.save(&st)?;
+    }
+    Ok(0)
+}
+
+fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
+    let mut st = ctx.state()?;
     if !actionable(ctx, &st) {
-        return Ok(0);
+        return let_end(ctx);
     }
     let done = st.tasks.values().filter(|s| s.status == "passed").count();
+    let state = format!("{done}/{} tasks, phase {}", st.tasks.len(), st.phase);
+    let agents = crate::flow::in_flight(ctx, &st);
+    // An agent in the background is still at work: `lmc next` now would start it a second time.
+    let waiting = !agents.is_empty() || !st.review_sent.is_empty();
+    let seq = ctx.ledger().len() as u64;
+    let hold = |why: &str, detail: String| {
+        let agents = Some(&agents).filter(|a| !a.is_empty());
+        ctx.record(
+            &st.slug,
+            "stop",
+            "hold",
+            &detail,
+            json!({"session": ev["session_id"], "tasks": agents, "why": why}),
+        );
+    };
+    // The coordinator started the agents `lmc next` sent, and fewer have ended since than it
+    // started: the turn ends to wait, and the hand-back or notification of the agents still at
+    // work wakes it. A block would make it say so twice, and `lmc next` now would start those
+    // agents a second time. Without that proof (no transcript, or the agent was never started)
+    // the hook blocks once as below.
+    let more = launched(ev) > st.ended_n;
+    if waiting && more {
+        hold(
+            "wait",
+            format!("the turn ended to wait for the agents at work ({state})"),
+        );
+        return let_end(ctx);
+    }
+    // The turn goes on because this hook blocked it already, and it tries to end again with
+    // nothing recorded in between (the ledger has no new row): the human asked to stop, or the
+    // coordinator will not go on. Another block would only repeat itself until Claude Code
+    // overrides it; the ledger records that the turn ended here instead. A turn that did build
+    // since the last block is held again.
+    if ev["stop_hook_active"].as_bool() == Some(true) && st.stop_seq == Some(seq) {
+        hold(
+            "stop",
+            format!("the turn ended with the build loop not complete ({state})"),
+        );
+        return let_end(ctx);
+    }
+    st.stop_seq = Some(seq);
+    st.idle = false; // the block keeps the turn going
+    ctx.save(&st)?;
+    let pre = crate::flow::PRE_APPROVAL.contains(&st.phase.as_str());
+    let (work, resume) = if pre {
+        ("plan", "/lmc-sdlc:plan")
+    } else {
+        ("build", "/lmc-sdlc:run")
+    };
+    let head = if st.ended && !more {
+        format!(
+            "an agent you started has ended and its result is recorded: its hand-back or its notification is its \
+             end. Run `{}` now and do its actions.",
+            next_cmd(&st)
+        )
+    } else {
+        let wait = if !waiting {
+            ""
+        } else {
+            " If an agent you started is still running in the background, end your turn now and run nothing: its \
+             hand-back or notification wakes you with its result, and that command would start it a second time. \
+             Do not sleep or poll for it."
+        };
+        format!(
+            "the build loop is not complete ({state}). Run `{}` and do its actions.{wait}",
+            next_cmd(&st)
+        )
+    };
     Ok(block(&format!(
-        "the build loop is not complete ({done}/{} tasks, phase {}). Run `.checkpoint/lmc next` and do its actions.",
-        st.tasks.len(),
-        st.phase
+        "{head} If the human asked to stop, run `{CLI} pause` instead: it records the pause, and the {work} \
+         goes on when they run `{resume}`. Show its `message` in one line, then end your turn."
     )))
+}
+
+/// SessionStart. A Claude Code process that starts or resumes (`claude --resume` keeps the
+/// session id) has no agent of the process before: they died with it. The session is no longer
+/// idle, so the next message from the human writes an `interrupt` row and a task in progress
+/// starts again. A compaction or a `/clear` keeps the process and its agents. Prints nothing.
+fn session_start(ctx: &Ctx, ev: &Value) -> Res<i32> {
+    if matches!(ev["source"].as_str(), Some("startup" | "resume")) {
+        let mut st = ctx.state()?;
+        if st.idle {
+            st.idle = false;
+            ctx.save(&st)?;
+        }
+    }
+    Ok(0)
 }
 
 pub fn run(name: &str) -> i32 {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
+    // With the project named in the environment the payload cannot change where the state is,
+    // so a project without a feature skips parsing it (a Write payload can be megabytes).
+    let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty());
+    if (set("LMC_ROOT") || set("CLAUDE_PROJECT_DIR")) && !Ctx::discover().has_state() {
+        return 0;
+    }
     let ev: Value = serde_json::from_str(&input).unwrap_or(json!({}));
     if std::env::var("CLAUDE_PROJECT_DIR").map_or(true, |v| v.is_empty()) {
         if let Some(cwd) = ev["cwd"].as_str() {
@@ -269,9 +1046,12 @@ pub fn run(name: &str) -> i32 {
     let r = match name {
         "pre-tool" => pre_tool(&ctx, &ev),
         "post-edit" => post_edit(&ctx, &ev),
-        "post-ask" => crate::flow::on_answer(&ctx, &ev).map(|_| 0),
+        "post-bash" => post_bash(&ctx, &ev),
+        "post-ask" => crate::flow::on_answer(&ctx, &ev).map(|m| m.map_or(0, |m| block(&m))),
         "subagent-stop" => subagent_stop(&ctx, &ev),
         "stop" => stop(&ctx, &ev),
+        "session-start" => session_start(&ctx, &ev),
+        "prompt" => Ok(prompt(&ctx, &ev)),
         other => {
             eprintln!("lmc: unknown hook {other}");
             return 2;

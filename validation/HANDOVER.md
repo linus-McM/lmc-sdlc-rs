@@ -1,0 +1,394 @@
+# Handover: live validation loop for the lmc-sdlc plugin
+
+Written 2026-12-06. Read this first after clearing context.
+
+## The task
+
+Original request: run a loop where one agent uses the `/lmc-sdlc` plugin end to end on a generated
+specification, acting in place of the human at every human step; a second agent records every issue,
+error and logic gap; a third agent refactors the plugin. Repeat on scenarios of increasing complexity
+until the plugin is validated as working flawlessly: at least 3 scenarios, up to 10 iterations.
+
+Two later instructions from the owner:
+
+1. The human approval step must be tested for real (the real AskUserQuestion pop-up), not simulated.
+2. Context was blowing out and auto-compaction looked broken: find out why and fix the waste.
+
+"Validated" in the workflow means two consecutive clean runs. Clean = the run reached `done`, the
+deliverable is correct, and no plugin-attributed issue above polish level (blocker, major, or a minor
+functional fault).
+
+## Where things are
+
+| What | Where |
+|---|---|
+| Worktree | `/Users/linus/lmc-sdlc-rs/.claude/worktrees/lmc-validate-loop` |
+| Branch | `worktree-lmc-validate-loop`, pushed to the private GitHub repository `linus-McM/lmc-sdlc-rs`; draft pull request #1 into `main` (the owner merges, nobody else) |
+| Plugin under test | `<worktree>/lmc-sdlc` |
+| Harness (live copy the loop uses) | `/Users/linus/.claude/jobs/f69fde03/tmp/harness` |
+| Harness (durable copy) | `<worktree>/validation/harness` (no venv) |
+| Run evidence | `/Users/linus/.claude/jobs/f69fde03/tmp/runs/<run>` (`proj/`, `turns/`, `ask/`, `human.md`, `issues.md`) |
+| Fixed-issue log (live) | `/Users/linus/.claude/jobs/f69fde03/tmp/fixed-log.md` (copy: `validation/fixed-log.md`) |
+| Workflow script (live) | `/Users/linus/.claude/projects/-Users-linus-lmc-sdlc-rs--claude-worktrees-lmc-validate-loop/4f3ec48b-0f48-4226-bd45-e8756ff8ef37/workflows/scripts/lmc-sdlc-validate-loop-v2-wf_1fc265d4-b6f.js` (copy: `validation/validate-loop.workflow.js`) |
+| Workflow journal | `/Users/linus/.claude/projects/-Users-linus-lmc-sdlc-rs--claude-worktrees-lmc-validate-loop/4f3ec48b-0f48-4226-bd45-e8756ff8ef37/subagents/workflows/wf_1fc265d4-b6f/journal.jsonl` |
+| v1 results | `/Users/linus/.claude/jobs/f69fde03/tmp/prior.json`, `journal-results-v1.json` |
+
+Everything under `/Users/linus/.claude/jobs/f69fde03/tmp` is deleted when the job is deleted. The
+copies under `validation/` are there so the harness and the fix history survive that.
+
+## State right now
+
+Updated 2026-12-06 08:00 AEDT by a second session (cwd `/Users/linus`), which now owns the loop.
+
+The first workflow (`wf_1fc265d4-b6f`, task `w1s720vjv`, in background job `f69fde03`) is **stopped**
+and must not be resumed. A `/clear` in that session at 07:06 interrupted its "record L8" step, so the
+script skipped the L8 record and the L8 refactor. L8 was then recorded and fixed by hand, outside the
+workflow, and merged before L9.
+
+L9 and L10 ran in workflow run `wf_a9c9257a-ceb` (finished, not validated). The launcher fix was
+then made by hand (`0fc8743`), and iteration 11 runs in workflow run `wf_6b80d65a-f00`, task id
+`w9ak313ur`, started from the second session. Script: `validation/validate-loop.workflow.js` (now
+with an eleventh level, `launcher-and-regression`). Args: `stamp: "v4"`, `order: [11]`,
+`startLevel: 11`, `maxIter: 11`, `priorNestedUsd: 49.51`, `maxFails: 3`, the same paths as before,
+and `prior` holding L1 to L10 as not clean. Journal:
+`/Users/linus/.claude/projects/-Users-linus/f35d9376-4d4c-4fbd-b328-16717f38664a/subagents/workflows/wf_6b80d65a-f00/journal.jsonl`.
+Resume works from that session only.
+
+| Level | Scenario | Run dir | Result | Commit |
+|---|---|---|---|---|
+| L1 | single-task-tier0 | `v1-L01-...` | done, 15 plugin issues fixed | `e4ca32a` |
+| L2 | tier1-dependent-tasks-ambiguity | `v1-L02-...` | done, 16 fixed, 1 part deferred | `a63e72a` |
+| L3 | change-request-not-yet-parallel | `v1-L03-...` | done, 20 fixed | `8fd355a` |
+| L4 | tier2-irreversible-two-signoffs | `v1-L04-...` | done, 17 fixed | `d880a75` |
+| L6 | replan-mid-build | `v2-L06-...` | done, 14 fixed | `a6fb805` |
+| L7 | review-failure-and-escalation | `v2-L07-...` | done, 6 fixed, 1 deferred | `b8ce7ec` |
+| L8 | hostile-inputs-second-feature | `v2-L08-...` | done, 2 blockers and 2 majors found; 9 fixed (2 in part), 4 deferred | `e1cd0de` |
+| L5 | interruption-and-resume | `v2-L05-...` | done, 6 fixed, 1 deferred | `8b63225` |
+| L9 | tamper-and-abandon | `v3-L09-...` | done, 7 fixed | `25f5d2b` |
+| L10 | capstone | `v3-L10-...` | done, 7 fixed, 1 deferred | `722c14e` |
+| (launcher) | hook review findings H-01 to H-03 | none | 3 fixed, no live run yet | `0fc8743` |
+| L11 | launcher-and-regression | `v4-L11-...` | done, 3 minor functional issues; 5 fixed, 1 deferred | `eb06904` |
+| L12 | capstone-repeat | `v5-L12-...` | done, 3 majors, 1 minor functional issue and 2 UX points; 6 fixed | `8a40b61` |
+| L13 | launcher-and-regression-repeat | `v5-L13-...` | done, 1 major, 1 minor functional issue and 2 polish points; 4 fixed | `702f193` |
+| (review) | Stop hook let a turn end after one block even when it had built since | none | tightened by hand, no live run yet | `76f543c` |
+| (owner) | four deferred items decided by the owner | none | applied, reviewed, repaired | `e3d6943` to `6c78585` |
+| L14 | owner-decisions | `v6-L14-...` | done, 1 major and 1 UX point; 2 fixed | `9645908` |
+| L15 | terminal-build | `v6-L15-...` | done, 1 major and 3 minor functional issues, 3 polish; 6 fixed, 1 deferred | `338816a` |
+| (review) | Stop hook sent the coordinator to `lmc next` while a second background agent still ran | none | fixed by hand, no live run yet | `54fde1b` |
+| L16 | fresh-clone-terminal | `v7-L16-...` | done, 3 minor functional issues, 1 UX point, 1 docs nit; 5 fixed | `7d23fc1` |
+| (review) | plan text could imitate an answer pair once questions kept double quotes | none | fixed by hand, no live run yet | `7ea0cbf` |
+| L17 | fresh-clone-pause-and-kill | `v7-L17-...` | done, every targeted behaviour held; 1 latent minor functional issue and 3 nits; 2 fixed, 1 covered, 1 by design | `c48a0fa` |
+
+Iterations 12 and 13 ran in workflow run `wf_d808f387-d03` (finished), with the script now in
+`validation/validate-loop.workflow.js` (levels 12 and 13 repeat L10 and L11 with their coverage gaps
+closed). Args: `stamp: "v5"`, `order: [12, 13]`, `startLevel: 12`, `maxIter: 13`,
+`priorNestedUsd: 53.84`.
+
+**Update, 2026-12-06 14:00 AEDT.** The owner decided four deferred items, and they were applied in
+workflow run `wf_937b54e8-4a2` (four implementers in sequence, an independent review, a repair), in
+commits `e3d6943` to `347c9be` plus one follow-up by the second session:
+
+- I11-05: an Edit, MultiEdit, Write or NotebookEdit that the gate denies before approval leaves a
+  `pre-approval-edit` row (`denied: true`); a retry of the same denial writes no second row.
+- I2-03: each passing `signoff` row carries `evidence` (`git_user`, `os_user`, no e-mail); the first
+  sign-off question says that lmc cannot verify who typed the name.
+- I5-09 and I10-09: assumptions are no longer asked one by one. The approval question lists them
+  (the first 8, the rest in `plan.md`) and the `approve` row records their count. A real open point
+  with two or more options stays a question.
+- I7-04 and I8-06: optional plan field `baseline` (`{"check", "timeout"}`). lmc runs it after
+  approval and before the first worker, probes each final check for exit 126 or 127, and on a
+  failure asks Retry, Build anyway, Replan or Not yet. The review found two real faults (time limits
+  that did not hold and a rerun loop; "Build anyway" not carried to verify); both are fixed.
+
+143 tests pass. None of this has had a live run. Iterations 14 (`owner-decisions`) and 15
+(`terminal-build`) are the live runs for it; see the workflow script. Still deferred: I8-10 (by
+design) and I8-14 (measure only).
+
+**State after iterations 14 and 15 (2026-12-06 15:20 AEDT).** Workflow run `wf_e8f6541e-ae1`
+finished. No workflow is running. **The plugin is not validated**: no run of the 15 was clean.
+Functional or major plugin issues in L14 and L15: 1 and 4. Both reached `done` with a correct
+deliverable. Nested-session spend by `h cost`: 67.02 USD in all (terminal legs not counted).
+
+- L14 showed the four owner decisions working live: only the 2 real open points were asked, 7
+  assumptions were listed at approval and 6 after one was rejected; the baseline failed before any
+  task started, "Not yet" held, Retry passed; two identical denied Writes left one row; both
+  sign-off rows carry the evidence. New fault: reviewers were not given the approved assumptions
+  and reported them as unsupported (I14-01, fixed).
+- L15 was the first build done wholly in the terminal. The background-agent fixes held: every
+  report and verdict came from a hand-back, no notification was logged as a human message, the
+  coordinator ran no sleep loops. New faults: an 8-minute stall after the replan planner handed
+  back (I15-01), a Stop block and a `stop` row for every routine wait (I15-04, 21 rows), and a
+  pause announced twice (I15-03). All fixed in `338816a`, which rewrote the Stop hook: a turn that
+  ends to wait for agents it started is let through with `why: wait`; an agent that has ended and
+  is not yet taken by `lmc next` blocks the end of the turn (`State.ended`).
+- The second session then found that this block also fired when one of two background agents had
+  ended and the other still ran, and `lmc next` would have started that one a second time. Fixed
+  with a count (`State.ended_n` against the `Agent` calls in the transcript).
+- Checked at the last commit: 149 tests pass, clippy clean, `lmc-bin` rebuilt, plugin validates.
+- The last two fix commits have had no live run. The no-block wait depends on the Stop event's
+  `transcript_path` and on the coordinator's calls being named `Agent`; only a live terminal run
+  shows whether it holds.
+- Still not shown live: a kill while a worker runs (workers finish in 20 to 40 seconds, so every
+  kill so far hit a reviewer), and a foreground build in the terminal.
+- New deferred item, I15-06: after a replan started from `/lmc-sdlc:run`, the new approval ends in
+  a handoff and the human must type `/lmc-sdlc:run` again. Letting the plan stage go on into the
+  build changes the documented split between the two commands.
+
+The paragraphs below describe the state after iteration 13 and are kept for the record.
+
+**The loop is finished. No workflow is running. The plugin is not validated**: no run of the 13 was
+clean. Functional or major plugin issues per run, in the order run: 15, 16, 20, 17, 14, 6, 6 (L8),
+6 (L5), 4 (L9), 5 (L10), 3 (L11), 4 (L12), 2 (L13). Every run reached `done` with a correct deliverable. 135 issues are fixed and 8
+entries are deferred (fixed-issue log). The last two commits have had no live run.
+
+What L12 and L13 found that the earlier runs could not, because they were the first to build in the
+real terminal for more than one step:
+
+- **Background agents (I12-01, I12-02, I13-02).** The interactive terminal started every agent in
+  the background although the plugin asks for the foreground. Reviews and worker reports were lost,
+  agent notifications were logged as messages from the human, and the coordinator waited in
+  90-second sleep loops. Fixed: the SubagentStop hook now reads the agent's `SubagentHandback`
+  message from that agent's own transcript, UserPromptSubmit skips `<task-notification>` and
+  `<agent-message>` prompts, and the coordinator ends its turn and is woken by the notification.
+  This closes deferred I8-02. None of it has had a live run.
+- **Stop hook (I13-01).** A plain-words "stop" made the Stop hook block 9 times until Claude Code
+  overrode it. The L13 refactor let the second stop of a turn through, always. That gave up the hold
+  for a coordinator that goes on after a block, builds, and then drifts off. The second session
+  tightened it after the workflow: the second stop is let through only when the ledger has no new
+  row since the last block (`State.stop_seq`); a turn that did build since is blocked again. Test:
+  `stop_holds_again_after_work_since_its_last_block`.
+- **Replan (I12-03, I12-04, I12-07).** A replan that edited a shared requirement would have rebuilt
+  five passed tasks; the approval now names every rebuilt task and the requirement it cites.
+
+Checked by the second session at the last commit: `cargo test` 127 passed, clippy with
+`-D warnings` clean, rustfmt clean, `scripts/lmc-bin` rebuilt, `claude plugin validate` passed.
+
+Still not shown live: a foreground build in the real terminal (the host ran every agent in the
+background; the runner suspected the attached remote session, so this may be the host and not the
+plugin), a replan sent while a turn runs, a kill while the first worker runs, and a stop request
+while tasks remain (L13's came with only the FINAL review left).
+
+The L8 fix was made on branch `lmc-l8-fix` (worktree `.claude/worktrees/lmc-l8-fix`), rebased onto
+the L5 fix and fast-forwarded into this branch. The L8 issue list is in
+`runs/v2-L08-hostile-inputs-second-feature/issues.md` and `issues.json`.
+
+Ignore these run directories: `v1-L06-replan-mid-build` (aborted) and `v2-L09-tamper-and-abandon`
+(an empty seed repository left when the first workflow was stopped).
+
+## State after the first push and iteration 16 (2026-12-06 17:50 AEDT)
+
+**Pushed.** The owner asked for a pull request. Before the first push every commit was rewritten to
+the GitHub no-reply author address (the trees are unchanged; every hash changed, and the hashes in
+this file and the fix log were updated). The version went from 0.3.0 to 0.4.0. The repository is
+`linus-McM/lmc-sdlc-rs` (private). `main` holds the initial commit only. Draft pull request #1
+carries this branch. The repo-local `user.email` is the no-reply address. Push with
+`git -c credential.helper='!gh auth git-credential' push`.
+
+**Iteration 16** (`v7-L16-fresh-clone-terminal`, workflow run `wf_470a462d-fd1`: a runner and a
+recorder, no fix step) ran against a fresh clone of the pushed branch at
+`/Users/linus/.claude/jobs/f69fde03/tmp/clone-pr1`, with the live harness `config.json` pointed at
+the clone (the earlier config is saved beside it as `config.json.pre-clone-test`). Not clean.
+
+- Shown live for the first time: the first build from a clean download (the SessionStart hook built
+  `lmc-bin` in about 24 s with no manual step, and the clone stayed clean); the Stop hook's wait
+  without a block (12 `why: wait` rows, no sleep loops); three workers and three reviewers at work at
+  once with no early `lmc next` and no agent started twice; nothing started in three idle minutes
+  after a pause.
+- Faults, all fixed in `7d23fc1`: the pause was announced three times (the Stop block asked for a turn
+  with no message, which Claude Code rejects); the pause turn was logged as a wait; the resume after
+  a pause wrote an `interrupt` row; the approval question rewrote double quotes as single quotes;
+  `run.md` said agents run in the foreground.
+- The pause is now an explicit state: `lmc pause`, accepted only after a real human prompt since the
+  last `lmc next`. While paused the Stop hook holds no turn and writes no row, and `lmc next` starts
+  nothing until the human writes again. Known limits: any human message ends the pause at the next
+  `lmc next`; a `lmc next` already under way when the stop message arrives clears the flag, and the
+  pause then falls back to the Stop hook's `why: stop` row.
+- Review of that fix found that plan text could imitate an answer pair once questions kept double
+  quotes; fixed in `7ea0cbf`.
+- Coverage gaps of L16: the kill came 3 s after `task-start`, before the worker was launched, so a
+  worker cut off mid-work is still not shown; the pause came with one agent at work, not in the
+  parallel phase; "Build anyway" on a failed baseline has never run live.
+
+## State after iteration 17 (2026-12-06 18:35 AEDT)
+
+**Iteration 17** (`v7-L17-fresh-clone-pause-and-kill`, workflow run `wf_ec343d53-4ef`, a runner and a
+recorder) ran against a second fresh clone, of the pushed iteration 16 fixes
+(`/Users/linus/.claude/jobs/f69fde03/tmp/clone-pr1-r2`). It reached done with a correct deliverable,
+and every behaviour it targeted held: the first build from a clean download; double quotes shown in
+the approval pop-up exactly as `plan.md` has them, and that approval recorded; a kill 10 s after the
+first worker was launched (a `session` row, one `task-resume`, no return counted); a plain question
+mid-build answered with no `lmc pause` and no stall; a pause with two agents at work (one
+`lmc pause`, one `why: stop` row, one announcement, no block, no empty reply, verdicts recorded
+during the pause, nothing started for 3.5 minutes); a resume with no `interrupt` row.
+
+Still not clean by the bar: one minor functional issue, latent (it was not triggered in the run).
+
+- I17-01, fixed in `c48a0fa`: a message typed while background agents were at work wrote an `interrupt`
+  row, and a later real worker failure would then have been excused as a cut-off. The Stop hook now
+  marks the session idle when it lets a turn end; a human message while idle writes no row. A new
+  `lmc hook session-start` clears the mark when Claude Code starts or resumes, so a killed and
+  resumed process still counts as a cut-off. The SessionStart command builds first, then calls it.
+- I17-03, fixed in `c48a0fa`: decision questions now start with the sentence the human answers and stay
+  at or under 1900 characters (the real pop-up cut the end of a 2062-character question).
+- I17-02 (interrupt rows for a question and a pause looked the same) is covered by I17-01. I17-04
+  (`signoff-2` with no `signoff-1`) is by design; the README now says ids are one sequence per
+  feature.
+- No live run yet for `c48a0fa`. Open points to watch in the next one: whether a hand-back that wakes
+  the coordinator fires UserPromptSubmit; what Esc does to background agents; whether 1900
+  characters is under the pop-up's real limit.
+- The live harness `config.json` points at the worktree plugin again.
+
+Clean-run count is still 0. The harness reports 0.00 USD for both runs (it does not count the
+terminal leg or a killed turn), so the spend of iterations 16 and 17 is not known from it.
+
+## Deferred: needs the owner's decision
+
+- **I2-03 (part), signer identity.** Any typed text is accepted as a signer's name and tier 2
+  "two distinct humans" is string inequality. lmc has no identity source to check against.
+- **I7-04, no baseline check.** A plan can approve a check that already fails before the build. A fix
+  needs either a new plan field (a baseline command that must pass, shown at approval) or a planner
+  that may run tests. Both change what approval authorises.
+
+- **I5-09, assumption questions.** 6 of 10 planner questions were "The planner assumed ... Is that
+  right?" confirmations. Whether to ask fewer is a product decision.
+- **I8-02 (part), background agents.** No longer deferred: L12 gave the live evidence, and
+  `8a40b61` records a background agent's handback (I12-01). It has had no live run yet.
+- **I8-06.** The same as I7-04.
+- **I8-10.** Decision pop-ups show the internal tag (`[lmc approve-1]`); the hook matches on it.
+
+## Done in `0fc8743`: launcher findings from the hook review
+
+Reported 2026-12-06 by another session that ran `/rust-hooks` (it changed nothing here). Findings 1
+and 2 were checked against `lmc-sdlc/scripts/lmc` at `89d0b91` and hold. Timings are that session's.
+
+1. **Wrapper forks before its hook fast path.** Line 4 (`here=$(cd "$(dirname "$0")" && pwd)`) runs
+   before the `[ "$1" = hook ] && [ -x "$bin" ]` test on line 13. A hook costs about 9.5 ms through
+   the wrapper against 2.2 ms for `lmc-bin` alone, on every prompt, every MCP call and twice per
+   Bash call, in every project with the plugin on. Options, measured on `hook pre-tool`:
+   a. first statement of `scripts/lmc`:
+      `case "$1" in hook) b="${0%/*}/lmc-bin"; [ -x "$b" ] && exec "$b" "$@" ;; esac` (7.2 ms);
+   b. in `hooks.json`, exec `lmc-bin` directly and fall back to `scripts/lmc` when it is missing
+      (4.5 ms; the fallback half was not run);
+   c. exec form in `hooks.json`, no shell (2.2 ms; not verified: `${CLAUDE_PLUGIN_ROOT}` in exec
+      form, and what a missing binary does under `onFailure: "block"`).
+2. **A hook can start a build.** The comment on line 10 says a hook never builds, but with no
+   `lmc-bin` and `$1 = hook` the script falls through to `stale` and runs `cargo build --release`
+   under the 10 s hook timeout. Not tested by either session.
+3. **Small:** `hooks::run` parses the whole payload before the `has_state` check (about 3.4 ms on a
+   1 MB Write payload). The path with an active feature was not timed.
+
+Fixed as H-01, H-02 and H-03: hooks.json starts `lmc-bin` directly and falls back to `scripts/lmc`
+(9.4 ms to 4.7 ms per hook, measured); a hook never builds (no state: exit 0; state: `pre-tool` exits
+2, other hooks exit 1). L11 is the live run for it.
+
+- **I11-05.** A gate deny before approval leaves no ledger row. The README promises deny rows only
+  for irreversible rules; logging every deny is a new audit feature.
+
+## How to continue
+
+When the workflow finishes, a task notification arrives with its result (`stopReason`, `validated`,
+`history`, `deferred`, `openPolish`). To see progress at any time, read the journal: one
+`{"type":"result"}` line per finished agent.
+
+If the workflow stopped early (usage limit, a failed step), resume it. Finished agent calls are
+replayed from cache as long as their prompts are unchanged, so do not edit `COMMON`, `runnerPrompt`,
+`recorderPrompt`, `refactorPrompt` or the `LEVELS` briefs before resuming:
+
+```
+Workflow({
+  scriptPath: "<workflow script (live) path above>",
+  resumeFromRunId: "wf_1fc265d4-b6f",
+  args: {"harness": "/Users/linus/.claude/jobs/f69fde03/tmp/harness",
+         "runsDir": "/Users/linus/.claude/jobs/f69fde03/tmp/runs",
+         "worktree": "/Users/linus/lmc-sdlc-rs/.claude/worktrees/lmc-validate-loop",
+         "plugin": "/Users/linus/lmc-sdlc-rs/.claude/worktrees/lmc-validate-loop/lmc-sdlc",
+         "fixedLog": "/Users/linus/.claude/jobs/f69fde03/tmp/fixed-log.md",
+         "stamp": "v2", "startLevel": 5, "minIter": 3, "maxIter": 10, "cleanStreak": 2,
+         "maxNestedUsd": 250, "priorNestedUsd": 24, "order": [5, 6, 7, 8, 5, 9, 10], "maxFails": 3,
+         "prior": [{"i": 1, "level": "single-task-tier0", "clean": false, "pluginIssues": 15},
+                   {"i": 2, "level": "tier1-dependent-tasks-ambiguity", "clean": false, "pluginIssues": 16},
+                   {"i": 3, "level": "change-request-not-yet-parallel", "clean": false, "pluginIssues": 20},
+                   {"i": 4, "level": "tier2-irreversible-two-signoffs", "clean": false, "pluginIssues": 17}]}
+})
+```
+
+With the ten-iteration limit (L1 to L4, L6, L7, L8, then L5, L9, L10) there are three runs left.
+Validation needs two of them in a row to be clean. If the limit is reached without that, report the
+plugin as not validated, with the remaining issues.
+
+Final report still owed:
+
+1. Sanity check on the last commit, from `<worktree>/lmc-sdlc`: `(cd cli && cargo test)` and
+   `(cd cli && cargo clippy --all-targets -- -D warnings)`.
+2. A `result:` line on its own line, with: validated or not, the branch and commits, deferred items,
+   open polish items, spend, and the leftovers listed below.
+
+## The harness
+
+`h help` lists the commands. The ones that matter: `new`, `turn [--fresh]`, `wait`, `answer`, `kill`,
+`status`, `digest`, `transcript`, `payloads`, `cost`, `commit`, `git`, `tui <run> start|screen|keys|stop`.
+
+- `h turn` starts one turn of a real nested Claude Code session through the Claude Agent SDK
+  (`driver.py`). AskUserQuestion is answered through the SDK permission callback, so Claude Code fires
+  the plugin's real PreToolUse and PostToolUse hooks.
+- `h tui` opens the same project in a real interactive terminal under tmux (`tmux -L lmc-harness`)
+  for the real pop-up.
+- Only the worktree copy of the plugin is loaded. The installed copy and the owner's other plugins
+  are switched off in the nested session, and MCP connectors are off (`strict_mcp_config`).
+- To rebuild the harness from the durable copy: copy `validation/harness` somewhere, run
+  `uv venv venv` and `uv pip install --python venv/bin/python claude-agent-sdk` inside it, and set
+  `runs`, `plugin` and `cli` in `config.json`.
+
+Known limits: `h cost` counts `h turn` sessions only, not the `h tui` leg; `h wait` does not track a
+turn started in `h tui`; a question already open in `h turn` cannot be taken over by `h tui`
+(kill the turn, open the TUI, send `/lmc-sdlc:run` again).
+
+Fixed this session: `h tui` isolation, `h cost` double counting, new `h digest` (about 23 KB for a
+whole run, in place of about 250 KB of transcript), and `h kill` failing on a zombie driver process.
+
+## Environment facts that cost time
+
+- The worktree guard refuses compound shell commands (heredocs, `cd x && ...`, several commands with
+  git). Run plain separate commands; write scripts with the Write tool and run them by path.
+- Agents in the workflow receive user messages sent while they run. The prompts tell them to finish
+  their step and leave the message to the main session.
+- Usage limit: the L8 recorder died on "You've hit your Fable limit · resets Dec 7 at 11pm
+  (Australia/Hobart)". The owner then logged in again on another account. Runner agents use Opus;
+  recorder, refactorer and the nested sessions use the session default.
+- Commit messages end with `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`. Earlier
+  commits also carry a `Claude-Session:` line; the current instruction is the co-author line only.
+  The refactor prompt in the workflow still asks for both and cannot be edited without losing the
+  resume cache.
+- Never push to main, force-push or merge. The repository has no remote.
+
+## Context review (the owner's second instruction)
+
+Findings already reported to the owner:
+
+- A session opens at about 62.6k tokens before any work: skill listing, deferred tool names, MCP
+  server instructions, hook output and agent listing from 5 plugins and 9 connectors.
+- Auto-compaction does work: `~/.claude/settings.json` sets `autoCompactWindow` to 300000 for
+  `claude-fable-5-2`, and workflow agents compacted at 265k to 292k tokens.
+- The real waste was in the workflow's own agents: unbounded tool output (one recorder pulled
+  339,125 characters of Bash results) and prompts that embedded the full fix history.
+
+Fixes made: `h digest`, prompts that bound tool output, compact history (ids and titles in a file
+instead of in the prompt), nested-session isolation. The owner's settings were not changed.
+
+## Spend
+
+- Nested sessions (`h cost`): about 63.91 USD in all. About 24 USD for L1 to L4 (estimate), then
+  8.66 (L6), 2.23 (L7), 6.64 (L8), and 22.38 for L5 and L9 to L13 together (L12 3.88, L13 6.19).
+  `h cost` leaves out the terminal (`h tui`) legs, so L12 and L13 cost more than it shows. The
+  workflow stops if this passes 250 USD.
+- Workflow agents: about 94 to 96 USD through L4, from a local price table that was not verified.
+  Not measured for v2.
+- The owner has set no spend cap.
+
+## Leftovers outside the repository
+
+- `~/.lmc/seals/`: 17 new entries from test projects (19 in all). The two that existed before this work are
+  `27e7ca2a1746535e` and `e70460cd099033aa`; the others can be deleted once the loop is over.
+- `~/.claude.json`: folder-trust entries for the scratch projects under the job tmp directory.
+- A tmux server `lmc-harness` may hold a session if a run was interrupted:
+  `tmux -L lmc-harness ls`.

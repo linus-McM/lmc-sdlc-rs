@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,8 @@ pub const PLANNER_CAP: u32 = 3;
 pub const DIAGRAM_TRIES: u32 = 2;
 /// Under $HOME: the tamper seals, one per project.
 pub const SEAL_DIR: &str = ".lmc/seals";
+/// The seal line that keeps why a broken seal broke.
+const BROKEN: &str = "broken\t";
 
 /// An expected refusal. `main` turns it into `{"ok": false, "reason": ..., ...extra}`.
 #[derive(Debug)]
@@ -61,6 +63,10 @@ pub struct TaskState {
     pub start: Option<u64>,
     #[serde(default)]
     pub dispatched: bool,
+    /// What the human decided when the task was stuck, in their words. The next worker and its
+    /// reviewer get it with the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -68,6 +74,37 @@ pub struct Answer {
     pub text: String,
     #[serde(default)]
     pub question: String,
+    /// The ledger row that recorded it. Answers are read oldest first: where two disagree, the
+    /// later one (a change the human asked for, above all) is the decision in force.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seq: u64,
+    /// For a change before approval: task id → `flow::task_print` of the plan it changed, so the
+    /// approval question can show a change that moved tasks and cites no requirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<BTreeMap<String, String>>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// The plan as the human last approved it, kept through a replan: the next approval question says
+/// what changed against it, and a passed task the new plan leaves as it was stays passed.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Baseline {
+    /// Requirement id → its text.
+    pub reqs: BTreeMap<String, String>,
+    /// Task id → a hash of what the task asks for (see `flow::task_print`).
+    pub tasks: BTreeMap<String, String>,
+}
+
+/// The baseline step of a feature: `result` is `running` (saved before it runs; found by a later
+/// call, the step was stopped midway), `pass`, `fail` (the human decides) or `accepted` (the
+/// human chose Build anyway). Its ledger rows have a `seq` of `since` or more.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct BaselineRun {
+    pub result: String,
+    pub since: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -77,6 +114,12 @@ pub struct Approved {
     pub tier: i64,
     #[serde(default)]
     pub head: Option<String>,
+    /// The approved plan.json and spec.md themselves, so the human can restore them after a
+    /// change and the question can say what changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_text: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -138,6 +181,113 @@ pub struct State {
     /// `lmc next`, the Stop hook lets the session end.
     #[serde(default)]
     pub handoff: bool,
+    /// Ids of the answers the plan already reflects. A planner prompt carries only the others.
+    #[serde(default)]
+    pub applied: BTreeSet<String>,
+    /// How many plan questions were answered before the current round of questions began (a round
+    /// starts at init and at every change the human asks for). The pop-up count starts after it.
+    #[serde(default)]
+    pub round_base: usize,
+    /// What started the current round of questions: `change` (the human asked for one) or
+    /// `answers` (the planner revised the plan for the answers and raised new points).
+    #[serde(default)]
+    pub round_after: Option<String>,
+    /// The deny and ask rules of the approved plan's irreversible actions. The PreToolUse hook
+    /// enforces them from approval until the feature ends.
+    #[serde(default)]
+    pub rules: Vec<ActiveRule>,
+    /// The human has answered a sign-off question of this review, so they have seen the full
+    /// brief: a later sign-off question points at it instead of carrying it again.
+    #[serde(default)]
+    pub briefed: bool,
+    /// The name of a signer lmc refused because that person had signed already. The next sign-off
+    /// question says so.
+    #[serde(default)]
+    pub refused: Option<String>,
+    /// The plan at the last approval. `None` until the first approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Baseline>,
+    /// The human withdrew the approval during the build: the next build-stage `lmc next` goes to
+    /// the plan stage instead of refusing, so their own decision does not end in an error.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replanned: bool,
+    /// What the human typed in answer to the question about stuck tasks, until they say how lmc
+    /// uses it: as their decision for a retry, or as a change to the plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<String>,
+    /// Why lmc paused the build by itself, such as a review that left no verdict. Every pause
+    /// message says it until the pause ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_reason: Option<String>,
+    /// The change the human said with their request to replan (`lmc replan <words>`). Once they
+    /// confirm, it is recorded as their change and the planner revises at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replan_with: Option<String>,
+    /// The Claude Code session that last ran `lmc`, as its hook events name it. When another
+    /// session runs `lmc`, the ledger gets a `session` row: what ran in the session before is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// The change outside lmc the ledger last recorded (a broken seal or a changed approved
+    /// plan): one row when it is found, one when it is resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alarm: Option<String>,
+    /// The files that were changed or new, and not committed, when the feature began.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<String>,
+    /// How often `lmc next` has sent the reviewer of a task (or of FINAL) with no verdict recorded
+    /// since. A reviewer that runs in the background, or ends without its JSON object, leaves none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub review_sent: BTreeMap<String, u32>,
+    /// How many rows the ledger held when the Stop hook last blocked the end of a turn. When the
+    /// turn tries to end again and the ledger has no row more, nothing was built in between.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_seq: Option<u64>,
+    /// An agent's result was recorded (a worker's report, a reviewer's verdict, the planner's
+    /// end) and `lmc next` has not run since. An agent in the background ends with a hand-back,
+    /// and its notification may wake no turn: the Stop hook sends the coordinator on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
+    /// How many agents have ended that way since the last `lmc next`. The Stop hook compares it
+    /// with the agents the coordinator started since then: while fewer have ended, the others are
+    /// still at work, and `lmc next` now would start them a second time.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ended_n: u64,
+    /// The plan's `baseline` step after approval, before the first task: what came of it, and
+    /// from which ledger row its rows count. `None` until it runs, and again after a Retry or a
+    /// replan before any task started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_run: Option<BaselineRun>,
+    /// The human typed a message (the UserPromptSubmit hook saw it) since the last `lmc next`.
+    /// Only then may `lmc pause` pause, and only then does `lmc next` end a pause.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompted: bool,
+    /// The human asked to stop and `lmc pause` recorded it. The Stop hook lets every turn end,
+    /// and `lmc next` starts nothing until the human writes again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    /// The Stop hook let the last turn end, and no prompt has started a turn since: the session
+    /// sits idle, such as while it waits on agents in the background. A message from the human
+    /// then cuts nothing off. SessionStart clears it when Claude Code starts or resumes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle: bool,
+    /// The open, unanswered decision while `lmc next` runs: if the state machine asks the same
+    /// kind again, it keeps this id, so a repeated `lmc next` re-issues the same question.
+    #[serde(skip)]
+    pub reask: Option<Pending>,
+}
+
+/// One irreversible action of the approved plan and the rule the human or the spec set for it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct ActiveRule {
+    /// `deny <Tool(specifier)>` or `ask <Tool(specifier)>`, as plan.json holds it.
+    pub rule: String,
+    pub action: String,
+    /// The task that performs the action, when the plan has one.
+    #[serde(default)]
+    pub task: Option<String>,
+    /// lmc added the rule to `.claude/settings.json` and removes it when the feature ends.
+    #[serde(default)]
+    pub installed: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -210,7 +360,7 @@ impl Ctx {
     pub fn save(&self, st: &State) -> Res<()> {
         io("create .checkpoint", fs::create_dir_all(&self.gate))?;
         let _lock = self.lock();
-        let intact = self.seal_problem().is_none();
+        let intact = self.hold_seal();
         let tmp = self.gate.join("state.json.tmp");
         let body = serde_json::to_string_pretty(st).expect("state serialises") + "\n";
         io("write state", fs::write(&tmp, body))?;
@@ -243,11 +393,21 @@ impl Ctx {
             .collect()
     }
 
+    /// The rows of the feature `slug`, oldest first: its own rows from its latest `init` on. Task
+    /// ids, FINAL and decision ids repeat in every feature of a repository, and a spec can be
+    /// planned twice, so nothing that decides or reports for one feature reads the whole ledger.
+    pub fn ledger_of(&self, slug: &str) -> Vec<Value> {
+        let mut led = self.ledger();
+        led.retain(|r| r["job"] == slug);
+        let start = led.iter().rposition(|r| r["gate"] == "init").unwrap_or(0);
+        led.split_off(start)
+    }
+
     /// Append one row `{ts, job, gate, result, detail, seq, ...extra}` and return its seq.
     pub fn record(&self, job: &str, gate: &str, result: &str, detail: &str, extra: Value) -> u64 {
         let _ = fs::create_dir_all(&self.gate);
         let _lock = self.lock();
-        let intact = self.seal_problem().is_none();
+        let intact = self.hold_seal();
         let seq = self.ledger().len() as u64;
         let mut row = json!({"ts": now(), "job": job, "gate": gate, "result": result, "detail": detail, "seq": seq});
         if let (Value::Object(r), Value::Object(e)) = (&mut row, extra) {
@@ -289,13 +449,21 @@ impl Ctx {
         hex(&h.finalize())
     }
 
-    /// Record the current state and ledger as lmc's own writes.
+    /// Record the current state and ledger as lmc's own writes. The seal holds the digest of
+    /// both, then the hash of the state and of each ledger row, so a broken seal can name what
+    /// changed.
     pub fn reseal(&self) {
         let p = self.seal_path();
         if let Some(d) = p.parent() {
             let _ = fs::create_dir_all(d);
         }
-        let _ = fs::write(p, self.digest());
+        let mut seal = vec![
+            self.digest(),
+            sha_file(&self.state_path()).unwrap_or_default(),
+        ];
+        let ledger = fs::read_to_string(self.ledger_path()).unwrap_or_default();
+        seal.extend(ledger.lines().map(sha_str));
+        let _ = fs::write(p, seal.join("\n") + "\n");
     }
 
     /// `Some(reason)` when state or ledger changed outside lmc. A broken seal stays broken (lmc's
@@ -305,19 +473,89 @@ impl Ctx {
         self.seal_problem()
     }
 
+    /// `true` when the seal is intact. A broken seal keeps the reason it was found with: lmc's
+    /// own writes after it must not show up as changes outside lmc.
+    fn hold_seal(&self) -> bool {
+        let Some(why) = self.seal_problem() else {
+            return true;
+        };
+        let p = self.seal_path();
+        let seal = fs::read_to_string(&p).unwrap_or_default();
+        if !seal.lines().any(|l| l.starts_with(BROKEN)) {
+            let first = seal.lines().next().unwrap_or_default();
+            if let Some(d) = p.parent() {
+                let _ = fs::create_dir_all(d);
+            }
+            let _ = fs::write(&p, format!("{first}\n{BROKEN}{why}\n"));
+        }
+        false
+    }
+
     fn seal_problem(&self) -> Option<String> {
         if !self.has_state() {
             return None;
         }
-        match fs::read_to_string(self.seal_path()) {
-            Ok(s) if s.trim() == self.digest() => None,
-            Ok(_) => Some(
-                ".checkpoint/ changed outside lmc (state or ledger edited by hand or by a tool)"
-                    .into(),
-            ),
+        let seal = match fs::read_to_string(self.seal_path()) {
+            Ok(s) => s,
             Err(_) => {
-                Some(".checkpoint/ has no seal: it was created or restored outside lmc".into())
+                return Some(
+                    ".checkpoint/ has no seal: it was created or restored outside lmc".into(),
+                )
             }
+        };
+        let mut lines = seal.lines();
+        if lines.next().map(str::trim) == Some(self.digest().as_str()) {
+            return None;
+        }
+        if let Some(why) = seal.lines().find_map(|l| l.strip_prefix(BROKEN)) {
+            return Some(why.to_string());
+        }
+        let what = match lines.next() {
+            Some(state) => self.seal_diff(state, lines.collect()),
+            None => "state or ledger edited by hand or by a tool".into(),
+        };
+        Some(format!(".checkpoint/ changed outside lmc: {what}"))
+    }
+
+    /// What differs from the sealed state and ledger: the state, the first edited ledger row,
+    /// rows added at the end or rows removed.
+    fn seal_diff(&self, state: &str, rows: Vec<&str>) -> String {
+        let mut what = vec![];
+        if sha_file(&self.state_path()).as_deref() != Some(state) {
+            what.push("state.json was edited".to_string());
+        }
+        let ledger = fs::read_to_string(self.ledger_path()).unwrap_or_default();
+        let now: Vec<&str> = ledger.lines().collect();
+        let name = |i: usize| {
+            let r: Value = serde_json::from_str(now[i]).unwrap_or(Value::Null);
+            let seq = r["seq"]
+                .as_u64()
+                .map_or(format!("{}", i + 1), |s| s.to_string());
+            match r["gate"].as_str() {
+                Some(g) => format!("seq {seq} ({g})"),
+                None => format!("line {}", i + 1),
+            }
+        };
+        if let Some(i) = (0..now.len().min(rows.len())).find(|&i| sha_str(now[i]) != rows[i]) {
+            what.push(format!("ledger row {} was edited", name(i)));
+        } else if now.len() > rows.len() {
+            let added = now.len() - rows.len();
+            what.push(format!(
+                "{added} ledger {} added, from {}",
+                if added == 1 { "row was" } else { "rows were" },
+                name(rows.len())
+            ));
+        } else if now.len() < rows.len() {
+            let gone = rows.len() - now.len();
+            what.push(format!(
+                "{gone} ledger {} removed from the end",
+                if gone == 1 { "row was" } else { "rows were" }
+            ));
+        }
+        if what.is_empty() {
+            "state or ledger edited by hand or by a tool".into()
+        } else {
+            what.join("; ")
         }
     }
     pub fn git(&self, args: &[&str]) -> Option<String> {
@@ -329,6 +567,39 @@ impl Ctx {
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Every path git reports as changed, deleted or new, relative to the project root, with
+    /// untracked files listed one by one. Empty when the project is not a git repository.
+    pub fn dirty(&self) -> Vec<String> {
+        let (Some(status), Some(prefix)) = (
+            self.git(&[
+                "-c",
+                "core.quotepath=false",
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+            ]),
+            self.git(&["rev-parse", "--show-prefix"]),
+        ) else {
+            return vec![];
+        };
+        // Porcelain paths are relative to the repository root, which can lie above the project.
+        let prefix = prefix.trim();
+        status
+            .lines()
+            .filter_map(|l| l.get(3..))
+            .map(|p| {
+                p.rsplit(" -> ")
+                    .next()
+                    .unwrap_or(p)
+                    .trim()
+                    .trim_matches('"')
+            })
+            .filter_map(|p| p.strip_prefix(prefix))
+            .filter(|p| !p.is_empty())
+            .map(String::from)
+            .collect()
     }
 
     pub fn head(&self) -> Option<String> {
@@ -408,21 +679,78 @@ pub fn tail(text: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
-pub fn slugify(text: &str) -> String {
+/// `text` in at most `max` characters: whole when it fits, or else cut at a word and ended with
+/// an ellipsis. Never cut inside a word when a word boundary exists.
+pub fn clip_words(text: &str, max: usize) -> String {
+    let t = text.trim();
+    let chars: Vec<char> = t.chars().collect();
+    if chars.len() <= max {
+        return t.to_string();
+    }
+    let head: String = chars[..max.saturating_sub(1)].iter().collect();
+    let cut = if chars[max.saturating_sub(1)].is_whitespace() {
+        head.len()
+    } else {
+        head.rfind(char::is_whitespace).unwrap_or(head.len())
+    };
+    let kept = head[..cut].trim_end_matches(|c: char| c.is_whitespace() || ",;:([".contains(c));
+    format!("{kept}…")
+}
+
+/// The ASCII letters a lowercase Latin letter with an accent stands for in a slug: `ü` is `u`.
+fn fold(c: char) -> Option<&'static str> {
+    Some(match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
+        'æ' => "ae",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'ď' | 'đ' | 'ð' => "d",
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'ĥ' | 'ħ' => "h",
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'ĵ' => "j",
+        'ķ' => "k",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+        'ñ' | 'ń' | 'ņ' | 'ň' => "n",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'œ' => "oe",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' => "s",
+        'ß' => "ss",
+        'ţ' | 'ť' | 'ŧ' => "t",
+        'þ' => "th",
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'ŵ' => "w",
+        'ý' | 'ÿ' | 'ŷ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
+        _ => return None,
+    })
+}
+
+/// A slug of at most `max` characters, cut at a word boundary when one fits.
+pub fn slugify(text: &str, max: usize) -> String {
     let mut s = String::new();
-    let mut dash = false;
-    for c in text.to_lowercase().chars() {
-        if c.is_ascii_alphanumeric() {
-            s.push(c);
-            dash = false;
-        } else if !dash && !s.is_empty() {
+    // An accent is dropped, not the letter under it, whether the letter is one character (`ü`) or
+    // a letter and a combining mark, as macOS writes a file name.
+    let folded: String = text
+        .to_lowercase()
+        .chars()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .map(|c| fold(c).map_or(c.to_string(), String::from))
+        .collect();
+    for word in folded
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        if s.is_empty() {
+            s = word.chars().take(max).collect();
+        } else if s.len() + 1 + word.len() <= max {
             s.push('-');
-            dash = true;
+            s.push_str(word);
+        } else {
+            break;
         }
     }
-    let s = s.trim_end_matches('-');
-    let s: String = s.chars().take(48).collect();
-    let s = s.trim_end_matches('-').to_string();
     if s.is_empty() {
         "feature".into()
     } else {
@@ -454,55 +782,101 @@ pub fn now() -> String {
     )
 }
 
+/// Kill every process of the group `pgid`: the shell and whatever it started.
+#[cfg(unix)]
+fn kill_group(pgid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if let Ok(pgid) = i32::try_from(pgid) {
+        // SIGKILL to the negative id reaches the whole group. A group that is gone is no error.
+        unsafe {
+            kill(-pgid, 9);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_pgid: u32) {}
+
 /// Run a shell command in the project root with a timeout; returns (exit code, combined output).
+///
+/// The shell runs in a process group of its own. On timeout the whole group is killed, not only
+/// `sh`: a command such as `sleep 1; sleep 20` would otherwise keep the output open, and lmc would
+/// wait for it past the limit. Output that is still open once the limit is past is not waited for.
 pub fn run_shell(root: &Path, command: &str, timeout_s: u64) -> (i32, String) {
     use std::process::Stdio;
-    let mut child = match Command::new("sh")
-        .arg("-c")
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return (127, format!("could not start sh: {e}")),
     };
-    let out = child.stdout.take();
-    let err = child.stderr.take();
-    let reader = |s: Option<std::process::ChildStdout>| {
+    let (tx, rx) = mpsc::channel::<(usize, String)>();
+    fn reader(
+        i: usize,
+        s: Option<impl std::io::Read + Send + 'static>,
+        tx: mpsc::Sender<(usize, String)>,
+    ) {
         std::thread::spawn(move || {
             let mut buf = String::new();
             if let Some(mut s) = s {
-                let _ = std::io::Read::read_to_string(&mut s, &mut buf);
+                let _ = s.read_to_string(&mut buf);
             }
-            buf
-        })
-    };
-    let t_out = reader(out);
-    let t_err = std::thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(mut s) = err {
-            let _ = std::io::Read::read_to_string(&mut s, &mut buf);
-        }
-        buf
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_s);
+            let _ = tx.send((i, buf));
+        });
+    }
+    reader(0, child.stdout.take(), tx.clone());
+    reader(1, child.stderr.take(), tx);
+    let deadline = Instant::now() + Duration::from_secs(timeout_s);
     let code = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st.code().unwrap_or(1),
-            Ok(None) if std::time::Instant::now() >= deadline => {
+            Ok(None) if Instant::now() >= deadline => {
+                kill_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 break 124;
             }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(_) => break 1,
         }
     };
-    let mut text = t_out.join().unwrap_or_default();
-    text.push_str(&t_err.join().unwrap_or_default());
+    // A process the shell left behind may hold the output open: wait for it until the limit at
+    // most, then kill the group and give it a moment to close.
+    let mut parts = [String::new(), String::new()];
+    let mut got = 0;
+    let mut killed = code == 124;
+    let mut until = if killed {
+        Instant::now() + Duration::from_secs(2)
+    } else {
+        deadline.max(Instant::now() + Duration::from_millis(200))
+    };
+    while got < 2 {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok((i, buf)) => {
+                parts[i] = buf;
+                got += 1;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if !killed => {
+                kill_group(child.id());
+                killed = true;
+                until = Instant::now() + Duration::from_secs(2);
+            }
+            Err(_) => break,
+        }
+    }
+    let [mut text, err] = parts;
+    text.push_str(&err);
     if code == 124 {
         text.push_str(&format!("\ntimed out after {timeout_s}s"));
     }

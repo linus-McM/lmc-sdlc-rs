@@ -18,6 +18,9 @@ const PHASES: [(&str, &str); 8] = [
     ("done", "Done"),
 ];
 
+/// How a file laid out by lmc starts. Any other drawing was made by the drawio skill or by hand.
+pub const LMC_HOST: &str = r#"<mxfile host="lmc">"#;
+
 const STATUS: [(&str, &str, &str); 5] = [
     ("pending", "#f5f5f5", "#666666"),
     ("in_progress", "#dae8fc", "#6c8ebf"),
@@ -38,7 +41,7 @@ fn attr(s: &str) -> String {
     h(s)
 }
 
-fn clip(s: &str, n: usize) -> String {
+pub fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
     } else {
@@ -81,6 +84,17 @@ impl Doc {
     }
 }
 
+/// Fill and stroke colour of a task node, by the task's status.
+fn colours(st: &State, id: &str) -> (&'static str, &'static str) {
+    let status = st.tasks.get(id).map_or("pending", |s| s.status.as_str());
+    let (_, fill, stroke) = STATUS
+        .iter()
+        .find(|(k, _, _)| *k == status)
+        .copied()
+        .unwrap_or(STATUS[0]);
+    (fill, stroke)
+}
+
 /// Layered flowchart: phase strip on top, task DAG by dependency depth below, open questions at right.
 /// Follows the drawio skill rules: no edge crosses a node (skip-level edges run in the row gutter,
 /// vertical runs sit in column gaps) and labels fit their nodes.
@@ -90,7 +104,7 @@ pub fn render(p: &Plan, st: &State, open: &[Question]) -> String {
     let cur = PHASES.iter().position(|(k, _)| *k == st.phase).unwrap_or(0);
     d.vertex(
         "title",
-        &h(&format!("{} — tier {}", p.title, p.tier())),
+        &h(&format!("{} — tier {}", st.title, p.tier())),
         40,
         20,
         900,
@@ -149,16 +163,7 @@ pub fn render(p: &Plan, st: &State, open: &[Question]) -> String {
     }
     for t in &p.tasks {
         let (x, y) = pos[t.id.as_str()];
-        let status = st
-            .tasks
-            .get(&t.id)
-            .map(|s| s.status.as_str())
-            .unwrap_or("pending");
-        let (_, fill, stroke) = STATUS
-            .iter()
-            .find(|(k, _, _)| *k == status)
-            .copied()
-            .unwrap_or(STATUS[0]);
+        let (fill, stroke) = colours(st, &t.id);
         let label = format!(
             "<b>{}</b> {}<br><font color=\"#666666\">{} · {}</font>",
             h(&t.id),
@@ -244,11 +249,13 @@ pub fn render(p: &Plan, st: &State, open: &[Question]) -> String {
     }
     format!(
         concat!(
-            r#"<mxfile host="lmc"><diagram id="plan" name="Plan"><mxGraphModel dx="1200" dy="800" grid="1" "#,
+            "{}",
+            r#"<diagram id="plan" name="Plan"><mxGraphModel dx="1200" dy="800" grid="1" "#,
             r#"gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="0" pageScale="1" "#,
             r#"math="0" shadow="0"><root><mxCell id="0"/><mxCell id="1" parent="0"/>{}</root></mxGraphModel></diagram></mxfile>"#,
             "\n"
         ),
+        LMC_HOST,
         d.cells.join("")
     )
 }
@@ -269,6 +276,71 @@ fn unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// The attributes of one `<mxCell ...>`, values as written in the file (still XML-escaped).
+fn attrs_of(cell: &str) -> HashMap<String, String> {
+    ATTR.captures_iter(cell)
+        .map(|a| {
+            (
+                a[1].to_string(),
+                a.get(2).or(a.get(3)).map_or("", |m| m.as_str()).to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The text a node shows: its label without markup.
+fn label_text(value: &str) -> String {
+    TAG.replace_all(&unescape(&unescape(value)), " ")
+        .into_owned()
+}
+
+fn names(id: &str) -> Regex {
+    Regex::new(&format!(r"\b{}\b", regex::escape(id))).expect("escaped id")
+}
+
+/// `style` with `key` set to `value`.
+fn set_style(style: &str, key: &str, value: &str) -> String {
+    let prefix = format!("{key}=");
+    let mut parts: Vec<String> = style
+        .split(';')
+        .filter(|p| !p.is_empty() && !p.starts_with(&prefix))
+        .map(String::from)
+        .collect();
+    parts.push(format!("{prefix}{value}"));
+    parts.join(";") + ";"
+}
+
+/// Recolour the task nodes of a drawing lmc did not lay out, by task status. A node is a vertex
+/// whose label names exactly one task. Everything else stays as drawn.
+pub fn recolour(xml: &str, p: &Plan, st: &State) -> String {
+    let tasks: Vec<(&str, Regex)> = p
+        .tasks
+        .iter()
+        .map(|t| (t.id.as_str(), names(&t.id)))
+        .collect();
+    CELL.replace_all(xml, |c: &regex::Captures| {
+        let cell = c[0].to_string();
+        let attrs = attrs_of(&c[1]);
+        if attrs.get("vertex").map(String::as_str) != Some("1") {
+            return cell;
+        }
+        let text = label_text(attrs.get("value").map_or("", String::as_str));
+        let mut hits = tasks.iter().filter(|(_, re)| re.is_match(&text));
+        let (Some((id, _)), None) = (hits.next(), hits.next()) else {
+            return cell;
+        };
+        let (fill, stroke) = colours(st, id);
+        let old = attrs.get("style").cloned().unwrap_or_default();
+        let new = set_style(&set_style(&old, "fillColor", fill), "strokeColor", stroke);
+        if attrs.contains_key("style") {
+            cell.replacen(&format!("style=\"{old}\""), &format!("style=\"{new}\""), 1)
+        } else {
+            cell.replacen("<mxCell", &format!("<mxCell style=\"{new}\""), 1)
+        }
+    })
+    .into_owned()
+}
+
 /// Problems with a drawing: every task needs a node naming its id; every dependency an edge.
 pub fn check(xml: &str, p: &Plan) -> Vec<String> {
     if !xml.contains("<mxGraphModel") {
@@ -277,21 +349,10 @@ pub fn check(xml: &str, p: &Plan) -> Vec<String> {
     let mut texts = Vec::new();
     let mut edges = Vec::new();
     for c in CELL.captures_iter(xml) {
-        let attrs: HashMap<String, String> = ATTR
-            .captures_iter(&c[1])
-            .map(|a| {
-                (
-                    a[1].to_string(),
-                    a.get(2).or(a.get(3)).map_or("", |m| m.as_str()).to_string(),
-                )
-            })
-            .collect();
+        let attrs = attrs_of(&c[1]);
         let get = |k: &str| attrs.get(k).cloned().unwrap_or_default();
         if get("vertex") == "1" {
-            let text = TAG
-                .replace_all(&unescape(&unescape(&get("value"))), " ")
-                .into_owned();
-            texts.push((get("id"), text));
+            texts.push((get("id"), label_text(&get("value"))));
         } else if get("edge") == "1" {
             edges.push((get("source"), get("target")));
         }
@@ -299,7 +360,7 @@ pub fn check(xml: &str, p: &Plan) -> Vec<String> {
     let mut owner: HashMap<String, String> = HashMap::new();
     let mut problems = Vec::new();
     for t in &p.tasks {
-        let re = Regex::new(&format!(r"\b{}\b", regex::escape(&t.id))).expect("escaped id");
+        let re = names(&t.id);
         let hits: Vec<&String> = texts
             .iter()
             .filter(|(_, tx)| re.is_match(tx))
