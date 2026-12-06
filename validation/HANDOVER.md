@@ -23,7 +23,7 @@ functional fault).
 | What | Where |
 |---|---|
 | Worktree | `/Users/linus/lmc-sdlc-rs/.claude/worktrees/lmc-validate-loop` |
-| Branch | `worktree-lmc-validate-loop` (no remote; nothing pushed, nothing merged) |
+| Branch | `worktree-lmc-validate-loop`, pushed to the private GitHub repository `linus-McM/lmc-sdlc-rs`; draft pull request #1 into `main` (the owner merges, nobody else) |
 | Plugin under test | `<worktree>/lmc-sdlc` |
 | Harness (live copy the loop uses) | `/Users/linus/.claude/jobs/f69fde03/tmp/harness` |
 | Harness (durable copy) | `<worktree>/validation/harness` (no venv) |
@@ -75,6 +75,8 @@ Resume works from that session only.
 | L14 | owner-decisions | `v6-L14-...` | done, 1 major and 1 UX point; 2 fixed | `9645908` |
 | L15 | terminal-build | `v6-L15-...` | done, 1 major and 3 minor functional issues, 3 polish; 6 fixed, 1 deferred | `338816a` |
 | (review) | Stop hook sent the coordinator to `lmc next` while a second background agent still ran | none | fixed by hand, no live run yet | `54fde1b` |
+| L16 | fresh-clone-terminal | `v7-L16-...` | done, 3 minor functional issues, 1 UX point, 1 docs nit; 5 fixed | `7d23fc1` |
+| (review) | plan text could imitate an answer pair once questions kept double quotes | none | fixed by hand, no live run yet | `7ea0cbf` |
 
 Iterations 12 and 13 ran in workflow run `wf_d808f387-d03` (finished), with the script now in
 `validation/validate-loop.workflow.js` (levels 12 and 13 repeat L10 and L11 with their coverage gaps
@@ -171,6 +173,40 @@ the L5 fix and fast-forwarded into this branch. The L8 issue list is in
 
 Ignore these run directories: `v1-L06-replan-mid-build` (aborted) and `v2-L09-tamper-and-abandon`
 (an empty seed repository left when the first workflow was stopped).
+
+## State after the first push and iteration 16 (2026-12-06 17:50 AEDT)
+
+**Pushed.** The owner asked for a pull request. Before the first push every commit was rewritten to
+the GitHub no-reply author address (the trees are unchanged; every hash changed, and the hashes in
+this file and the fix log were updated). The version went from 0.3.0 to 0.4.0. The repository is
+`linus-McM/lmc-sdlc-rs` (private). `main` holds the initial commit only. Draft pull request #1
+carries this branch. The repo-local `user.email` is the no-reply address. Push with
+`git -c credential.helper='!gh auth git-credential' push`.
+
+**Iteration 16** (`v7-L16-fresh-clone-terminal`, workflow run `wf_470a462d-fd1`: a runner and a
+recorder, no fix step) ran against a fresh clone of the pushed branch at
+`/Users/linus/.claude/jobs/f69fde03/tmp/clone-pr1`, with the live harness `config.json` pointed at
+the clone (the earlier config is saved beside it as `config.json.pre-clone-test`). Not clean.
+
+- Shown live for the first time: the first build from a clean download (the SessionStart hook built
+  `lmc-bin` in about 24 s with no manual step, and the clone stayed clean); the Stop hook's wait
+  without a block (12 `why: wait` rows, no sleep loops); three workers and three reviewers at work at
+  once with no early `lmc next` and no agent started twice; nothing started in three idle minutes
+  after a pause.
+- Faults, all fixed in `7d23fc1`: the pause was announced three times (the Stop block asked for a turn
+  with no message, which Claude Code rejects); the pause turn was logged as a wait; the resume after
+  a pause wrote an `interrupt` row; the approval question rewrote double quotes as single quotes;
+  `run.md` said agents run in the foreground.
+- The pause is now an explicit state: `lmc pause`, accepted only after a real human prompt since the
+  last `lmc next`. While paused the Stop hook holds no turn and writes no row, and `lmc next` starts
+  nothing until the human writes again. Known limits: any human message ends the pause at the next
+  `lmc next`; a `lmc next` already under way when the stop message arrives clears the flag, and the
+  pause then falls back to the Stop hook's `why: stop` row.
+- Review of that fix found that plan text could imitate an answer pair once questions kept double
+  quotes; fixed in `7ea0cbf`.
+- Coverage gaps of L16: the kill came 3 s after `task-start`, before the worker was launched, so a
+  worker cut off mid-work is still not shown; the pause came with one agent at work, not in the
+  parallel phase; "Build anyway" on a failed baseline has never run live.
 
 ## Deferred: needs the owner's decision
 
