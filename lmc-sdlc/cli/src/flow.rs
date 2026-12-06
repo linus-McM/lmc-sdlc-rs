@@ -844,6 +844,7 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
     let mut st = ctx.state()?;
     // The coordinator takes the result of every agent that has ended.
     st.ended = false;
+    st.ended_n = 0;
     let stored = st.stage.clone();
     match args {
         [] => {}

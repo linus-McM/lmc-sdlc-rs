@@ -247,6 +247,11 @@ pub struct State {
     /// and its notification may wake no turn: the Stop hook sends the coordinator on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ended: bool,
+    /// How many agents have ended that way since the last `lmc next`. The Stop hook compares it
+    /// with the agents the coordinator started since then: while fewer have ended, the others are
+    /// still at work, and `lmc next` now would start them a second time.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ended_n: u64,
     /// The plan's `baseline` step after approval, before the first task: what came of it, and
     /// from which ledger row its rows count. `None` until it runs, and again after a Retry or a
     /// replan before any task started.

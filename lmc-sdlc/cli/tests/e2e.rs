@@ -6464,6 +6464,69 @@ fn a_wait_for_a_started_agent_ends_the_turn_at_once() {
     );
 }
 
+/// Two workers run in the background and one hands back. The turn ends to wait for the other:
+/// the Stop hook does not send the coordinator to `lmc next`, which would start the worker
+/// still at work a second time. When both have ended it does.
+#[test]
+fn a_wait_goes_on_while_another_started_agent_is_at_work() {
+    let r = Repo::new();
+    r.approved(json!({"tasks": [
+        {"id": "T1", "title": "write greet", "req": ["R1"], "files": ["greet.sh"],
+         "check": "sh greet.sh | grep -q hello"},
+        {"id": "T2", "title": "write part", "req": ["R2"], "files": ["part.sh"],
+         "check": "sh part.sh | grep -q bye"},
+    ]}));
+    let v = r.lmc(&["next"]);
+    let sent = v["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["kind"] == "agent")
+        .count();
+    assert_eq!(sent, 2, "{v}");
+    let next = json!({"type": "tool_use", "name": "Bash",
+                      "input": {"command": ".checkpoint/lmc next --stage build"}});
+    let agent = json!({"type": "tool_use", "name": "Agent",
+                       "input": {"subagent_type": "lmc-sdlc:worker"}});
+    let t = transcript(&r, &[next, agent.clone(), agent]);
+    let stop = || r.hook("stop", json!({"session_id": "s1", "transcript_path": t}));
+    assert_eq!(stop(), json!({}), "both workers are at work");
+
+    // T1's worker hands back; T2's is still at work.
+    r.write("greet.sh", "echo hello\n");
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    let w = |id: &str| {
+        r.hook(
+            "subagent-stop",
+            json!({"agent_type": "lmc-sdlc:worker", "last_assistant_message": format!("done\nTASK: {id}")}),
+        )
+    };
+    assert_eq!(w("T1"), json!({}));
+    assert_eq!(
+        stop(),
+        json!({}),
+        "one worker is still at work: {:?}",
+        ledger(&r).last()
+    );
+    let last = ledger(&r).pop().unwrap();
+    assert_eq!(last["gate"], "stop");
+    assert_eq!(last["why"], "wait");
+
+    // T2's worker hands back too: every started agent has ended, and the turn is sent on.
+    r.write("part.sh", "echo bye\n");
+    assert_eq!(r.lmc(&["task", "check", "T2"])["ok"], true);
+    assert_eq!(w("T2"), json!({}));
+    let h = stop();
+    assert_eq!(h["decision"], "block", "{h}");
+    assert!(
+        h["reason"]
+            .as_str()
+            .unwrap()
+            .contains("an agent you started has ended"),
+        "{h}"
+    );
+}
+
 /// I15-05: a task the replan stopped while it ran is built again, though the change does not
 /// touch it. The confirmation says a task in progress stops, and the approval names it.
 #[test]

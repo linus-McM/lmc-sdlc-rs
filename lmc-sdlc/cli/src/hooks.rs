@@ -762,6 +762,7 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
         if let Some(s) = st.tasks.get_mut(&id) {
             s.status = "blocked".into();
             st.ended = true;
+            st.ended_n += 1;
             ctx.save(&st)?;
             ctx.record(
                 &st.slug,
@@ -816,10 +817,9 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
 /// state is read again, so a `lmc next` that ran meanwhile for another agent is not undone.
 fn ended(ctx: &Ctx) -> Res<i32> {
     let mut st = ctx.state()?;
-    if !st.ended {
-        st.ended = true;
-        ctx.save(&st)?;
-    }
+    st.ended = true;
+    st.ended_n += 1;
+    ctx.save(&st)?;
     Ok(0)
 }
 
@@ -858,16 +858,18 @@ fn oversize(ctx: &Ctx, st: &State, ev: &Value, max: usize, want: &str) -> Option
     )))
 }
 
-/// True when the coordinator's last call that matters was `Agent`, after its last `lmc next`:
-/// the agents that `lmc next` sent are at work. False when the transcript does not say so.
-fn launched(ev: &Value) -> bool {
+/// How many lmc agents the coordinator has started since its last `lmc next`: the `Agent` calls
+/// after it in the session transcript. 0 when the transcript does not show one.
+fn launched(ev: &Value) -> u64 {
     let Some(text) = ev["transcript_path"]
         .as_str()
         .and_then(|p| fs::read_to_string(p).ok())
     else {
-        return false;
+        return 0;
     };
-    text.lines()
+    let mut n = 0;
+    let calls = text
+        .lines()
         .rev()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|e| e["type"] == "assistant" && e["isSidechain"] != true)
@@ -875,19 +877,27 @@ fn launched(ev: &Value) -> bool {
             let content = e["message"]["content"].as_array().cloned();
             content.unwrap_or_default().into_iter().rev()
         })
-        .filter(|c| c["type"] == "tool_use")
-        .find_map(|c| match c["name"].as_str() {
-            Some("Agent" | "Task") => Some(true),
+        .filter(|c| c["type"] == "tool_use");
+    for c in calls {
+        match c["name"].as_str() {
+            Some("Agent" | "Task")
+                if c["input"]["subagent_type"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("lmc-sdlc:")) =>
+            {
+                n += 1
+            }
             Some("Bash")
                 if c["input"]["command"]
                     .as_str()
                     .is_some_and(|s| s.contains("lmc next")) =>
             {
-                Some(false)
+                break
             }
-            _ => None,
-        })
-        .unwrap_or(false)
+            _ => {}
+        }
+    }
+    n
 }
 
 fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
@@ -911,11 +921,13 @@ fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
             json!({"session": ev["session_id"], "tasks": agents, "why": why}),
         );
     };
-    // The coordinator started the agents `lmc next` sent, and none has ended since: the turn
-    // ends to wait, and the agent's hand-back or notification wakes it. A block would only make
-    // it say so twice. Without that proof (no transcript, or the agent was never started) the
-    // hook blocks once as below.
-    if waiting && !st.ended && launched(ev) {
+    // The coordinator started the agents `lmc next` sent, and fewer have ended since than it
+    // started: the turn ends to wait, and the hand-back or notification of the agents still at
+    // work wakes it. A block would make it say so twice, and `lmc next` now would start those
+    // agents a second time. Without that proof (no transcript, or the agent was never started)
+    // the hook blocks once as below.
+    let more = launched(ev) > st.ended_n;
+    if waiting && more {
         hold(
             "wait",
             format!("the turn ended to wait for the agents at work ({state})"),
@@ -942,7 +954,7 @@ fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
     } else {
         ("build", "/lmc-sdlc:run")
     };
-    let head = if st.ended {
+    let head = if st.ended && !more {
         format!(
             "an agent you started has ended and its result is recorded: its hand-back or its notification is its \
              end. Run `{}` now and do its actions.",
