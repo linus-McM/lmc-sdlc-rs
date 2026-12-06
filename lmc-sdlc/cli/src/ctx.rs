@@ -270,6 +270,23 @@ pub struct State {
     /// then cuts nothing off. SessionStart clears it when Claude Code starts or resumes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub idle: bool,
+    /// Claude Code started or resumed (SessionStart) and the human has not written since. The
+    /// agents of the process before are gone, so the `interrupt` row of their next message says
+    /// `why: restart`, and a task in progress starts again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restarted: bool,
+    /// The turn that runs now began with a message from the human, not with an agent's
+    /// hand-back or notification. A `lmc next` in such a turn does not prove that a worker ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub human_turn: bool,
+    /// Tasks in progress that `lmc next` did not start again when the human wrote, because their
+    /// worker may still be at work in the background (Esc and a message end no agent there). The
+    /// worker's hand-back goes on with the task; the human's next `/lmc-sdlc:run` starts it again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub awaiting: BTreeSet<String>,
+    /// This `lmc next` is the first since the human wrote, in the turn their message began.
+    #[serde(skip)]
+    pub human_now: bool,
     /// The open, unanswered decision while `lmc next` runs: if the state machine asks the same
     /// kind again, it keeps this id, so a repeated `lmc next` re-issues the same question.
     #[serde(skip)]

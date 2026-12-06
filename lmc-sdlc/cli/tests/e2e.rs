@@ -1695,8 +1695,8 @@ fn the_signoff_question_shows_what_is_signed() {
         "1 review finding not fixed:",
         "[FINAL nit tests/test_summary.py:40] test_entries_unchanged compares against a shallow copy.",
         "Ledger: .checkpoint/log.jsonl.",
-        "Tier 1 needs 1 sign-off. A sign-off is the name you type, recorded with this machine's git \
-         and OS user; lmc cannot verify who typed it. To sign off, type your name.",
+        "To sign off, type your name. Otherwise pick an option. Tier 1 needs 1 sign-off. A sign-off is the \
+         name you type, recorded with this machine's git and OS user; lmc cannot verify who typed it.",
         "[lmc signoff-",
     ] {
         assert!(q.contains(part), "{part} missing in: {q}");
@@ -3194,9 +3194,9 @@ fn the_signoff_brief_lists_each_finding_once_with_relative_paths() {
     assert_eq!(
         lines,
         [
-            "Tier 2 needs 2 sign-offs from different people. A sign-off is the name you type, recorded with this \
-             machine's git and OS user; lmc cannot verify who typed it. To sign off, type your name. Otherwise pick \
-             an option.",
+            "To sign off, type your name. Otherwise pick an option. Tier 2 needs 2 sign-offs from different \
+             people. A sign-off is the name you type, recorded with this machine's git and OS user; lmc cannot \
+             verify who typed it.",
             "Add greeting: 1 of 1 task passed. Verify passed: 1 task check and 1 final check. Reviews: T1 PASS, FINAL PASS.",
             "2 review findings not fixed:",
             "- [T1 nit README.md:17] The README example omits the --week flag.",
@@ -3243,9 +3243,9 @@ fn a_repeated_signoff_is_short_and_one_person_cannot_sign_twice() {
     let second = question(&v);
     assert!(
         second.starts_with(
-            "Tier 2 needs 1 more sign-off, from someone other than Dana Okafor. What is signed has not changed: \
-             Add greeting, 1 of 1 task passed, 2 review findings not fixed. The full brief is in \
-             lmc/add-greeting/signoff.md. To sign off, type your name. Otherwise pick an option. [lmc signoff-"
+            "To sign off, type your name. Otherwise pick an option. Tier 2 needs 1 more sign-off, from someone \
+             other than Dana Okafor. What is signed has not changed: Add greeting, 1 of 1 task passed, 2 review \
+             findings not fixed. The full brief is in lmc/add-greeting/signoff.md. [lmc signoff-"
         ),
         "{second}"
     );
@@ -3265,8 +3265,8 @@ fn a_repeated_signoff_is_short_and_one_person_cannot_sign_twice() {
     let third = question(&v);
     assert!(
         third.starts_with(
-            "Dana Okafor has already signed. A different person must sign. Tier 2 needs 1 more sign-off, from someone \
-             other than Dana Okafor."
+            "Dana Okafor has already signed. A different person must sign. To sign off, type your name. Otherwise \
+             pick an option. Tier 2 needs 1 more sign-off, from someone other than Dana Okafor."
         ),
         "{third}"
     );
@@ -4285,19 +4285,48 @@ fn an_interrupted_worker_starts_again_without_a_return_and_the_ledger_says_why()
         "the human sent a message with T1 in progress"
     );
     assert_eq!(cut[0]["tasks"], json!(["T1"]));
+    assert_eq!(cut[0]["why"], "turn");
+    // L18: Esc ends no agent in the background. The worker may still be at work, so `lmc next`
+    // starts no second one: the task is left to it, once, and the human is told what to do.
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["wait_human"], "{v}");
+    assert_eq!(
+        action(&v, "wait_human")["message"],
+        "T1 has no result yet. A worker started before your message may still be at work in the background: \
+         when it hands back, the build goes on by itself. If no agent is running, run `/lmc-sdlc:run` again: it \
+         starts again, and no return is counted."
+    );
+    // A `lmc next` the human did not ask for leaves it there, and writes no second row.
+    assert_eq!(kinds(&r.lmc(&["next"])), ["wait_human"]);
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "task-wait").len(), 1, "{led:?}");
+    assert_eq!(rows(&led, "task-wait")[0]["task"], "T1");
+    assert!(rows(&led, "task-resume").is_empty(), "{led:?}");
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 0);
+
+    // No agent is running, so the human runs the build again: the task starts again.
+    r.hook(
+        "prompt",
+        json!({"session_id": "s1", "prompt": "/lmc-sdlc:run"}),
+    );
     let v = r.lmc(&["next"]);
     assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
     assert!(
         prompt(&v).contains("was cut off before its check passed"),
         "{v}"
     );
+    // I18-05: a start after a cut is not called a retry.
+    assert!(
+        prompt(&v).contains("This task starts again, and no attempt has failed:"),
+        "{v}"
+    );
+    assert!(!prompt(&v).contains("This is a retry"), "{v}");
     assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 0);
     let led = ledger(&r);
     assert_eq!(rows(&led, "task-resume").len(), 1);
-    // I15-02: a stop request can come before the worker was ever launched; the row claims no worker ran.
     assert_eq!(
         rows(&led, "task-resume")[0]["detail"],
-        "the worker was not started or was cut off before a passing check; the task starts again and no return is counted"
+        "the human ran the build again and the worker had given no result; the task starts again and no return is counted"
     );
     assert!(rows(&led, "task-done").is_empty(), "no return: {led:?}");
 
@@ -4323,6 +4352,11 @@ fn an_interrupted_worker_starts_again_without_a_return_and_the_ledger_says_why()
         "{v}"
     );
     assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 1);
+    // I15-02: the worker may never have been launched; the row claims no worker ran.
+    assert_eq!(
+        rows(&ledger(&r), "task-resume").last().unwrap()["detail"],
+        "the worker was not started or was cut off before a passing check; the task starts again and no return is counted"
+    );
     // The same session again writes no second row.
     lmc_call_from(&r, "s2");
     assert_eq!(rows(&ledger(&r), "session").len(), 1);
@@ -5911,7 +5945,7 @@ fn a_baseline_is_approved_with_the_plan_and_runs_once_before_the_first_task() {
     let v = r.to_ready();
     assert!(
         question(&v).contains(
-            " Baseline: lmc runs `sh suite.sh` before the first task; it must pass on the project as it is."
+            " Baseline: lmc runs `sh suite.sh` before the first task, on the project as it is; if it fails, lmc asks you before the build starts."
         ),
         "{v}"
     );
@@ -5958,7 +5992,7 @@ fn a_failing_baseline_asks_the_human_and_retry_runs_it_again() {
     let row = &baseline_rows(&r)[0];
     assert!(
         q.starts_with(&format!(
-            "No task has run yet: the build has not started, because the project failed when lmc ran the baseline at {} (ledger row {}). Fix the project and pick Retry: lmc runs the baseline again. If you have fixed it since, pick Retry now. Or pick Build anyway to accept the failure.\n- the baseline `sh suite.sh` failed (exit 1). It printed:\n  collected 3 items\n  FAIL: test_old_parser [lmc baseline-",
+            "Retry the baseline, or build anyway? The project failed when lmc ran the baseline at {} (ledger row {}), so no task has run and the build has not started. Fix the project and pick Retry: lmc runs the baseline again. If you have fixed it since, pick Retry now. Or pick Build anyway to accept the failure.\n- the baseline `sh suite.sh` failed (exit 1). It printed:\n  collected 3 items\n  FAIL: test_old_parser [lmc baseline-",
             row["ts"].as_str().unwrap(),
             row["seq"]
         )),
@@ -6805,14 +6839,79 @@ fn a_message_while_idle_on_a_wait_is_no_interrupt() {
     say(&r, "roughly how far along are we?");
     let led = ledger(&r);
     assert!(rows(&led, "interrupt").is_empty(), "{led:?}");
+    // The worker ends, and its hand-back wakes the coordinator: that turn is not the human's.
+    say(&r, "<task-notification>\n<status>completed</status>");
     r.lmc(&["next"]);
     let led = ledger(&r);
     assert!(rows(&led, "task-resume").is_empty(), "{led:?}");
+    assert!(rows(&led, "task-wait").is_empty(), "{led:?}");
     assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 1);
 }
 
+/// L18: the human runs the build again while the session sits idle on a worker in the
+/// background. No agent's end led to that `lmc next`, so the worker is still at work: no second
+/// worker, no return, a `task-wait` row, and the turn ends without a block. The worker's result
+/// then goes on as always.
+#[test]
+fn a_run_typed_while_a_worker_is_at_work_starts_no_second_worker() {
+    let r = Repo::new();
+    idle_on_a_worker(&r);
+    say(&r, "/lmc-sdlc:run");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["wait_human"], "{v}");
+    let led = ledger(&r);
+    assert!(rows(&led, "interrupt").is_empty(), "{led:?}");
+    assert!(rows(&led, "task-resume").is_empty(), "{led:?}");
+    assert!(rows(&led, "task-done").is_empty(), "{led:?}");
+    assert_eq!(rows(&led, "task-wait").len(), 1, "{led:?}");
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 0);
+
+    // The turn ends to wait: `lmc next` started nothing, and the hook does not send it again.
+    let next = json!({"type": "tool_use", "name": "Bash",
+                      "input": {"command": ".checkpoint/lmc next --stage build"}});
+    let t = transcript(&r, std::slice::from_ref(&next));
+    let h = r.hook("stop", json!({"session_id": "s1", "transcript_path": t}));
+    assert_eq!(h, json!({}), "no block while the worker may be at work");
+    assert_eq!(rows(&ledger(&r), "stop").last().unwrap()["why"], "wait");
+
+    // The worker finishes: its hand-back wakes the coordinator, and the review follows.
+    r.write("greet.sh", "echo hello\n");
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    say(&r, "<task-notification>\n<status>completed</status>");
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:reviewer", "{v}");
+    let state = fs::read_to_string(r.root.join(".checkpoint/state.json")).unwrap();
+    assert!(!state.contains("awaiting"), "{state}");
+    assert_eq!(rows(&ledger(&r), "task-wait").len(), 1);
+}
+
+/// L18: a pause, then the human goes on while the worker is still at work: the same rule. And a
+/// check that prints nothing still leaves a row that says so (I18-07).
+#[test]
+fn a_resume_after_a_pause_with_the_worker_still_at_work_starts_no_second_worker() {
+    let r = Repo::new();
+    idle_on_a_worker(&r);
+    say(&r, "let's stop here for now");
+    assert_eq!(r.lmc(&["pause"])["ok"], true);
+    say(&r, "/lmc-sdlc:run");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["wait_human"], "{v}");
+    let led = ledger(&r);
+    assert!(rows(&led, "task-resume").is_empty(), "{led:?}");
+    assert!(rows(&led, "task-done").is_empty(), "{led:?}");
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 0);
+
+    r.write("greet.sh", "echo hello\n");
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    assert_eq!(
+        rows(&ledger(&r), "task-check")[0]["detail"],
+        "the check printed nothing (exit 0)"
+    );
+}
+
 /// I17-01: a message while a turn runs (no Stop let a turn end since the last prompt) still means
-/// that turn was cut off: an `interrupt` row, and the task starts again with no return counted.
+/// that turn was cut off: an `interrupt` row. L18: its `why` is `turn`, because Esc ends no agent
+/// in the background: the task is left to its worker until the human runs the build again.
 #[test]
 fn a_message_during_a_turn_is_still_an_interrupt() {
     let r = Repo::new();
@@ -6823,6 +6922,11 @@ fn a_message_during_a_turn_is_still_an_interrupt() {
     say(&r, "stop that");
     let led = ledger(&r);
     assert_eq!(rows(&led, "interrupt").len(), 1, "{led:?}");
+    assert_eq!(rows(&led, "interrupt")[0]["why"], "turn");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["wait_human"], "{v}");
+    assert!(rows(&ledger(&r), "task-resume").is_empty());
+    say(&r, "/lmc-sdlc:run");
     let v = r.lmc(&["next"]);
     assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
     assert_eq!(rows(&ledger(&r), "task-resume").len(), 1);
@@ -6856,9 +6960,14 @@ fn a_resumed_process_cuts_off_the_agents_it_waited_on() {
     say(&r, "/lmc-sdlc:run");
     let led = ledger(&r);
     assert_eq!(rows(&led, "interrupt").len(), 1, "{led:?}");
+    // L18: the row says the process was restarted, so the worker is gone for certain and the
+    // task starts again at once.
+    assert_eq!(rows(&led, "interrupt")[0]["why"], "restart");
     let v = r.lmc(&["next"]);
     assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
-    assert_eq!(rows(&ledger(&r), "task-resume").len(), 1);
+    let led = ledger(&r);
+    assert!(rows(&led, "task-wait").is_empty(), "{led:?}");
+    assert_eq!(rows(&led, "task-resume").len(), 1);
     assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 0);
 }
 
@@ -6966,8 +7075,13 @@ fn a_long_signoff_question_starts_with_its_ask_and_fits_the_pop_up() {
     }
     let v = r.lmc(&["next"]);
     let q = question(&v);
-    assert!(q.starts_with("Tier 1 needs 1 sign-off."), "{q}");
-    assert!(q.contains("To sign off, type your name."), "{q}");
+    // I18-02: the sentence the human answers is the first one.
+    assert!(
+        q.starts_with(
+            "To sign off, type your name. Otherwise pick an option. Tier 1 needs 1 sign-off."
+        ),
+        "{q}"
+    );
     assert!(
         q.chars().count() <= 1900,
         "{} characters: {q}",

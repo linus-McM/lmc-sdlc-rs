@@ -967,8 +967,8 @@ pub fn render_md(p: &Plan, title: &str, answers: &BTreeMap<String, Answer>) -> S
         l.extend([
             "## Baseline".into(),
             String::new(),
-            "lmc runs it once after approval, before the first task, on the project as it is now. It must pass: \
-             if it fails, lmc asks you before the build starts."
+            "lmc runs it once after approval, before the first task, on the project as it is now. If it fails, \
+             lmc asks you before the build starts: you fix the project and retry, or you accept the failure."
                 .into(),
             String::new(),
         ]);

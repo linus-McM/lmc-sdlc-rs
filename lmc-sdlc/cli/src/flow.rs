@@ -846,6 +846,7 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
     let took = std::mem::take(&mut st.ended);
     st.ended_n = 0;
     let prompted = std::mem::take(&mut st.prompted);
+    st.human_now = prompted && st.human_turn;
     let stored = st.stage.clone();
     match args {
         [] => {}
@@ -1307,14 +1308,15 @@ pub fn in_flight(ctx: &Ctx, st: &State) -> Vec<String> {
         .collect()
 }
 
-/// True when the session was cut off after row `since`: another Claude Code session took over
-/// (`session`), or the human wrote while an agent was at work and the turn before had not ended
-/// by itself (`interrupt`: Esc, or Claude Code killed and resumed). The hooks record both. An
-/// agent that ran before such a row is gone, whatever it had finished. A message typed while the
-/// session sat idle, waiting on agents in the background, writes no row: they go on.
+/// True when the agents were cut off after row `since`: another Claude Code session took over
+/// (`session`), or Claude Code was killed and resumed in the same session (`interrupt` with `why:
+/// restart`). The hooks record both. An agent that ran before such a row is gone, whatever it had
+/// finished. An `interrupt` row with `why: turn` (Esc, or a message while the turn ran) ends no
+/// agent in the background, and neither does a message typed while the session sat idle, which
+/// writes no row: `State::awaiting` covers both.
 fn cut_off(led: &[Value], since: Option<u64>) -> bool {
     led.iter().any(|r| {
-        (r["gate"] == "session" || r["gate"] == "interrupt")
+        (r["gate"] == "session" || (r["gate"] == "interrupt" && r["why"] != "turn"))
             && since.map_or(true, |a| r["seq"].as_u64().unwrap_or(0) > a)
     })
 }
@@ -1533,7 +1535,18 @@ fn final_json(ctx: &Ctx, st: &State, plan: &Plan, files: &[String]) -> Value {
 
 /// The prompt points at the task instead of carrying it: the coordinator reads this prompt and
 /// types it again for the Agent call, so every byte here costs its context twice.
-fn worker_action(led: &[Value], st: &State, plan: &Plan, id: &str, note: Option<&str>) -> Value {
+/// How a worker's prompt names a new attempt after a failed one (a return counts), and a new
+/// start after a worker that was cut off (no return counts, and nobody calls it a retry).
+const RETRY: &str = "This is a retry";
+const AGAIN: &str = "This task starts again, and no attempt has failed";
+
+fn worker_action(
+    led: &[Value],
+    st: &State,
+    plan: &Plan,
+    id: &str,
+    note: Option<(&str, &str)>,
+) -> Value {
     let t = plan.task(id).map(|t| t.title.clone()).unwrap_or_default();
     let mut p = format!(
         "Task {id} of feature `{}`: {t}.\nFirst run `{CLI} task show {id}`: it prints the task as JSON (requirements, files, \
@@ -1543,8 +1556,8 @@ fn worker_action(led: &[Value], st: &State, plan: &Plan, id: &str, note: Option<
          {WORKER_REPLY_MAX} characters.",
         st.slug
     );
-    if let Some(n) = note {
-        p += &format!("\n\nThis is a retry: {n}");
+    if let Some((lead, n)) = note {
+        p += &format!("\n\n{lead}: {n}");
     }
     let keep = work_in_files(led, plan, id);
     let ids: Vec<&str> = keep.iter().filter_map(|k| k["task"].as_str()).collect();
@@ -1867,8 +1880,9 @@ fn signoff_ask(ctx: &Ctx, st: &mut State) -> Res<Value> {
                 )
             })
             .unwrap_or_default();
+        // A refused name is the news, so it leads; then the ask, as in every decision question.
         let question = format!(
-            "{refused}{needs} What is signed has not changed: {}, {} of {} passed, {}. The full brief is in {}. {HOW}",
+            "{refused}{HOW} {needs} What is signed has not changed: {}, {} of {} passed, {}. The full brief is in {}.",
             st.title,
             count(st, "passed").len(),
             n(st.tasks.len(), "task"),
@@ -1890,7 +1904,7 @@ fn signoff_ask(ctx: &Ctx, st: &mut State) -> Res<Value> {
         )?;
         // What the human answers comes first: a pop-up cuts the end of a long question. Fewer
         // findings are shown until it fits; the file has every one.
-        let ask = format!("{needs} {WHAT} {HOW}");
+        let ask = format!("{HOW} {needs} {WHAT}");
         let room = QUESTION_MAX - TAG_ROOM - ask.chars().count() - 1;
         let mut brief = String::new();
         for k in (0..=FINDINGS_SHOWN).rev() {
@@ -2249,9 +2263,9 @@ fn baseline_step(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Option<Value>> {
     let same = same_as_baseline(plan);
     // The choice comes first: a pop-up cuts the end of a long question.
     let mut ask = format!(
-        "No task has run yet: the build has not started, because the project failed when lmc ran the \
-         baseline{seen}. Fix the project and pick Retry: lmc runs the baseline again. If you have fixed it \
-         since, pick Retry now. Or pick Build anyway to accept the failure."
+        "Retry the baseline, or build anyway? The project failed when lmc ran the baseline{seen}, so no task \
+         has run and the build has not started. Fix the project and pick Retry: lmc runs the baseline again. \
+         If you have fixed it since, pick Retry now. Or pick Build anyway to accept the failure."
     );
     let mut anyway =
         "Accept the failure; the build starts, and the sign-off and the report say so".to_string();
@@ -2349,12 +2363,15 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
     }
     let led = ctx.ledger_of(&st.slug);
     let mut actions = vec![];
+    // Tasks left to a worker that may still be at work (`State::awaiting`).
+    let mut left: Vec<String> = vec![];
     for id in count(st, "in_progress") {
         let s = st.tasks[&id].clone();
         let human = plan.task(&id).is_some_and(|t| t.by_human());
         let latest = last(&led, "task-check", &id, s.start);
         let chk = latest.filter(|r| r["result"] == "pass");
         if let Some(chk) = chk {
+            st.awaiting.remove(&id);
             match last(&led, "review", &id, chk["seq"].as_u64()) {
                 Some(rev) if rev["result"] == "pass" => {
                     st.review_sent.remove(&id);
@@ -2414,12 +2431,26 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
             let mark = last(&led, "task-resume", &id, s.start)
                 .and_then(|r| r["seq"].as_u64())
                 .or(s.start);
-            if cut_off(&led, mark) {
+            // The worker is gone for certain only when its process is (`cut_off`). When the
+            // human wrote and this is the first `lmc next` of their turn, no agent's end led
+            // here: after Esc, a question or a pause, the worker may still be at work in the
+            // background, and a second worker would write the same files. The task is left to
+            // it once (a `task-wait` row), and the human says so when no worker is left: their
+            // next `/lmc-sdlc:run` starts the task again. A `lmc next` in a turn that an agent's
+            // hand-back began proves the worker ended: without a passing check that is a return.
+            let waited = st.awaiting.contains(&id);
+            let gone = cut_off(&led, mark);
+            if gone || (waited && st.human_now) {
+                st.awaiting.remove(&id);
                 ctx.record(
                     &st.slug,
                     "task-resume",
                     "pass",
-                    "the worker was not started or was cut off before a passing check; the task starts again and no return is counted",
+                    if gone {
+                        "the worker was not started or was cut off before a passing check; the task starts again and no return is counted"
+                    } else {
+                        "the human ran the build again and the worker had given no result; the task starts again and no return is counted"
+                    },
                     json!({"task": id}),
                 );
                 actions.push(worker_action(
@@ -2427,11 +2458,23 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                     st,
                     plan,
                     &id,
-                    Some(
+                    Some((
+                        AGAIN,
                         "an earlier worker of this task was not started or was cut off before its check passed. The \
                          task's files may hold its unfinished work: read them before you write",
-                    ),
+                    )),
                 ));
+            } else if waited || st.human_now {
+                if st.awaiting.insert(id.clone()) {
+                    ctx.record(
+                        &st.slug,
+                        "task-wait",
+                        "hold",
+                        "the human wrote and the worker has given no result; it may still be at work in the background, so the task is not started again",
+                        json!({"task": id}),
+                    );
+                }
+                left.push(id.clone());
             } else {
                 bounce(ctx, st, &id, "the worker ended without a passing check");
             }
@@ -2440,6 +2483,7 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
             actions.push(worker_action(&led, st, plan, &id, None));
         }
     }
+    st.awaiting.retain(|id| left.contains(id));
     // The rows this call wrote count from here on: a task returned just now is a retry, and the
     // question about a stuck task quotes the review that made it stuck, not the one before.
     let led = ctx.ledger_of(&st.slug);
@@ -2453,16 +2497,19 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
         s.dispatched = true;
         // What the human decided when the task was stuck goes with the attempt.
         let note = match (retry, s.decision.is_some()) {
-            (true, false) => {
-                Some("the previous attempt failed; `last_failure` in the task JSON says why")
-            }
-            (true, true) => Some(
+            (true, false) => Some((
+                RETRY,
+                "the previous attempt failed; `last_failure` in the task JSON says why",
+            )),
+            (true, true) => Some((
+                RETRY,
                 "the previous attempt failed; `last_failure` in the task JSON says why, and `decision` is what the \
                  human decided about it: follow it",
-            ),
-            (false, true) => Some(
+            )),
+            (false, true) => Some((
+                RETRY,
                 "the task was stuck; `decision` in the task JSON is what the human decided: follow it",
-            ),
+            )),
             (false, false) => None,
         };
         actions.push(worker_action(&led, st, plan, &id, note));
@@ -2470,6 +2517,26 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
     write_diagram_quiet(ctx, st, plan);
     if !actions.is_empty() {
         return Ok(verdict(st, actions));
+    }
+    if !left.is_empty() {
+        let ids: Vec<&str> = left.iter().map(String::as_str).collect();
+        let (has, it, starts) = if ids.len() == 1 {
+            ("has", "it", "starts")
+        } else {
+            ("have", "they", "start")
+        };
+        return Ok(verdict(
+            st,
+            vec![wait_human(
+                format!(
+                    "{} {has} no result yet. A worker started before your message may still be at work in the \
+                     background: when it hands back, the build goes on by itself. If no agent is running, run \
+                     `/lmc-sdlc:run` again: {it} {starts} again, and no return is counted.",
+                    id_list(&ids)
+                ),
+                vec![next_cmd(st)],
+            )],
+        ));
     }
     if st.tasks.values().all(|s| s.status == "passed") {
         return Ok(verdict(st, vec![run(format!("{CLI} verify"), 600_000)]));
@@ -3248,12 +3315,12 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
         let cmd = b.check.trim();
         s += &if cmd.chars().count() <= BASELINE_SHOWN_MAX && !cmd.contains('\n') {
             format!(
-                " Baseline: lmc runs `{}` before the first task; it must pass on the project as it is.",
+                " Baseline: lmc runs `{}` before the first task, on the project as it is; if it fails, lmc asks you before the build starts.",
                 cmd
             )
         } else {
             format!(
-                " Baseline: lmc runs the command in {md} before the first task; it must pass on the project as it is."
+                " Baseline: lmc runs the command in {md} before the first task, on the project as it is; if it fails, lmc asks you before the build starts."
             )
         };
     }
@@ -4052,11 +4119,16 @@ pub fn cmd_task(ctx: &Ctx, args: &[String]) -> Res<Value> {
             }
             let (code, out) = run_shell(&ctx.root, &t.check, t.timeout.unwrap_or(600));
             let result = if code == 0 { "pass" } else { "fail" };
+            // A check that prints nothing still leaves a row that says what was seen.
+            let mut seen = tail(&out, 20);
+            if seen.trim().is_empty() {
+                seen = format!("the check printed nothing (exit {code})");
+            }
             ctx.record(
                 &st.slug,
                 "task-check",
                 result,
-                &tail(&out, 20),
+                &seen,
                 json!({"task": id, "exit": code, "head": ctx.head(), "files_sha": files_hash(ctx, &t.files)}),
             );
             let mut v = json!({"ok": code == 0, "task": id, "exit": code, "tail": tail(&out, 40)});

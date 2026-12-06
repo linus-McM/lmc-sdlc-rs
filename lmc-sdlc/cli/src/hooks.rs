@@ -261,16 +261,20 @@ fn note_session(ctx: &Ctx, ev: &Value, root: &str) {
 
 /// UserPromptSubmit. Every prompt starts a turn, so the session is no longer idle (`State::idle`).
 /// A message from the human while a task is in progress, or while a question is open, and with no
-/// turn ended by the Stop hook since the last prompt, means the turn before was cut off: the human
-/// pressed Esc, or Claude Code was killed and resumed (the SessionStart hook clears `idle`, since
-/// the agents died with the process). An `interrupt` row says so. A message typed while the
-/// session sat idle, waiting on agents in the background or paused by the human (`lmc pause`),
-/// cuts nothing off: no row. The hook notes in the state that the human wrote, which lets `lmc
-/// pause` pause and lets the next `lmc next` end a pause. It prints nothing and never blocks.
+/// turn ended by the Stop hook since the last prompt, means the turn before was cut off. An
+/// `interrupt` row says so, and its `why` says how: `restart` when Claude Code was killed and
+/// resumed (the SessionStart hook noted it; the agents died with the process), else `turn` (the
+/// human pressed Esc, or wrote while the turn ran; an agent in the background goes on). A message
+/// typed while the session sat idle, waiting on agents in the background or paused by the human
+/// (`lmc pause`), cuts nothing off: no row. The hook notes in the state that the human wrote,
+/// which lets `lmc pause` pause and lets the next `lmc next` end a pause, and whether the turn
+/// began with the human or with an agent's hand-back (`State::human_turn`). It prints nothing and
+/// never blocks.
 fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
     let (Some(sid), Ok(mut st)) = (session_of(ev), ctx.state()) else {
         return 0;
     };
+    let was = (st.idle, st.restarted, st.human_turn, st.prompted);
     let idle = std::mem::take(&mut st.idle);
     // Claude Code delivers a background agent's result and its messages as a prompt of their own;
     // the human typed none of it.
@@ -279,16 +283,18 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
         text.strip_prefix(t)
             .is_some_and(|rest| rest.starts_with(|c: char| c == '>' || c.is_whitespace()))
     }) {
-        if idle {
+        st.human_turn = false;
+        if was != (st.idle, st.restarted, st.human_turn, st.prompted) {
             let _ = ctx.save(&st);
         }
         return 0;
     }
-    let human = st.phase != "done" && !st.prompted;
-    if human {
+    let restarted = std::mem::take(&mut st.restarted);
+    st.human_turn = true;
+    if st.phase != "done" {
         st.prompted = true;
     }
-    if idle || human {
+    if was != (st.idle, st.restarted, st.human_turn, st.prompted) {
         let _ = ctx.save(&st);
     }
     // Another session's first `lmc` call records the change of session, with the same facts.
@@ -305,7 +311,8 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
             "interrupt",
             "pass",
             &format!("the human sent a message with {}", what.join(" and ")),
-            json!({"session": sid, "tasks": tasks, "open": open}),
+            json!({"session": sid, "tasks": tasks, "open": open,
+                   "why": if restarted { "restart" } else { "turn" }}),
         );
     }
     0
@@ -953,7 +960,13 @@ fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
     // agents a second time. Without that proof (no transcript, or the agent was never started)
     // the hook blocks once as below.
     let more = launched(ev) > st.ended_n;
-    if waiting && more {
+    // `lmc next` left every task in progress to its worker, which may still be at work after the
+    // human's message (`State::awaiting`), and no agent's result waits to be taken: also a wait.
+    let left = !agents.is_empty()
+        && agents.iter().all(|a| st.awaiting.contains(a))
+        && st.review_sent.is_empty()
+        && !st.ended;
+    if waiting && (more || left) {
         hold(
             "wait",
             format!("the turn ended to wait for the agents at work ({state})"),
@@ -1008,13 +1021,15 @@ fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
 
 /// SessionStart. A Claude Code process that starts or resumes (`claude --resume` keeps the
 /// session id) has no agent of the process before: they died with it. The session is no longer
-/// idle, so the next message from the human writes an `interrupt` row and a task in progress
-/// starts again. A compaction or a `/clear` keeps the process and its agents. Prints nothing.
+/// idle, so the next message from the human writes an `interrupt` row, which says `why: restart`,
+/// and a task in progress starts again. A compaction or a `/clear` keeps the process and its
+/// agents. Prints nothing.
 fn session_start(ctx: &Ctx, ev: &Value) -> Res<i32> {
     if matches!(ev["source"].as_str(), Some("startup" | "resume")) {
         let mut st = ctx.state()?;
-        if st.idle {
+        if st.idle || !st.restarted {
             st.idle = false;
+            st.restarted = true;
             ctx.save(&st)?;
         }
     }
