@@ -90,7 +90,7 @@ fn main() {
             for (_, _, help) in COMMANDS {
                 println!("  {help}");
             }
-            println!("  hook <pre-tool|post-edit|post-bash|post-ask|subagent-stop|stop>\n\nThe plan's open questions and the human decisions (approve, sign-off, retry, replan, abandon)\nare asked with AskUserQuestion; only the PostToolUse hook records an answer.");
+            println!("  hook <pre-tool|post-edit|post-bash|post-ask|subagent-stop|stop|prompt|session-start>\n\nThe plan's open questions and the human decisions (approve, sign-off, retry, replan, abandon)\nare asked with AskUserQuestion; only the PostToolUse hook records an answer.");
             0
         }
         Some("--version") => {

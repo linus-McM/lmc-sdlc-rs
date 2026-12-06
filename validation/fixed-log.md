@@ -159,6 +159,8 @@
 - I16-04 | Approval pop-up rewrote double quotes as single quotes, showing a syntax the plan does not use
 - I16-05 | run.md said every agent runs in the foreground; in the terminal all ran in the background
 - I16-04 (review) | Plan text could imitate an answer pair once double quotes were kept in questions
+- I17-01 | A message typed while background agents work wrote an `interrupt` row, so a later real worker failure would be excused as a cut-off
+- I17-03 | The approval question (2062 characters) was cut by the pop-up and lost its question sentence
 
 # Deferred (needs the owner)
 - I8-02 (part: recording a background agent's report) | No longer deferred | L12 gave the live evidence; fixed as I12-01 in 8a40b61 (the SubagentStop hook reads the agent's SubagentHandback message from that agent's own transcript). No live run of the fix yet.

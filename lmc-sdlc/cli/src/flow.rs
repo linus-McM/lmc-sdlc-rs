@@ -1103,9 +1103,11 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
     } else {
         "Approve the plan; workers then implement its tasks"
     };
+    // The sentence the human answers comes first: a pop-up cuts the end of a long question.
+    const ASK: &str = "Approve this plan, or type what to change?";
     let question = format!(
-        "{} Approve this plan, or type what to change?",
-        brief(ctx, st, &plan)
+        "{ASK} {}",
+        brief(ctx, st, &plan, QUESTION_MAX - TAG_ROOM - ASK.len() - 1)
     );
     actions.push(decide::ask(
         st,
@@ -1306,8 +1308,10 @@ pub fn in_flight(ctx: &Ctx, st: &State) -> Vec<String> {
 }
 
 /// True when the session was cut off after row `since`: another Claude Code session took over
-/// (`session`), or the human wrote while an agent was at work (`interrupt`). The hooks record
-/// both. An agent that ran before such a row is gone, whatever it had finished.
+/// (`session`), or the human wrote while an agent was at work and the turn before had not ended
+/// by itself (`interrupt`: Esc, or Claude Code killed and resumed). The hooks record both. An
+/// agent that ran before such a row is gone, whatever it had finished. A message typed while the
+/// session sat idle, waiting on agents in the background, writes no row: they go on.
 fn cut_off(led: &[Value], since: Option<u64>) -> bool {
     led.iter().any(|r| {
         (r["gate"] == "session" || r["gate"] == "interrupt")
@@ -1884,10 +1888,20 @@ fn signoff_ask(ctx: &Ctx, st: &mut State) -> Res<Value> {
             "write signoff.md",
             fs::write(&file, format!("# Sign-off: {}\n\n{all}\n", st.title)),
         )?;
-        let brief = signoff_brief(ctx, st, Some(FINDINGS_SHOWN), &rel);
+        // What the human answers comes first: a pop-up cuts the end of a long question. Fewer
+        // findings are shown until it fits; the file has every one.
+        let ask = format!("{needs} {WHAT} {HOW}");
+        let room = QUESTION_MAX - TAG_ROOM - ask.chars().count() - 1;
+        let mut brief = String::new();
+        for k in (0..=FINDINGS_SHOWN).rev() {
+            brief = signoff_brief(ctx, st, Some(k), &rel);
+            if brief.chars().count() <= room {
+                break;
+            }
+        }
         (
             "The work passed review.".to_string(),
-            format!("{brief}\n{needs} {WHAT} {HOW}"),
+            format!("{ask}\n{brief}"),
         )
     };
     let a = decide::ask(
@@ -2199,8 +2213,8 @@ fn baseline_step(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Option<Value>> {
             }
         }
     }
-    // What failed and what it printed are in the question itself.
-    let mut lines = vec![];
+    // What failed and what it printed are in the question itself: the end of each output, fewer
+    // lines of it when the question would not fit the pop-up.
     let failures = baseline_failures(ctx, st);
     // The question is asked again after a resume, when the human may have fixed the project
     // since: it says when the failure was seen, not that the project fails now.
@@ -2211,39 +2225,50 @@ fn baseline_step(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Option<Value>> {
             r["seq"].as_u64().unwrap_or(0)
         )
     });
-    for r in failures {
-        let out: Vec<String> = r["detail"]
-            .as_str()
-            .unwrap_or("")
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| format!("  {}", plain(l, 160)))
-            .collect();
-        if out.is_empty() {
-            lines.push(format!("- {}.", baseline_failure_line(&r)));
-        } else {
-            lines.push(format!("- {}. It printed:", baseline_failure_line(&r)));
-            lines.extend(out[out.len().saturating_sub(8)..].iter().cloned());
+    let lines = |tail: usize| {
+        let mut lines = vec![];
+        for r in &failures {
+            let out: Vec<String> = r["detail"]
+                .as_str()
+                .unwrap_or("")
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| format!("  {}", plain(l, 160)))
+                .collect();
+            if out.is_empty() || tail == 0 {
+                lines.push(format!("- {}.", baseline_failure_line(r)));
+            } else {
+                lines.push(format!("- {}. It printed:", baseline_failure_line(r)));
+                lines.extend(out[out.len().saturating_sub(tail)..].iter().cloned());
+            }
         }
-    }
+        lines.join("\n")
+    };
     // A final check that runs the baseline command fails verify too: Build anyway does not
     // carry the accepted failure past the build.
     let same = same_as_baseline(plan);
-    let mut question = format!(
-        "No task has run yet. When lmc ran the baseline{seen}, the project failed:\n{}\nThe build has not \
-         started. Fix the project and pick Retry: lmc runs the baseline again. If you have fixed it since, \
-         pick Retry now. Or pick Build anyway to accept the failure.",
-        lines.join("\n")
+    // The choice comes first: a pop-up cuts the end of a long question.
+    let mut ask = format!(
+        "No task has run yet: the build has not started, because the project failed when lmc ran the \
+         baseline{seen}. Fix the project and pick Retry: lmc runs the baseline again. If you have fixed it \
+         since, pick Retry now. Or pick Build anyway to accept the failure."
     );
     let mut anyway =
         "Accept the failure; the build starts, and the sign-off and the report say so".to_string();
     if !same.is_empty() {
         let ids = id_list(&same.iter().map(String::as_str).collect::<Vec<_>>());
-        question += &format!(
+        ask += &format!(
             " Final check {ids} runs the baseline command: verify runs it after the build and \
              fails until it passes, Build anyway or not."
         );
         anyway += &format!("; {ids} must still pass at verify");
+    }
+    let mut question = String::new();
+    for tail in (0..=8).rev() {
+        question = format!("{ask}\n{}", lines(tail));
+        if question.chars().count() <= QUESTION_MAX - TAG_ROOM {
+            break;
+        }
     }
     let a = decide::ask(
         st,
@@ -3092,6 +3117,12 @@ fn summary(ctx: &Ctx, st: &State, plan: &Plan) -> Res<String> {
     Ok(l.join("\n"))
 }
 
+/// The longest decision question, tag included, that the pop-up shows whole (one of 2,062
+/// characters lost its last line).
+const QUESTION_MAX: usize = 1900;
+/// Room for the ` [lmc <id>]` tag that `decide::ask` puts at the end of a question.
+const TAG_ROOM: usize = 24;
+
 /// The most assumptions the approval question prints in full. plan.md lists every one.
 const ASSUMPTIONS_SHOWN: usize = 8;
 /// A baseline command longer than this is named in plan.md, not in the approval question.
@@ -3099,7 +3130,7 @@ const BASELINE_SHOWN_MAX: usize = 120;
 
 /// The key lines of the plan, and its assumptions one per line. The approval question carries them, so the human sees
 /// what they approve in the question itself, whatever Claude printed before asking.
-fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
+fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
     const TASKS: usize = 6;
     const FILES: usize = 4;
     // One name throughout: the spec's heading, as in the status, the sign-off and the report.
@@ -3112,6 +3143,7 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
     );
     // After a change request the question says where the change went, so the human can check it
     // was applied without opening plan.md.
+    let mut changed = vec![];
     for (id, text) in changes(st) {
         let word = Regex::new(&format!(r"\b{id}\b")).expect("an id is a valid pattern");
         let cited: Vec<&str> = plan
@@ -3152,7 +3184,7 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
                     .collect()
             })
             .unwrap_or_default();
-        s += &if cited.is_empty() && !moved.is_empty() {
+        changed.push(if cited.is_empty() && !moved.is_empty() {
             let moved: Vec<&str> = moved.iter().map(String::as_str).collect();
             format!(" Your change {id} ('{text}') {}.", moved.join(", "))
         } else if cited.is_empty() {
@@ -3167,8 +3199,9 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
                     format!(", built by {}", id_list(&tasks))
                 }
             )
-        };
+        });
     }
+    let head = std::mem::take(&mut s);
     // After a replan the question says what the new plan removes, adds and builds again: the
     // requirements that cite a change do not show what the change took away.
     s += &replan_note(ctx, st, plan);
@@ -3226,25 +3259,52 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
     }
     // The planner's assumptions are not asked one by one: the approval covers them, so the
     // question lists them, each on a line of its own and in full. plan.md has every one.
-    if !plan.assumptions.is_empty() {
-        s += &format!(
-            "\nAssumptions ({}), approved with the plan. To reject one, do not approve: type what to change.",
-            plan.assumptions.len()
-        );
-        for a in plan.assumptions.iter().take(ASSUMPTIONS_SHOWN) {
-            s += &format!("\n- {}", plain(a, usize::MAX));
+    let compose = |shown_changes: usize, shown: usize| {
+        let mut t = head.clone();
+        for c in changed.iter().take(shown_changes) {
+            t += c;
         }
-        if plan.assumptions.len() > ASSUMPTIONS_SHOWN {
-            s += &format!(
-                "\nAnd {} more in {md}.",
-                plan.assumptions.len() - ASSUMPTIONS_SHOWN
+        if changed.len() > shown_changes {
+            let more = changed.len() - shown_changes;
+            t += &format!(" And {more} more of your changes: {md} lists them under Answers.");
+        }
+        t += &s;
+        if !plan.assumptions.is_empty() {
+            t += &format!(
+                "\nAssumptions ({}), approved with the plan. To reject one, do not approve: type what to change.",
+                plan.assumptions.len()
             );
+            for a in plan.assumptions.iter().take(shown) {
+                t += &format!("\n- {}", plain(a, usize::MAX));
+            }
+            if plan.assumptions.len() > shown {
+                let more = plan.assumptions.len() - shown;
+                t += &if shown == 0 {
+                    format!("\nThey are in {md}.")
+                } else {
+                    format!("\nAnd {more} more in {md}.")
+                };
+            }
+            t.push('\n');
+        } else {
+            t.push(' ');
         }
-        s.push('\n');
-    } else {
-        s.push(' ');
+        t + &format!("Full plan, with every check: {md}.")
+    };
+    // A pop-up cuts a long question: fewer assumptions, then fewer changes, until it fits.
+    let all = ASSUMPTIONS_SHOWN.min(plan.assumptions.len());
+    let tries = (0..=all)
+        .rev()
+        .map(|k| (changed.len(), k))
+        .chain((0..changed.len()).rev().map(|c| (c, 0)));
+    let mut text = String::new();
+    for (c, k) in tries {
+        text = compose(c, k);
+        if text.chars().count() <= max {
+            break;
+        }
     }
-    s + &format!("Full plan, with every check: {md}.")
+    text
 }
 
 /// Every id: `R1`, `R1 and R2`, `R1, R2 and R3`.

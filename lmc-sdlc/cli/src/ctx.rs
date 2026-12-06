@@ -265,6 +265,11 @@ pub struct State {
     /// and `lmc next` starts nothing until the human writes again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    /// The Stop hook let the last turn end, and no prompt has started a turn since: the session
+    /// sits idle, such as while it waits on agents in the background. A message from the human
+    /// then cuts nothing off. SessionStart clears it when Claude Code starts or resumes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle: bool,
     /// The open, unanswered decision while `lmc next` runs: if the state machine asks the same
     /// kind again, it keeps this id, so a repeated `lmc next` re-issues the same question.
     #[serde(skip)]

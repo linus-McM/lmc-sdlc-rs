@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" --version >/dev/null",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" --version </dev/null >/dev/null || exit; \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook session-start >/dev/null 2>&1 || true",
             "timeout": 600
           }
         ]

@@ -259,17 +259,19 @@ fn note_session(ctx: &Ctx, ev: &Value, root: &str) {
     );
 }
 
-/// UserPromptSubmit. A turn of the build ends by itself only when no agent has work (the Stop
-/// hook holds it until then), so a message from the human while a task is in progress, or while a
-/// question is open, means the turn before was cut off: the human pressed Esc, or Claude Code was
-/// closed and resumed. An `interrupt` row says so. After a pause the human asked for (`lmc
-/// pause`) the turn before did end by itself: no row. The hook notes in the state that the human
-/// wrote, which lets `lmc pause` pause and lets the next `lmc next` end a pause. It prints
-/// nothing and never blocks.
+/// UserPromptSubmit. Every prompt starts a turn, so the session is no longer idle (`State::idle`).
+/// A message from the human while a task is in progress, or while a question is open, and with no
+/// turn ended by the Stop hook since the last prompt, means the turn before was cut off: the human
+/// pressed Esc, or Claude Code was killed and resumed (the SessionStart hook clears `idle`, since
+/// the agents died with the process). An `interrupt` row says so. A message typed while the
+/// session sat idle, waiting on agents in the background or paused by the human (`lmc pause`),
+/// cuts nothing off: no row. The hook notes in the state that the human wrote, which lets `lmc
+/// pause` pause and lets the next `lmc next` end a pause. It prints nothing and never blocks.
 fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
     let (Some(sid), Ok(mut st)) = (session_of(ev), ctx.state()) else {
         return 0;
     };
+    let idle = std::mem::take(&mut st.idle);
     // Claude Code delivers a background agent's result and its messages as a prompt of their own;
     // the human typed none of it.
     let text = ev["prompt"].as_str().unwrap_or("").trim_start();
@@ -277,14 +279,20 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
         text.strip_prefix(t)
             .is_some_and(|rest| rest.starts_with(|c: char| c == '>' || c.is_whitespace()))
     }) {
+        if idle {
+            let _ = ctx.save(&st);
+        }
         return 0;
     }
-    if st.phase != "done" && !st.prompted {
+    let human = st.phase != "done" && !st.prompted;
+    if human {
         st.prompted = true;
+    }
+    if idle || human {
         let _ = ctx.save(&st);
     }
     // Another session's first `lmc` call records the change of session, with the same facts.
-    if st.session.as_deref() != Some(sid) || st.phase == "done" || st.paused {
+    if idle || st.session.as_deref() != Some(sid) || st.phase == "done" || st.paused {
         return 0;
     }
     let tasks = crate::flow::in_flight(ctx, &st);
@@ -907,10 +915,21 @@ fn launched(ev: &Value) -> u64 {
     n
 }
 
+/// The Stop hook lets the turn end: the session is idle until the next prompt (`State::idle`).
+/// The state is read again, so the rows and the state written since are kept.
+fn let_end(ctx: &Ctx) -> Res<i32> {
+    let mut st = ctx.state()?;
+    if !st.idle {
+        st.idle = true;
+        ctx.save(&st)?;
+    }
+    Ok(0)
+}
+
 fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
     let mut st = ctx.state()?;
     if !actionable(ctx, &st) {
-        return Ok(0);
+        return let_end(ctx);
     }
     let done = st.tasks.values().filter(|s| s.status == "passed").count();
     let state = format!("{done}/{} tasks, phase {}", st.tasks.len(), st.phase);
@@ -939,7 +958,7 @@ fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
             "wait",
             format!("the turn ended to wait for the agents at work ({state})"),
         );
-        return Ok(0);
+        return let_end(ctx);
     }
     // The turn goes on because this hook blocked it already, and it tries to end again with
     // nothing recorded in between (the ledger has no new row): the human asked to stop, or the
@@ -951,9 +970,10 @@ fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
             "stop",
             format!("the turn ended with the build loop not complete ({state})"),
         );
-        return Ok(0);
+        return let_end(ctx);
     }
     st.stop_seq = Some(seq);
+    st.idle = false; // the block keeps the turn going
     ctx.save(&st)?;
     let pre = crate::flow::PRE_APPROVAL.contains(&st.phase.as_str());
     let (work, resume) = if pre {
@@ -986,6 +1006,21 @@ fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
     )))
 }
 
+/// SessionStart. A Claude Code process that starts or resumes (`claude --resume` keeps the
+/// session id) has no agent of the process before: they died with it. The session is no longer
+/// idle, so the next message from the human writes an `interrupt` row and a task in progress
+/// starts again. A compaction or a `/clear` keeps the process and its agents. Prints nothing.
+fn session_start(ctx: &Ctx, ev: &Value) -> Res<i32> {
+    if matches!(ev["source"].as_str(), Some("startup" | "resume")) {
+        let mut st = ctx.state()?;
+        if st.idle {
+            st.idle = false;
+            ctx.save(&st)?;
+        }
+    }
+    Ok(0)
+}
+
 pub fn run(name: &str) -> i32 {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
@@ -1015,6 +1050,7 @@ pub fn run(name: &str) -> i32 {
         "post-ask" => crate::flow::on_answer(&ctx, &ev).map(|m| m.map_or(0, |m| block(&m))),
         "subagent-stop" => subagent_stop(&ctx, &ev),
         "stop" => stop(&ctx, &ev),
+        "session-start" => session_start(&ctx, &ev),
         "prompt" => Ok(prompt(&ctx, &ev)),
         other => {
             eprintln!("lmc: unknown hook {other}");

@@ -2757,7 +2757,10 @@ fn the_feature_has_one_title() {
     r.plan(json!({"title": "greet: add the hello command (stdout)", "tier": 1}));
     let v = r.to_ready();
     let q = question(&v);
-    assert!(q.starts_with("Add greeting (tier 1, "), "{q}");
+    assert!(
+        q.starts_with("Approve this plan, or type what to change? Add greeting (tier 1, "),
+        "{q}"
+    );
     for text in [
         q,
         work_file(&r, "plan.md"),
@@ -3191,21 +3194,19 @@ fn the_signoff_brief_lists_each_finding_once_with_relative_paths() {
     assert_eq!(
         lines,
         [
+            "Tier 2 needs 2 sign-offs from different people. A sign-off is the name you type, recorded with this \
+             machine's git and OS user; lmc cannot verify who typed it. To sign off, type your name. Otherwise pick \
+             an option.",
             "Add greeting: 1 of 1 task passed. Verify passed: 1 task check and 1 final check. Reviews: T1 PASS, FINAL PASS.",
             "2 review findings not fixed:",
             "- [T1 nit README.md:17] The README example omits the --week flag.",
             "- [FINAL nit greet.sh:1] greet.sh has no shebang line.",
-            "Ledger: .checkpoint/log.jsonl.",
             lines[5],
         ],
         "{q}"
     );
     assert!(
-        lines[5].starts_with(
-            "Tier 2 needs 2 sign-offs from different people. A sign-off is the name you type, recorded with this \
-             machine's git and OS user; lmc cannot verify who typed it. To sign off, type your name. Otherwise pick \
-             an option. [lmc signoff-"
-        ),
+        lines[5].starts_with("Ledger: .checkpoint/log.jsonl. [lmc signoff-"),
         "{q}"
     );
     assert!(!q.contains(&r.path("")), "no absolute path: {q}");
@@ -5327,10 +5328,11 @@ fn hooks_json_commands_start_the_binary_and_fall_back_to_the_launcher() {
         for g in groups.as_array().unwrap() {
             for h in g["hooks"].as_array().unwrap() {
                 let cmd = h["command"].as_str().unwrap();
+                // SessionStart builds first (`--version`); its own test covers it.
                 let Some(name) = cmd
                     .rsplit(" hook ")
                     .next()
-                    .filter(|_| cmd.contains(" hook "))
+                    .filter(|_| cmd.contains(" hook ") && !cmd.contains("--version"))
                 else {
                     continue;
                 };
@@ -5956,7 +5958,7 @@ fn a_failing_baseline_asks_the_human_and_retry_runs_it_again() {
     let row = &baseline_rows(&r)[0];
     assert!(
         q.starts_with(&format!(
-            "No task has run yet. When lmc ran the baseline at {} (ledger row {}), the project failed:\n- the baseline `sh suite.sh` failed (exit 1). It printed:\n  collected 3 items\n  FAIL: test_old_parser\nThe build has not started.",
+            "No task has run yet: the build has not started, because the project failed when lmc ran the baseline at {} (ledger row {}). Fix the project and pick Retry: lmc runs the baseline again. If you have fixed it since, pick Retry now. Or pick Build anyway to accept the failure.\n- the baseline `sh suite.sh` failed (exit 1). It printed:\n  collected 3 items\n  FAIL: test_old_parser [lmc baseline-",
             row["ts"].as_str().unwrap(),
             row["seq"]
         )),
@@ -6177,7 +6179,7 @@ fn a_baseline_step_that_was_stopped_midway_is_a_failure_not_a_rerun() {
     assert!(is_decision(&v), "{v}");
     assert!(
         question(&v).contains(
-            "\n- the baseline step did not finish: `lmc next` was stopped while it ran.\n"
+            "\n- the baseline step did not finish: `lmc next` was stopped while it ran. [lmc "
         ),
         "{v}"
     );
@@ -6774,4 +6776,205 @@ fn the_resume_after_a_pause_writes_no_interrupt_row_and_goes_on() {
     // The pause is over: the Stop hook holds the loop again.
     let h = r.hook("stop", json!({"session_id": "s1"}));
     assert_eq!(h["decision"], "block", "{h}");
+}
+
+/// The coordinator sent T1's worker and ended its turn to wait for it: the session sits idle.
+fn idle_on_a_worker(r: &Repo) {
+    r.approved(json!({}));
+    lmc_call_from(r, "s1");
+    assert_eq!(
+        action(&r.lmc(&["next"]), "agent")["agent"],
+        "lmc-sdlc:worker"
+    );
+    let t = started_one_worker(r);
+    let h = r.hook("stop", json!({"session_id": "s1", "transcript_path": t}));
+    assert_eq!(h, json!({}));
+    assert_eq!(rows(&ledger(r), "stop")[0]["why"], "wait");
+}
+
+fn say(r: &Repo, text: &str) {
+    r.hook("prompt", json!({"session_id": "s1", "prompt": text}));
+}
+
+/// I17-01: a message typed while the session sits idle on a worker in the background cuts nothing
+/// off: no `interrupt` row, and a worker that then ends without a passing check is a return.
+#[test]
+fn a_message_while_idle_on_a_wait_is_no_interrupt() {
+    let r = Repo::new();
+    idle_on_a_worker(&r);
+    say(&r, "roughly how far along are we?");
+    let led = ledger(&r);
+    assert!(rows(&led, "interrupt").is_empty(), "{led:?}");
+    r.lmc(&["next"]);
+    let led = ledger(&r);
+    assert!(rows(&led, "task-resume").is_empty(), "{led:?}");
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 1);
+}
+
+/// I17-01: a message while a turn runs (no Stop let a turn end since the last prompt) still means
+/// that turn was cut off: an `interrupt` row, and the task starts again with no return counted.
+#[test]
+fn a_message_during_a_turn_is_still_an_interrupt() {
+    let r = Repo::new();
+    idle_on_a_worker(&r);
+    say(&r, "how is it going?");
+    assert!(rows(&ledger(&r), "interrupt").is_empty());
+    // That prompt started a turn, and no Stop has ended it: the next message cuts it off.
+    say(&r, "stop that");
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "interrupt").len(), 1, "{led:?}");
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+    assert_eq!(rows(&ledger(&r), "task-resume").len(), 1);
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 0);
+}
+
+/// I17-01: Claude Code killed while idle on a wait and resumed in the same session (`claude
+/// --resume`): the worker died with the process. SessionStart with source `resume` ends the idle
+/// state, so the next message writes the row and the task starts again. A compaction does not.
+#[test]
+fn a_resumed_process_cuts_off_the_agents_it_waited_on() {
+    let r = Repo::new();
+    idle_on_a_worker(&r);
+    r.hook(
+        "session-start",
+        json!({"session_id": "s1", "source": "compact"}),
+    );
+    say(&r, "what is left?");
+    assert!(rows(&ledger(&r), "interrupt").is_empty());
+    let t = started_one_worker(&r);
+    assert_eq!(
+        r.hook("stop", json!({"session_id": "s1", "transcript_path": t})),
+        json!({})
+    );
+
+    let h = r.hook(
+        "session-start",
+        json!({"session_id": "s1", "source": "resume"}),
+    );
+    assert_eq!(h, json!({}), "SessionStart prints nothing");
+    say(&r, "/lmc-sdlc:run");
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "interrupt").len(), 1, "{led:?}");
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+    assert_eq!(rows(&ledger(&r), "task-resume").len(), 1);
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 0);
+}
+
+/// The SessionStart command builds first, then hands the event on stdin to `lmc hook
+/// session-start`, and prints nothing on stdout.
+#[test]
+fn session_start_builds_then_passes_the_event_on() {
+    let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hooks/hooks.json");
+    let cfg: Value = serde_json::from_str(&fs::read_to_string(real).unwrap()).unwrap();
+    let cmd = cfg["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let p = Plugin::new();
+    let got = p.tmp.0.join("got");
+    let b = p.root.join("scripts/lmc-bin");
+    fs::write(
+        &b,
+        format!(
+            "#!/bin/sh\necho \"stand-in $*\"\n[ \"$1\" = hook ] && cat > '{}'\nexit 0\n",
+            got.display()
+        ),
+    )
+    .unwrap();
+    Command::new("chmod").arg("755").arg(&b).status().unwrap();
+    let piped = format!("printf '%s' '{{\"source\":\"resume\"}}' | {{ {cmd}; }}");
+    let (code, out, _) = p.run(&["sh", "-c", &piped], &p.project);
+    assert_eq!((code, out.as_str()), (0, ""), "{cmd}");
+    assert_eq!(fs::read_to_string(&got).unwrap(), "{\"source\":\"resume\"}");
+    assert!(!p.calls().contains("cargo"), "a fresh binary is not built");
+}
+
+/// I17-03: a pop-up cuts the end of a long question. The approval question begins with the
+/// sentence the human answers, keeps the tag last, and fits 1900 characters by showing fewer
+/// assumptions, saying where the rest are.
+#[test]
+fn a_long_approval_question_starts_with_its_ask_and_fits_the_pop_up() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let assumptions: Vec<String> = (1..=8)
+        .map(|i| {
+            format!(
+                "Assumption {i}: {}",
+                "the index keeps every field it reads as text. ".repeat(5)
+            )
+        })
+        .collect();
+    r.plan(json!({"assumptions": assumptions}));
+    let v = r.to_ready();
+    assert!(is_decision(&v), "{v}");
+    let q = question(&v);
+    assert!(
+        q.starts_with("Approve this plan, or type what to change? Add greeting (tier "),
+        "{q}"
+    );
+    assert!(
+        q.chars().count() <= 1900,
+        "{} characters: {q}",
+        q.chars().count()
+    );
+    assert!(
+        q.contains("\nAssumptions (8), approved with the plan."),
+        "{q}"
+    );
+    assert!(q.contains("\n- Assumption 1: "), "{q}");
+    assert!(!q.contains("\n- Assumption 8: "), "{q}");
+    assert!(q.contains(" more in lmc/add-greeting/plan.md.\n"), "{q}");
+    assert!(
+        q.contains("Full plan, with every check: lmc/add-greeting/plan.md. [lmc approve-"),
+        "{q}"
+    );
+    assert!(q.ends_with(']'), "{q}");
+}
+
+/// I17-03: the first sign-off question begins with what the human does, and shows fewer
+/// findings when they would make it longer than the pop-up shows; signoff.md has every one.
+#[test]
+fn a_long_signoff_question_starts_with_its_ask_and_fits_the_pop_up() {
+    let r = Repo::new();
+    r.approved(json!({"tier": 1, "tasks": [{"id": "T1", "title": "write", "req": ["R1", "R2"], "files": ["greet.sh"], "check": "test -f greet.sh"}]}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    let findings: Vec<Value> = (1..=8)
+        .map(|i| {
+            json!({"severity": "nit", "path": "greet.sh", "line": i,
+                   "problem": format!("Finding {i}: {}", "the greeting is printed without a check of the locale. ".repeat(5))})
+        })
+        .collect();
+    let msg = json!({"task": "FINAL", "verdict": "PASS",
+        "criteria": [{"req": "R1", "result": "PASS", "evidence": "greet.sh:1"}],
+        "findings": findings, "reopen": []});
+    // The reply is over the reviewer's limit: the hook sends it back twice, then lets it through.
+    for _ in 0..3 {
+        r.hook(
+            "subagent-stop",
+            json!({"agent_type": "lmc-sdlc:reviewer", "agent_id": "f1",
+                   "last_assistant_message": msg.to_string()}),
+        );
+    }
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    assert!(q.starts_with("Tier 1 needs 1 sign-off."), "{q}");
+    assert!(q.contains("To sign off, type your name."), "{q}");
+    assert!(
+        q.chars().count() <= 1900,
+        "{} characters: {q}",
+        q.chars().count()
+    );
+    assert!(q.contains("Finding 1: "), "{q}");
+    assert!(q.contains("signoff.md"), "{q}");
+    let md = work_file(&r, "signoff.md");
+    assert!(md.contains("Finding 8: "), "{md}");
 }
