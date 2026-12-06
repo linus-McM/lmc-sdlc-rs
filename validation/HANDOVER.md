@@ -23,7 +23,7 @@ functional fault).
 | What | Where |
 |---|---|
 | Worktree | `/Users/linus/lmc-sdlc-rs/.claude/worktrees/lmc-validate-loop` |
-| Branch | `worktree-lmc-validate-loop`, pushed to the private GitHub repository `linus-McM/lmc-sdlc-rs`; draft pull request #1 into `main` (the owner merges, nobody else) |
+| Branch | `worktree-lmc-validate-loop`, pushed to the private GitHub repository `linus-McM/lmc-sdlc-rs`; pull request #1 was merged by the owner at `fd1444d` (2026-12-07); draft pull request #2 carries the commits after it into `main` (the owner merges, nobody else) |
 | Plugin under test | `<worktree>/lmc-sdlc` |
 | Harness (live copy the loop uses) | `/Users/linus/.claude/jobs/f69fde03/tmp/harness` |
 | Harness (durable copy) | `<worktree>/validation/harness` (no venv) |
@@ -301,6 +301,10 @@ then `/lmc-sdlc:run` at once, with a worker that runs for minutes) and check `ta
 
 The harness reports 0.00 USD (the build ran in the terminal). The live harness `config.json` points
 at the worktree plugin again.
+
+The owner merged pull request #1 at `fd1444d` just before iteration 18 started, so `d11c713` was
+pushed to the branch of a merged pull request. Draft pull request #2 was opened for it. A results
+comment also went to #1 before the merge was noticed.
 
 ## Deferred: needs the owner's decision
 
