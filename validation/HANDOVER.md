@@ -79,6 +79,7 @@ Resume works from that session only.
 | (review) | plan text could imitate an answer pair once questions kept double quotes | none | fixed by hand, no live run yet | `7ea0cbf` |
 | L17 | fresh-clone-pause-and-kill | `v7-L17-...` | done, every targeted behaviour held; 1 latent minor functional issue and 3 nits; 2 fixed, 1 covered, 1 by design | `c48a0fa` |
 | L18 | fresh-clone-idle-esc-baseline | `v7-L18-...` | done, clean by the bar (no functional plugin issue); 2 minor and 3 nit wording points, all fixed; one hazard found beside the run (a second worker after Esc), fixed | `d11c713` |
+| L19 | fresh-clone-esc-race | `v7-L19-...` | done, not clean: 2 majors and 1 minor (the coordinator skipped `lmc next` while agents ran, so the new wait path never ran; verify outlived its time limit); 3 fixed | `6fc8c30` |
 
 Iterations 12 and 13 ran in workflow run `wf_d808f387-d03` (finished), with the script now in
 `validation/validate-loop.workflow.js` (levels 12 and 13 repeat L10 and L11 with their coverage gaps
@@ -305,6 +306,73 @@ at the worktree plugin again.
 The owner merged pull request #1 at `fd1444d` just before iteration 18 started, so `d11c713` was
 pushed to the branch of a merged pull request. Draft pull request #2 was opened for it. A results
 comment also went to #1 before the merge was noticed.
+
+## State after iteration 19 (2026-12-07 11:05 AEDT)
+
+**Iteration 19** (`v7-L19-fresh-clone-esc-race`, workflow run `wf_ebd8606b-ab2`, a runner and a
+recorder) ran against a fresh clone of `a2e6407`
+(`/Users/linus/.claude/jobs/f69fde03/tmp/clone-pr2`). The scenario made every module carry one
+30-second real-clock test, so workers stay at work long enough to interrupt. It reached done in 59
+minutes with a correct deliverable (89 tests, 5 of them real-clock, the acceptance test passes).
+
+It is **not a clean run**: two major plugin issues. The count of clean runs is 0 again.
+
+Held live:
+
+- A kill 20 s into the first worker and `claude --resume` of the same session: `interrupt` with
+  `why: restart`, one `task-resume`, one new worker with no overlap, no return counted. The same
+  mark showed in the plan stage, when the approval question was handed from the harness to the
+  terminal.
+- The Esc race, on the third try: Esc 14 s into three parallel workers (T7 to T9, added by a replan
+  at the first sign-off), `/lmc-sdlc:run` 3 s later. `interrupt` with `why: turn`, the turn ended as
+  a wait, one worker per task, no `task-resume`, no return, and the build went on by itself (all
+  three done 77 s after Esc).
+- A replan at sign-off with two typed changes, re-approval, and a second verify and sign-off.
+- A real review failure (T4, one return) and its rework.
+- The I18 wordings in the real pop-ups, and the row "the check printed nothing (exit 0)".
+
+What it found, all fixed in `6fc8c30`:
+
+- **I19-01 (major).** In every turn the human began while an agent was at work, the coordinator
+  called `ListAgents` and did not run `lmc next`, because `commands/run.md` still said not to run it
+  until the agent had ended. So the `task-wait` path of `d11c713` never ran: the race was safe by
+  the model's own guard, not by the gate. `run.md` now says that `/lmc-sdlc:run` runs `lmc next` at
+  once, whatever is at work. That made three more cases real, and they are covered: a reviewer at
+  work is left to its work (`review-wait` row; task reviews and FINAL); a worker whose check passed
+  and that has not reported is left the same way; and after such a wait the agents hand back one by
+  one, so an agent sent in that time waits too and is not sent again at another agent's hand-back.
+- **I19-02 (major).** `lmc verify` took 10 min 11 s and 11 min 44 s, more than the 600 s a command
+  gets. Claude Code moved it to the background; `lmc next` then asked for a second verify and the
+  ledger recorded a `stop` nobody asked for. Verify now marks that it runs
+  (`.checkpoint/verify.run`): `lmc next` waits, a second verify starts nothing, the Stop hook
+  records a wait, and verify reads the state again before it writes.
+- **I19-03 (minor).** The count of open points was only in `intro`, which the coordinator did not
+  print. Each question now carries it ("Question 2 of 5: ...").
+- I19-04 (nit, environment): `ListAgents` in the nested session lists the owner's other sessions.
+  Not a plugin fault; nothing changed.
+
+Known limits after `6fc8c30`:
+
+- A second `/lmc-sdlc:run` while the agent is still at work starts the task again: `lmc` cannot see
+  whether a background agent is alive, so the message tells the human to run it again only when no
+  agent is running.
+- An agent that dies while its task waits is not noticed until nothing else is left to do; then the
+  human is told and runs `/lmc-sdlc:run`.
+- A single check that runs longer than 10 minutes in a session that kills a command at the limit
+  (not seen: the terminal moves it to the background) would start verify again each time.
+
+Not exercised in iteration 19: the `task-wait`, `review-wait` and verify-wait paths (they have
+end-to-end tests only); a pause with a worker at work. No live run yet for `6fc8c30`. The next run
+should repeat the Esc race and check for `task-wait` rows, run `/lmc-sdlc:run` during a review and
+check for `review-wait`, and keep the slow suite so verify passes 10 minutes.
+
+The runner's own trigger for the race fired late twice. A ledger-driven trigger was written for a
+retry and not used: `/Users/linus/.claude/jobs/f69fde03/tmp/esc-race.sh` (untested). It waits for a
+`task-start` row followed by the `stop` row with `why: wait`, then sends the question, Esc and
+`/lmc-sdlc:run`.
+
+`validation/live-test.workflow.js` is now the iteration 19 script. The harness reports 0.00 USD
+(terminal legs are not counted). The live harness `config.json` points at the worktree plugin again.
 
 ## Deferred: needs the owner's decision
 

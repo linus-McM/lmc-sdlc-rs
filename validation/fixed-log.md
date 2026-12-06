@@ -167,6 +167,9 @@
 - I18-05 | A worker started after a cut-off was told "This is a retry"
 - I18-07 | A task check that prints nothing left an empty ledger detail
 - L18-esc | Esc ends no background worker, and `lmc next` after it would have started a second worker of the same task (also: /lmc-sdlc:run typed while idle, and a resume right after a pause)
+- I19-01 | commands/run.md kept the coordinator from running `lmc next` in a turn the human began while agents were at work, so the `task-wait` path never ran live (with it: a reviewer at work, and a worker between its passing check and its report, are left at work too; agents that hand back one by one after a wait are not sent twice)
+- I19-02 | `lmc verify` outlived its 600 s limit and went on in the background; `lmc next` then asked for a second verify and the ledger recorded a stop nobody asked for
+- I19-03 | The open-points count was only in `intro`, which the coordinator may not print; each question now says where it is in the count
 
 # Deferred (needs the owner)
 - I8-02 (part: recording a background agent's report) | No longer deferred | L12 gave the live evidence; fixed as I12-01 in 8a40b61 (the SubagentStop hook reads the agent's SubagentHandback message from that agent's own transcript). No live run of the fix yet.
