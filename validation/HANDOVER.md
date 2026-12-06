@@ -78,6 +78,7 @@ Resume works from that session only.
 | L16 | fresh-clone-terminal | `v7-L16-...` | done, 3 minor functional issues, 1 UX point, 1 docs nit; 5 fixed | `7d23fc1` |
 | (review) | plan text could imitate an answer pair once questions kept double quotes | none | fixed by hand, no live run yet | `7ea0cbf` |
 | L17 | fresh-clone-pause-and-kill | `v7-L17-...` | done, every targeted behaviour held; 1 latent minor functional issue and 3 nits; 2 fixed, 1 covered, 1 by design | `c48a0fa` |
+| L18 | fresh-clone-idle-esc-baseline | `v7-L18-...` | done, clean by the bar (no functional plugin issue); 2 minor and 3 nit wording points, all fixed; one hazard found beside the run (a second worker after Esc), fixed | `d11c713` |
 
 Iterations 12 and 13 ran in workflow run `wf_d808f387-d03` (finished), with the script now in
 `validation/validate-loop.workflow.js` (levels 12 and 13 repeat L10 and L11 with their coverage gaps
@@ -240,6 +241,66 @@ Still not clean by the bar: one minor functional issue, latent (it was not trigg
 
 Clean-run count is still 0. The harness reports 0.00 USD for both runs (it does not count the
 terminal leg or a killed turn), so the spend of iterations 16 and 17 is not known from it.
+
+## State after iteration 18 (2026-12-07 09:05 AEDT)
+
+**Iteration 18** (`v7-L18-fresh-clone-idle-esc-baseline`, workflow run `wf_6e873f51-eb8`, a runner and
+a recorder) ran against a third fresh clone, of `fd1444d`
+(`/Users/linus/.claude/jobs/f69fde03/tmp/clone-pr1-r3`). It reached done in 25 minutes with a correct
+deliverable (126 tests, including the owner's acceptance test, which failed before the build).
+
+It is the first run with no functional plugin issue, so by the bar it is clean run 1 of the 2 that
+validation needs. Shown live for the first time:
+
+- A baseline that fails before the build: the build did not start, the question named the command
+  and the end of its output, "Build anyway" was recorded from the real pop-up, and the sign-off,
+  `lmc status` and the final report all say the baseline failed.
+- A kill 36 s into the first worker, with one file written, then `claude --resume` of the same
+  session: one `interrupt` row, no `session` row, one `task-resume` with no return counted. The new
+  worker kept the file and wrote the tests.
+- A plain question while the session sat idle on a worker: no `interrupt` row, no pause, the worker
+  went on (the I17-01 fix). The runner's watcher shows `idle` true at each turn end and cleared by
+  each prompt, hand-backs included: a hand-back does fire UserPromptSubmit.
+- A pause with a worker (not a reviewer) at work: one `stop` row, one announcement, nothing started
+  for over 3 minutes, no `interrupt` row on the resume.
+- The approval question at 1850 and 1831 characters, ask first, tag visible in the pop-up.
+
+What it found, all fixed in `d11c713`:
+
+- I18-01, I18-02: only the approval question led with its ask; the failed-baseline and sign-off
+  questions did not, although `c48a0fa` was reported as covering all three. They do now.
+- I18-03: the approval question and `plan.md` said the baseline "must pass" next to an assumption
+  that it fails. They now say that lmc asks when it fails.
+- I18-05: a worker started after a cut was told "This is a retry". I18-07: a check that prints
+  nothing left an empty ledger detail.
+- I18-04 (planner left one open point unasked) and I18-06 (one stray `ListAgents` call) are model
+  variance.
+
+**The Esc hazard (not a recorder issue; found from the run evidence and the code).** Esc does not end
+a worker that runs in the background: both parallel workers kept running and handed back 27 s later.
+Until `d11c713`, `lmc next` took every `interrupt` row as proof that the worker was gone and would
+have started a second worker on the same files; the run missed that by about 4 s. Now:
+
+- the `interrupt` row says `why: restart` (SessionStart saw Claude Code start or resume) or
+  `why: turn` (Esc, or a message while the turn ran), and only a `session` row or a restart is a
+  cut-off;
+- the first `lmc next` of a turn the human began leaves a task in progress with no passing check to
+  its worker (`task-wait` row, a `wait_human` message, the Stop hook lets the turn end as a wait);
+  the human's next `/lmc-sdlc:run` starts it again with no return counted;
+- the same rule covers `/lmc-sdlc:run` typed while idle and a resume right after a pause, which had
+  the same double start and had never been run live.
+
+Known limits of that fix: a reviewer is not covered (a second, read-only reviewer can still be
+sent); after Esc with no agent alive the human has to run `/lmc-sdlc:run` twice; a worker that ends
+with no passing check while its task is in the waiting state is started again with no return
+counted.
+
+Not exercised in iteration 18: the Esc race itself; a pause with two or more workers; a worker that
+runs over 2 minutes. No live run yet for `d11c713`. The next run should force the Esc race (Esc,
+then `/lmc-sdlc:run` at once, with a worker that runs for minutes) and check `task-wait`.
+
+The harness reports 0.00 USD (the build ran in the terminal). The live harness `config.json` points
+at the worktree plugin again.
 
 ## Deferred: needs the owner's decision
 
