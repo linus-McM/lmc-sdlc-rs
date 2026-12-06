@@ -46,7 +46,7 @@ script skipped the L8 record and the L8 refactor. L8 was then recorded and fixed
 workflow, and merged before L9.
 
 L9 and L10 ran in workflow run `wf_a9c9257a-ceb` (finished, not validated). The launcher fix was
-then made by hand (`f132d13`), and iteration 11 runs in workflow run `wf_6b80d65a-f00`, task id
+then made by hand (`0fc8743`), and iteration 11 runs in workflow run `wf_6b80d65a-f00`, task id
 `w9ak313ur`, started from the second session. Script: `validation/validate-loop.workflow.js` (now
 with an eleventh level, `launcher-and-regression`). Args: `stamp: "v4"`, `order: [11]`,
 `startLevel: 11`, `maxIter: 11`, `priorNestedUsd: 49.51`, `maxFails: 3`, the same paths as before,
@@ -56,25 +56,25 @@ Resume works from that session only.
 
 | Level | Scenario | Run dir | Result | Commit |
 |---|---|---|---|---|
-| L1 | single-task-tier0 | `v1-L01-...` | done, 15 plugin issues fixed | `812096b` |
-| L2 | tier1-dependent-tasks-ambiguity | `v1-L02-...` | done, 16 fixed, 1 part deferred | `37a026d` |
-| L3 | change-request-not-yet-parallel | `v1-L03-...` | done, 20 fixed | `59688f5` |
-| L4 | tier2-irreversible-two-signoffs | `v1-L04-...` | done, 17 fixed | `f0ef0a1` |
-| L6 | replan-mid-build | `v2-L06-...` | done, 14 fixed | `bd9e4b9` |
-| L7 | review-failure-and-escalation | `v2-L07-...` | done, 6 fixed, 1 deferred | `44ae802` |
-| L8 | hostile-inputs-second-feature | `v2-L08-...` | done, 2 blockers and 2 majors found; 9 fixed (2 in part), 4 deferred | `39ee10d` |
-| L5 | interruption-and-resume | `v2-L05-...` | done, 6 fixed, 1 deferred | `ceb1485` |
-| L9 | tamper-and-abandon | `v3-L09-...` | done, 7 fixed | `42984da` |
-| L10 | capstone | `v3-L10-...` | done, 7 fixed, 1 deferred | `c103385` |
-| (launcher) | hook review findings H-01 to H-03 | none | 3 fixed, no live run yet | `f132d13` |
-| L11 | launcher-and-regression | `v4-L11-...` | done, 3 minor functional issues; 5 fixed, 1 deferred | `78f1b12` |
-| L12 | capstone-repeat | `v5-L12-...` | done, 3 majors, 1 minor functional issue and 2 UX points; 6 fixed | `7c4add1` |
-| L13 | launcher-and-regression-repeat | `v5-L13-...` | done, 1 major, 1 minor functional issue and 2 polish points; 4 fixed | `4a20a7c` |
-| (review) | Stop hook let a turn end after one block even when it had built since | none | tightened by hand, no live run yet | `4fd49ee` |
-| (owner) | four deferred items decided by the owner | none | applied, reviewed, repaired | `76929b6` to `3cb8750` |
-| L14 | owner-decisions | `v6-L14-...` | done, 1 major and 1 UX point; 2 fixed | `5b9634c` |
-| L15 | terminal-build | `v6-L15-...` | done, 1 major and 3 minor functional issues, 3 polish; 6 fixed, 1 deferred | `a2fd46a` |
-| (review) | Stop hook sent the coordinator to `lmc next` while a second background agent still ran | none | fixed by hand, no live run yet | `5f7c4cc` |
+| L1 | single-task-tier0 | `v1-L01-...` | done, 15 plugin issues fixed | `e4ca32a` |
+| L2 | tier1-dependent-tasks-ambiguity | `v1-L02-...` | done, 16 fixed, 1 part deferred | `a63e72a` |
+| L3 | change-request-not-yet-parallel | `v1-L03-...` | done, 20 fixed | `8fd355a` |
+| L4 | tier2-irreversible-two-signoffs | `v1-L04-...` | done, 17 fixed | `d880a75` |
+| L6 | replan-mid-build | `v2-L06-...` | done, 14 fixed | `a6fb805` |
+| L7 | review-failure-and-escalation | `v2-L07-...` | done, 6 fixed, 1 deferred | `b8ce7ec` |
+| L8 | hostile-inputs-second-feature | `v2-L08-...` | done, 2 blockers and 2 majors found; 9 fixed (2 in part), 4 deferred | `e1cd0de` |
+| L5 | interruption-and-resume | `v2-L05-...` | done, 6 fixed, 1 deferred | `8b63225` |
+| L9 | tamper-and-abandon | `v3-L09-...` | done, 7 fixed | `25f5d2b` |
+| L10 | capstone | `v3-L10-...` | done, 7 fixed, 1 deferred | `722c14e` |
+| (launcher) | hook review findings H-01 to H-03 | none | 3 fixed, no live run yet | `0fc8743` |
+| L11 | launcher-and-regression | `v4-L11-...` | done, 3 minor functional issues; 5 fixed, 1 deferred | `eb06904` |
+| L12 | capstone-repeat | `v5-L12-...` | done, 3 majors, 1 minor functional issue and 2 UX points; 6 fixed | `8a40b61` |
+| L13 | launcher-and-regression-repeat | `v5-L13-...` | done, 1 major, 1 minor functional issue and 2 polish points; 4 fixed | `702f193` |
+| (review) | Stop hook let a turn end after one block even when it had built since | none | tightened by hand, no live run yet | `76f543c` |
+| (owner) | four deferred items decided by the owner | none | applied, reviewed, repaired | `e3d6943` to `6c78585` |
+| L14 | owner-decisions | `v6-L14-...` | done, 1 major and 1 UX point; 2 fixed | `9645908` |
+| L15 | terminal-build | `v6-L15-...` | done, 1 major and 3 minor functional issues, 3 polish; 6 fixed, 1 deferred | `338816a` |
+| (review) | Stop hook sent the coordinator to `lmc next` while a second background agent still ran | none | fixed by hand, no live run yet | `54fde1b` |
 
 Iterations 12 and 13 ran in workflow run `wf_d808f387-d03` (finished), with the script now in
 `validation/validate-loop.workflow.js` (levels 12 and 13 repeat L10 and L11 with their coverage gaps
@@ -83,7 +83,7 @@ closed). Args: `stamp: "v5"`, `order: [12, 13]`, `startLevel: 12`, `maxIter: 13`
 
 **Update, 2026-12-06 14:00 AEDT.** The owner decided four deferred items, and they were applied in
 workflow run `wf_937b54e8-4a2` (four implementers in sequence, an independent review, a repair), in
-commits `76929b6` to `6508d4a` plus one follow-up by the second session:
+commits `e3d6943` to `347c9be` plus one follow-up by the second session:
 
 - I11-05: an Edit, MultiEdit, Write or NotebookEdit that the gate denies before approval leaves a
   `pre-approval-edit` row (`denied: true`); a retry of the same denial writes no second row.
@@ -115,7 +115,7 @@ deliverable. Nested-session spend by `h cost`: 67.02 USD in all (terminal legs n
   report and verdict came from a hand-back, no notification was logged as a human message, the
   coordinator ran no sleep loops. New faults: an 8-minute stall after the replan planner handed
   back (I15-01), a Stop block and a `stop` row for every routine wait (I15-04, 21 rows), and a
-  pause announced twice (I15-03). All fixed in `a2fd46a`, which rewrote the Stop hook: a turn that
+  pause announced twice (I15-03). All fixed in `338816a`, which rewrote the Stop hook: a turn that
   ends to wait for agents it started is let through with `why: wait`; an agent that has ended and
   is not yet taken by `lmc next` blocks the end of the turn (`State.ended`).
 - The second session then found that this block also fired when one of two background agents had
@@ -183,14 +183,14 @@ Ignore these run directories: `v1-L06-replan-mid-build` (aborted) and `v2-L09-ta
 - **I5-09, assumption questions.** 6 of 10 planner questions were "The planner assumed ... Is that
   right?" confirmations. Whether to ask fewer is a product decision.
 - **I8-02 (part), background agents.** No longer deferred: L12 gave the live evidence, and
-  `7c4add1` records a background agent's handback (I12-01). It has had no live run yet.
+  `8a40b61` records a background agent's handback (I12-01). It has had no live run yet.
 - **I8-06.** The same as I7-04.
 - **I8-10.** Decision pop-ups show the internal tag (`[lmc approve-1]`); the hook matches on it.
 
-## Done in `f132d13`: launcher findings from the hook review
+## Done in `0fc8743`: launcher findings from the hook review
 
 Reported 2026-12-06 by another session that ran `/rust-hooks` (it changed nothing here). Findings 1
-and 2 were checked against `lmc-sdlc/scripts/lmc` at `4415036` and hold. Timings are that session's.
+and 2 were checked against `lmc-sdlc/scripts/lmc` at `89d0b91` and hold. Timings are that session's.
 
 1. **Wrapper forks before its hook fast path.** Line 4 (`here=$(cd "$(dirname "$0")" && pwd)`) runs
    before the `[ "$1" = hook ] && [ -x "$bin" ]` test on line 13. A hook costs about 9.5 ms through
