@@ -68,28 +68,51 @@ Resume works from that session only.
 | L10 | capstone | `v3-L10-...` | done, 7 fixed, 1 deferred | `c103385` |
 | (launcher) | hook review findings H-01 to H-03 | none | 3 fixed, no live run yet | `f132d13` |
 | L11 | launcher-and-regression | `v4-L11-...` | done, 3 minor functional issues; 5 fixed, 1 deferred | `78f1b12` |
+| L12 | capstone-repeat | `v5-L12-...` | done, 3 majors and 3 minor functional issues; 6 fixed | `7c4add1` |
+| L13 | launcher-and-regression-repeat | `v5-L13-...` | done, 1 major and 3 minor functional issues; 4 fixed | `4a20a7c` |
+| (review) | Stop hook let a turn end after one block even when it had built since | none | tightened by hand, no live run yet | see `git log` |
 
-**The loop is finished. No workflow is running. The plugin is not validated**: no run of the 11 was
+Iterations 12 and 13 ran in workflow run `wf_d808f387-d03` (finished), with the script now in
+`validation/validate-loop.workflow.js` (levels 12 and 13 repeat L10 and L11 with their coverage gaps
+closed). Args: `stamp: "v5"`, `order: [12, 13]`, `startLevel: 12`, `maxIter: 13`,
+`priorNestedUsd: 53.84`.
+
+**The loop is finished. No workflow is running. The plugin is not validated**: no run of the 13 was
 clean. Functional or major plugin issues per run, in the order run: 15, 16, 20, 17, 14, 6, 6 (L8),
-6 (L5), 4 (L9), 5 (L10), 3 (L11). Every run reached `done` with a correct deliverable. L11 found no
-blocker or major issue and no regression of a fixed issue. 125 issues are fixed and 9 entries are
-deferred (fixed-issue log). The last fix commit, `78f1b12`, has had no live run.
+6 (L5), 4 (L9), 5 (L10), 3 (L11), 4 (L12), 2 (L13; the recorder attributed 4 to the plugin, 2 of
+them functional). Every run reached `done` with a correct deliverable. 135 issues are fixed and 8
+entries are deferred (fixed-issue log). The last two commits have had no live run.
 
-Checked by the second session at `78f1b12`: `cargo test` 119 passed, clippy with `-D warnings` clean,
-`scripts/lmc-bin` current, `claude plugin validate` passed.
+What L12 and L13 found that the earlier runs could not, because they were the first to build in the
+real terminal for more than one step:
 
-Live evidence from L11 for the launcher fix: the gate hooks fired through the new `hooks.json`
-commands, a second feature waited for its own approval, and no gate hook started cargo while
-`lmc-bin` was missing. Not shown live: the Stop hook holding a build (the coordinator never tried to
-stop early), and the post-edit and post-bash plan-sync logic (no off-plan file was written).
+- **Background agents (I12-01, I12-02, I13-02).** The interactive terminal started every agent in
+  the background although the plugin asks for the foreground. Reviews and worker reports were lost,
+  agent notifications were logged as messages from the human, and the coordinator waited in
+  90-second sleep loops. Fixed: the SubagentStop hook now reads the agent's `SubagentHandback`
+  message from that agent's own transcript, UserPromptSubmit skips `<task-notification>` and
+  `<agent-message>` prompts, and the coordinator ends its turn and is woken by the notification.
+  This closes deferred I8-02. None of it has had a live run.
+- **Stop hook (I13-01).** A plain-words "stop" made the Stop hook block 9 times until Claude Code
+  overrode it. The L13 refactor let the second stop of a turn through, always. That gave up the hold
+  for a coordinator that goes on after a block, builds, and then drifts off. The second session
+  tightened it after the workflow: the second stop is let through only when the ledger has no new
+  row since the last block (`State.stop_seq`); a turn that did build since is blocked again. Test:
+  `stop_holds_again_after_work_since_its_last_block`.
+- **Replan (I12-03, I12-04, I12-07).** A replan that edited a shared requirement would have rebuilt
+  five passed tasks; the approval now names every rebuilt task and the requirement it cites.
+
+Checked by the second session at the last commit: `cargo test` 127 passed, clippy with
+`-D warnings` clean, rustfmt clean, `scripts/lmc-bin` rebuilt, `claude plugin validate` passed.
+
+Still not shown live: a foreground build in the real terminal (the host ran every agent in the
+background; the runner suspected the attached remote session, so this may be the host and not the
+plugin), a replan sent while a turn runs, a kill while the first worker runs, and a stop request
+while tasks remain (L13's came with only the FINAL review left).
 
 The L8 fix was made on branch `lmc-l8-fix` (worktree `.claude/worktrees/lmc-l8-fix`), rebased onto
 the L5 fix and fast-forwarded into this branch. The L8 issue list is in
 `runs/v2-L08-hostile-inputs-second-feature/issues.md` and `issues.json`.
-
-Not verified live yet, to watch in L9 and L10: that the interactive terminal honours
-`run_in_background: false` for the plugin's agents (I5-05, I8-02), and that a second feature waits
-for its own approval (I8-01).
 
 Ignore these run directories: `v1-L06-replan-mid-build` (aborted) and `v2-L09-tamper-and-abandon`
 (an empty seed repository left when the first workflow was stopped).
@@ -104,10 +127,8 @@ Ignore these run directories: `v1-L06-replan-mid-build` (aborted) and `v2-L09-ta
 
 - **I5-09, assumption questions.** 6 of 10 planner questions were "The planner assumed ... Is that
   right?" confirmations. Whether to ask fewer is a product decision.
-- **I8-02 (part), background agents.** A subagent that runs in the background hands back through
-  `SubagentHandback`; the SubagentStop hook records nothing for it. The plugin now asks for
-  foreground runs and pauses after two reviews with no verdict. Recording a handback needs a
-  captured hook payload from the real terminal first.
+- **I8-02 (part), background agents.** No longer deferred: L12 gave the live evidence, and
+  `7c4add1` records a background agent's handback (I12-01). It has had no live run yet.
 - **I8-06.** The same as I7-04.
 - **I8-10.** Decision pop-ups show the internal tag (`[lmc approve-1]`); the hook matches on it.
 
@@ -232,15 +253,17 @@ instead of in the prompt), nested-session isolation. The owner's settings were n
 
 ## Spend
 
-- Nested sessions (`h turn` only): about 24 USD for L1 to L4 (estimate), then 8.66 (L6), 2.23 (L7),
-  6.64 (L8). About 41.5 USD in all. The workflow stops if this passes 250 USD.
+- Nested sessions (`h cost`): about 63.91 USD in all. About 24 USD for L1 to L4 (estimate), then
+  8.66 (L6), 2.23 (L7), 6.64 (L8), and 22.38 for L5 and L9 to L13 together (L12 3.88, L13 6.19).
+  `h cost` leaves out the terminal (`h tui`) legs, so L12 and L13 cost more than it shows. The
+  workflow stops if this passes 250 USD.
 - Workflow agents: about 94 to 96 USD through L4, from a local price table that was not verified.
   Not measured for v2.
 - The owner has set no spend cap.
 
 ## Leftovers outside the repository
 
-- `~/.lmc/seals/`: 10 new entries from test projects. The two that existed before this work are
+- `~/.lmc/seals/`: 17 new entries from test projects (19 in all). The two that existed before this work are
   `27e7ca2a1746535e` and `e70460cd099033aa`; the others can be deleted once the loop is over.
 - `~/.claude.json`: folder-trust entries for the scratch projects under the job tmp directory.
 - A tmux server `lmc-harness` may hold a session if a run was interrupted:
