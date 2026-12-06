@@ -1299,8 +1299,9 @@ fn task_json(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Value {
         .as_object_mut()
         .and_then(|m| m.remove("decision"))
         .unwrap_or(Value::Null);
+    // The human approved the plan's assumptions with the plan: they are decided, as answers are.
     let mut v = json!({"task": t, "tier": plan.tier(), "status": status, "requirements": reqs, "constraints": constraints,
-           "answers": st.answers, "check": check, "report": worker_report(&led, id, start),
+           "answers": st.answers, "approved_assumptions": plan.assumptions, "check": check, "report": worker_report(&led, id, start),
            "depends_on_reports": depends_on, "last_failure": failure,
            "spec": format!("{WORK}/{}/spec.md", st.slug), "cli": CLI});
     if !decision.is_null() {
@@ -1473,7 +1474,7 @@ fn final_json(ctx: &Ctx, st: &State, plan: &Plan, files: &[String]) -> Value {
         .collect();
     json!({"task": "FINAL", "title": st.title, "tier": plan.tier(), "requirements": plan.requirements,
            "tasks": tasks, "checks": plan.checks, "files": files, "verify": verify, "answers": st.answers,
-           "findings": findings,
+           "approved_assumptions": plan.assumptions, "findings": findings,
            "spec": format!("{WORK}/{}/spec.md", st.slug)})
 }
 
@@ -2151,7 +2152,17 @@ fn baseline_step(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Option<Value>> {
     }
     // What failed and what it printed are in the question itself.
     let mut lines = vec![];
-    for r in baseline_failures(ctx, st) {
+    let failures = baseline_failures(ctx, st);
+    // The question is asked again after a resume, when the human may have fixed the project
+    // since: it says when the failure was seen, not that the project fails now.
+    let seen = failures.first().map_or(String::new(), |r| {
+        format!(
+            " at {} (ledger row {})",
+            r["ts"].as_str().unwrap_or("?"),
+            r["seq"].as_u64().unwrap_or(0)
+        )
+    });
+    for r in failures {
         let out: Vec<String> = r["detail"]
             .as_str()
             .unwrap_or("")
@@ -2170,8 +2181,9 @@ fn baseline_step(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Option<Value>> {
     // carry the accepted failure past the build.
     let same = same_as_baseline(plan);
     let mut question = format!(
-        "No task has run yet, and the project fails as it is now:\n{}\nThe build has not started. Fix the \
-         project and pick Retry, or pick Build anyway to accept the failure.",
+        "No task has run yet. When lmc ran the baseline{seen}, the project failed:\n{}\nThe build has not \
+         started. Fix the project and pick Retry: lmc runs the baseline again. If you have fixed it since, \
+         pick Retry now. Or pick Build anyway to accept the failure.",
         lines.join("\n")
     );
     let mut anyway =

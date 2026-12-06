@@ -5944,10 +5944,13 @@ fn a_failing_baseline_asks_the_human_and_retry_runs_it_again() {
     assert!(is_decision(&v), "{v}");
     assert!(!kinds(&v).contains(&"agent".to_string()), "{v}");
     let q = question(&v);
+    let row = &baseline_rows(&r)[0];
     assert!(
-        q.starts_with(
-            "No task has run yet, and the project fails as it is now:\n- the baseline `sh suite.sh` failed (exit 1). It printed:\n  collected 3 items\n  FAIL: test_old_parser\nThe build has not started."
-        ),
+        q.starts_with(&format!(
+            "No task has run yet. When lmc ran the baseline at {} (ledger row {}), the project failed:\n- the baseline `sh suite.sh` failed (exit 1). It printed:\n  collected 3 items\n  FAIL: test_old_parser\nThe build has not started.",
+            row["ts"].as_str().unwrap(),
+            row["seq"]
+        )),
         "{q}"
     );
     let a = action(&v, "ask");
@@ -6268,4 +6271,65 @@ fn a_baseline_must_be_a_real_command_no_deny_rule_names() {
     r.plan(json!({"baseline": {"check": "make test"}, "irreversible": deny}));
     let v = r.to_ready();
     assert!(is_decision(&v), "{v}");
+}
+
+/// I14-02: the baseline question is asked again after a resume, when the human may have fixed
+/// the project since. It says when lmc saw the failure and does not claim the project fails now.
+#[test]
+fn the_baseline_question_says_when_the_failure_was_seen() {
+    let r = Repo::new();
+    r.write("suite.sh", "echo \"FAIL: leap year\"\nexit 1\n");
+    r.approved(json!({"baseline": {"check": "sh suite.sh"}}));
+    r.lmc(&["next", "--stage", "build"]);
+    r.write("suite.sh", "exit 0\n");
+    let v = r.lmc(&["next"]);
+    assert!(is_decision(&v), "{v}");
+    let q = question(&v);
+    let row = &baseline_rows(&r)[0];
+    assert!(!q.contains("fails as it is now"), "{q}");
+    assert!(
+        q.contains(&format!(
+            "at {} (ledger row {})",
+            row["ts"].as_str().unwrap(),
+            row["seq"]
+        )),
+        "{q}"
+    );
+    assert!(
+        q.contains("If you have fixed it since, pick Retry now."),
+        "{q}"
+    );
+}
+
+/// I14-01: the assumptions the human approved with the plan are decided. Every task file a
+/// worker or reviewer reads carries them, and the reviewer is told not to report them.
+#[test]
+fn approved_assumptions_reach_workers_and_reviewers() {
+    let r = Repo::new();
+    let said = "CSV totals are written without the thousands separator.";
+    r.approved(json!({"assumptions": [said], "tasks": one_task()}));
+    let shown = r.lmc(&["task", "show", "T1"]);
+    assert_eq!(shown["approved_assumptions"], json!([said]), "{shown}");
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    let task: Value = serde_json::from_str(&work_file(&r, "review/T1.json")).unwrap();
+    assert_eq!(task["approved_assumptions"], json!([said]), "{task}");
+    let msg = json!({"task": "T1", "verdict": "PASS", "passed": ["R1", "R2"], "criteria": [],
+                     "findings": [], "reopen": []});
+    r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:reviewer", "cwd": r.root, "last_assistant_message": msg.to_string()}),
+    );
+    r.lmc(&["next"]);
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    let fin: Value = serde_json::from_str(&work_file(&r, "review/FINAL.json")).unwrap();
+    assert_eq!(fin["approved_assumptions"], json!([said]), "{fin}");
+    let rev = agent_file("reviewer.md");
+    assert!(
+        rev.contains("An assumption in `approved_assumptions` is decided: do not report it."),
+        "{rev}"
+    );
 }
