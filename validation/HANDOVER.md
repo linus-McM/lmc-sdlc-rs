@@ -70,7 +70,7 @@ Resume works from that session only.
 | L11 | launcher-and-regression | `v4-L11-...` | done, 3 minor functional issues; 5 fixed, 1 deferred | `78f1b12` |
 | L12 | capstone-repeat | `v5-L12-...` | done, 3 majors and 3 minor functional issues; 6 fixed | `7c4add1` |
 | L13 | launcher-and-regression-repeat | `v5-L13-...` | done, 1 major and 3 minor functional issues; 4 fixed | `4a20a7c` |
-| (review) | Stop hook let a turn end after one block even when it had built since | none | tightened by hand, no live run yet | see `git log` |
+| (review) | Stop hook let a turn end after one block even when it had built since | none | tightened by hand, no live run yet | `4fd49ee` |
 
 Iterations 12 and 13 ran in workflow run `wf_d808f387-d03` (finished), with the script now in
 `validation/validate-loop.workflow.js` (levels 12 and 13 repeat L10 and L11 with their coverage gaps
