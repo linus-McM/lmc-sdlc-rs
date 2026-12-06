@@ -257,6 +257,14 @@ pub struct State {
     /// replan before any task started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_run: Option<BaselineRun>,
+    /// The human typed a message (the UserPromptSubmit hook saw it) since the last `lmc next`.
+    /// Only then may `lmc pause` pause, and only then does `lmc next` end a pause.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompted: bool,
+    /// The human asked to stop and `lmc pause` recorded it. The Stop hook lets every turn end,
+    /// and `lmc next` starts nothing until the human writes again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     /// The open, unanswered decision while `lmc next` runs: if the state machine asks the same
     /// kind again, it keeps this id, so a repeated `lmc next` re-issues the same question.
     #[serde(skip)]

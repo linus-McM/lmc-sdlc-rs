@@ -2,7 +2,7 @@
 
 use crate::ctx::*;
 use crate::flow::{
-    actionable, load_plan, next_cmd, PLANNER_REPLY_MAX, PRE_APPROVAL, REVIEWER_REPLY_MAX,
+    actionable, load_plan, next_cmd, CLI, PLANNER_REPLY_MAX, PRE_APPROVAL, REVIEWER_REPLY_MAX,
     WORKER_REPLY_MAX,
 };
 use regex::Regex;
@@ -262,9 +262,12 @@ fn note_session(ctx: &Ctx, ev: &Value, root: &str) {
 /// UserPromptSubmit. A turn of the build ends by itself only when no agent has work (the Stop
 /// hook holds it until then), so a message from the human while a task is in progress, or while a
 /// question is open, means the turn before was cut off: the human pressed Esc, or Claude Code was
-/// closed and resumed. An `interrupt` row says so. The hook prints nothing and never blocks.
+/// closed and resumed. An `interrupt` row says so. After a pause the human asked for (`lmc
+/// pause`) the turn before did end by itself: no row. The hook notes in the state that the human
+/// wrote, which lets `lmc pause` pause and lets the next `lmc next` end a pause. It prints
+/// nothing and never blocks.
 fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
-    let (Some(sid), Ok(st)) = (session_of(ev), ctx.state()) else {
+    let (Some(sid), Ok(mut st)) = (session_of(ev), ctx.state()) else {
         return 0;
     };
     // Claude Code delivers a background agent's result and its messages as a prompt of their own;
@@ -276,8 +279,12 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
     }) {
         return 0;
     }
+    if st.phase != "done" && !st.prompted {
+        st.prompted = true;
+        let _ = ctx.save(&st);
+    }
     // Another session's first `lmc` call records the change of session, with the same facts.
-    if st.session.as_deref() != Some(sid) || st.phase == "done" {
+    if st.session.as_deref() != Some(sid) || st.phase == "done" || st.paused {
         return 0;
     }
     let tasks = crate::flow::in_flight(ctx, &st);
@@ -974,9 +981,8 @@ fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
         )
     };
     Ok(block(&format!(
-        "{head} If the human asked to stop and you already told them that the {work} is paused, end your turn \
-         without another message. If you did not, tell them in one line that the {work} is paused and that \
-         `{resume}` resumes it, then end your turn."
+        "{head} If the human asked to stop, run `{CLI} pause` instead: it records the pause, and the {work} \
+         goes on when they run `{resume}`. Show its `message` in one line, then end your turn."
     )))
 }
 

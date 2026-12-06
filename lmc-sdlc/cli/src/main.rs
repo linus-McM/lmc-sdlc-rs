@@ -66,6 +66,11 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
         "resume                        continue after the human said \"Not yet\"",
     ),
     (
+        "pause",
+        flow::cmd_pause,
+        "pause                         pause because the human asked to stop for now",
+    ),
+    (
         "replan",
         flow::cmd_replan,
         "replan [<change>]             ask the human to withdraw approval (and make the change)",

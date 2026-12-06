@@ -15,7 +15,7 @@ use std::fs;
 use std::path::PathBuf;
 
 pub const PRE_APPROVAL: [&str; 3] = ["planning", "questions", "ready"];
-const CLI: &str = ".checkpoint/lmc";
+pub const CLI: &str = ".checkpoint/lmc";
 const SLUG_MAX: usize = 24;
 /// Spec file names that say nothing about the feature; the slug then comes from the spec's heading.
 const GENERIC_STEMS: [&str; 9] = [
@@ -843,8 +843,9 @@ fn files_hash(ctx: &Ctx, files: &[String]) -> String {
 pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
     let mut st = ctx.state()?;
     // The coordinator takes the result of every agent that has ended.
-    st.ended = false;
+    let took = std::mem::take(&mut st.ended);
     st.ended_n = 0;
+    let prompted = std::mem::take(&mut st.prompted);
     let stored = st.stage.clone();
     match args {
         [] => {}
@@ -911,6 +912,25 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
         }
         Some("build") => st.handoff = false,
         _ => {}
+    }
+    // The human paused with `lmc pause`. Only a message from them since then ends the pause; a
+    // hand-back that wakes the coordinator starts nothing, and the pause is not announced again.
+    if st.paused && st.phase != "done" {
+        if !prompted {
+            let message = if took {
+                "The result of the agent that finished is recorded."
+            } else {
+                "Nothing new is started."
+            };
+            let mut v = verdict(&st, vec![wait_human(message.into(), vec![next_cmd(&st)])]);
+            v["paused"] = json!(
+                "the human paused: start nothing, do not say again that it is paused, show `message` in one \
+                 line and end your turn"
+            );
+            ctx.save(&st)?;
+            return Ok(v);
+        }
+        st.paused = false;
     }
     // An open question the human has not answered yet is neither cancelled nor a pause (only
     // "Not yet" pauses). The state machine runs again; when it reaches the same kind of question
@@ -1247,7 +1267,7 @@ fn count(st: &State, status: &str) -> Vec<String> {
 
 /// True when the build has work Claude can do now (the Stop hook blocks only then).
 pub fn actionable(ctx: &Ctx, st: &State) -> bool {
-    if st.held || st.handoff || st.pending.is_some() || tampered(ctx, st).is_some() {
+    if st.held || st.paused || st.handoff || st.pending.is_some() || tampered(ctx, st).is_some() {
         return false;
     }
     match st.phase.as_str() {
@@ -1711,10 +1731,10 @@ fn next_build(ctx: &Ctx, st: &mut State) -> Res<Value> {
     }
 }
 
-/// Text for a question: one line, cut at a word, and no double quote (the text form of an answer
-/// event pairs on them).
+/// Text for a question: one line, cut at a word. Double quotes stay as written: the text form of
+/// an answer event is read at the question's tag (see `decide::PAIR`), so they cannot break it.
 fn plain(text: &str, max: usize) -> String {
-    clip_words(&text.split_whitespace().collect::<Vec<_>>().join(" "), max).replace('"', "'")
+    clip_words(&text.split_whitespace().collect::<Vec<_>>().join(" "), max)
 }
 
 /// `text` on one line. Longer than `max` characters, it ends at the last whole sentence that
@@ -3106,8 +3126,7 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
             .filter(|t| t.req.iter().any(|r| cited.contains(&r.as_str())))
             .map(|t| t.id.as_str())
             .collect();
-        // No double quote in the question: the text form of an answer event pairs on them.
-        let text = clip_words(text, 120).replace('"', "'");
+        let text = clip_words(text, 120);
         // A change that moves tasks (a split, a merge) need cite no requirement: the tasks it
         // changed show it was applied.
         // Removed, added and changed tasks are named apart: a removed task is not "changed".
@@ -3197,7 +3216,7 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
         s += &if cmd.chars().count() <= BASELINE_SHOWN_MAX && !cmd.contains('\n') {
             format!(
                 " Baseline: lmc runs `{}` before the first task; it must pass on the project as it is.",
-                cmd.replace('"', "'")
+                cmd
             )
         } else {
             format!(
@@ -3213,7 +3232,6 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
             plan.assumptions.len()
         );
         for a in plan.assumptions.iter().take(ASSUMPTIONS_SHOWN) {
-            // No double quote in the question: the text form of an answer event pairs on them.
             s += &format!("\n- {}", plain(a, usize::MAX));
         }
         if plan.assumptions.len() > ASSUMPTIONS_SHOWN {
@@ -3823,6 +3841,56 @@ pub fn cmd_resume(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     st.pending = None;
     ctx.save(&st)?;
     cmd_next(ctx, &[])
+}
+
+/// `lmc pause`: the human asked in words to stop for now. Only a message the human typed since
+/// the last `lmc next` allows it, so the coordinator cannot pause the work on its own. One `stop`
+/// row (`why: stop`) records the pause; the Stop hook then lets every turn end, and `lmc next`
+/// starts nothing until the human writes again.
+pub fn cmd_pause(ctx: &Ctx, _args: &[String]) -> Res<Value> {
+    let mut st = ctx.state()?;
+    if st.phase == "done" {
+        return fail(format!(
+            "{} is finished: there is nothing to pause",
+            st.title
+        ));
+    }
+    if !st.prompted && !st.paused {
+        return fail(format!(
+            "lmc pauses only when the human asks, and the human has written nothing since the last `lmc next`. \
+             Go on with the loop: run `{}`.",
+            next_cmd(&st)
+        ));
+    }
+    let (work, resume) = if is_pre(&st) {
+        ("plan", "/lmc-sdlc:plan")
+    } else {
+        ("build", "/lmc-sdlc:run")
+    };
+    if !st.paused {
+        let done = st.tasks.values().filter(|s| s.status == "passed").count();
+        let agents = in_flight(ctx, &st);
+        ctx.record(
+            &st.slug,
+            "stop",
+            "hold",
+            &format!(
+                "the human paused the {work} ({done}/{} tasks, phase {})",
+                st.tasks.len(),
+                st.phase
+            ),
+            json!({"session": st.session, "tasks": Some(&agents).filter(|a| !a.is_empty()),
+                   "why": "stop"}),
+        );
+    }
+    st.paused = true;
+    st.prompted = false;
+    ctx.save(&st)?;
+    let message = format!(
+        "The {work} is paused, and `{resume}` resumes it. An agent already at work may still finish; its result \
+         is recorded."
+    );
+    Ok(verdict(&st, vec![wait_human(message, vec![next_cmd(&st)])]))
 }
 
 /// The confirmations `lmc replan` and `lmc abandon` ask: kind, question, the yes option, what it does.

@@ -678,7 +678,7 @@ fn stop_blocks_once_and_records_the_pause() {
     assert_eq!(h["decision"], "block");
     let why = h["reason"].as_str().unwrap();
     assert!(why.contains("If the human asked to stop"), "{why}");
-    assert!(why.contains("`/lmc-sdlc:run` resumes it"), "{why}");
+    assert!(why.contains("they run `/lmc-sdlc:run`"), "{why}");
     assert!(
         !ledger(&r).iter().any(|l| l["gate"] == "stop"),
         "a block is no pause"
@@ -2384,11 +2384,10 @@ fn a_change_request_is_named_counted_and_sent_once() {
     let q = question(&v);
     assert!(
         q.contains(
-            "Your change C1 ('also greet in 'French' with --lang fr') is in R3, built by T1."
+            "Your change C1 ('also greet in \"French\" with --lang fr') is in R3, built by T1."
         ),
         "{q}"
     );
-    assert!(!q.contains('"'), "no double quote in a question: {q}");
     assert!(agent_file("planner.md").contains("`Change request C1`"));
 }
 
@@ -3123,7 +3122,7 @@ fn the_stuck_question_says_what_is_stuck_and_why() {
     let q = question(&v);
     assert!(
         q.starts_with(
-            "1 task is stuck:\n- T1 is blocked: the 'prod' password is needed\nHow should the build continue? If a task waits for your decision, type it. [lmc stuck-"
+            "1 task is stuck:\n- T1 is blocked: the \"prod\" password is needed\nHow should the build continue? If a task waits for your decision, type it. [lmc stuck-"
         ),
         "{q}"
     );
@@ -5683,12 +5682,11 @@ fn assumptions_are_listed_in_the_approval_question_not_asked() {
     assert!(
         q.contains(
             "\nAssumptions (2), approved with the plan. To reject one, do not approve: type what to change.\
-             \n- sh exists.\n- The greeting says 'hello', in lower case.\
+             \n- sh exists.\n- The greeting says \"hello\", in lower case.\
              \nFull plan, with every check: lmc/add-greeting/plan.md."
         ),
         "{q}"
     );
-    assert!(!q.contains('"'), "no double quote in a question: {q}");
     let md = fs::read_to_string(r.root.join("lmc/add-greeting/plan.md")).unwrap();
     assert!(md.contains("## Assumptions\n\n- sh exists.\n"), "{md}");
 
@@ -6371,7 +6369,7 @@ fn a_planner_that_ended_sends_the_coordinator_on() {
     assert!(why.contains("an agent you started has ended"), "{why}");
     assert!(why.contains("hand-back"), "{why}");
     assert!(why.contains("lmc next --stage plan"), "{why}");
-    assert!(why.contains("`/lmc-sdlc:plan` resumes it"), "{why}");
+    assert!(why.contains("they run `/lmc-sdlc:plan`"), "{why}");
     r.lmc(&["next", "--stage", "plan"]);
     assert_eq!(
         r.hook("stop", json!({})),
@@ -6418,7 +6416,7 @@ fn a_wait_for_a_started_agent_ends_the_turn_at_once() {
     assert_eq!(h["decision"], "block", "the worker was never started: {h}");
     let why = h["reason"].as_str().unwrap();
     assert!(
-        why.contains("If the human asked to stop and you already told them that the build is paused, end your turn without another message"),
+        why.contains("If the human asked to stop, run `.checkpoint/lmc pause` instead"),
         "{why}"
     );
     let h = r.hook(
@@ -6559,4 +6557,168 @@ fn the_approval_names_the_task_a_replan_stopped() {
         q.contains("changed task T2. T1 was in progress when you replanned and is built again."),
         "{q}"
     );
+}
+
+/// I16-04: an assumption with double quotes is shown as the plan writes it, not with single
+/// quotes, and an approval given in the text form of the answer event is still recorded.
+#[test]
+fn the_approval_question_keeps_double_quotes_and_its_text_answer_counts() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({"assumptions": ["A search for author:\"jane austen\" matches the whole name."]}));
+    let v = r.to_ready();
+    assert!(is_decision(&v), "{v}");
+    let q = question(&v);
+    assert!(
+        q.contains("\n- A search for author:\"jane austen\" matches the whole name."),
+        "{q}"
+    );
+    let text = format!(
+        "User has answered your questions: \"{q}\"=\"Approve\". You can now continue with the user's answers in mind."
+    );
+    r.hook(
+        "post-ask",
+        json!({"tool_name": "AskUserQuestion",
+               "tool_input": {"questions": [{"question": q}]},
+               "tool_response": [{"type": "text", "text": text}]}),
+    );
+    assert_eq!(r.lmc(&["status"])["phase"], "building");
+}
+
+/// The coordinator's tool calls `lmc next` and one started worker, for the Stop hook.
+fn started_one_worker(r: &Repo) -> String {
+    let next = json!({"type": "tool_use", "name": "Bash",
+                      "input": {"command": ".checkpoint/lmc next --stage build"}});
+    let agent = json!({"type": "tool_use", "name": "Agent",
+                       "input": {"subagent_type": "lmc-sdlc:worker"}});
+    transcript(r, &[next, agent])
+}
+
+/// I16-01, I16-02: the human asks to stop while a worker is at work. `lmc pause` is refused
+/// without a message from the human, and with one it writes the one pause row (`why: stop`).
+/// From then on no turn is held and no stop row is added: the worker's hand-back wakes the
+/// coordinator, and `lmc next` starts nothing and gives one line that is no second pause notice.
+#[test]
+fn a_pause_the_human_asked_for_is_one_row_and_holds_no_turn() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    lmc_call_from(&r, "s1");
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+    let t = started_one_worker(&r);
+
+    // The coordinator cannot pause on its own.
+    let p = r.lmc(&["pause"]);
+    assert_eq!(p["ok"], false, "{p}");
+    assert!(
+        p["reason"]
+            .as_str()
+            .unwrap()
+            .contains("only when the human asks"),
+        "{p}"
+    );
+    // An agent's notification is no message from the human.
+    r.hook(
+        "prompt",
+        json!({"session_id": "s1", "prompt": "<task-notification>\n<status>completed</status>"}),
+    );
+    assert_eq!(r.lmc(&["pause"])["ok"], false);
+
+    r.hook(
+        "prompt",
+        json!({"session_id": "s1", "prompt": "I need to stop for now, let's pause the build here."}),
+    );
+    let p = r.lmc(&["pause"]);
+    assert_eq!(p["ok"], true, "{p}");
+    assert_eq!(
+        action(&p, "wait_human")["message"],
+        "The build is paused, and `/lmc-sdlc:run` resumes it. An agent already at work may still finish; its \
+         result is recorded."
+    );
+    let stops = |r: &Repo| {
+        rows(&ledger(r), "stop")
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let s = stops(&r);
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert_eq!(s[0]["result"], "hold");
+    assert_eq!(s[0]["why"], "stop", "{s:?}");
+    assert_eq!(s[0]["tasks"], json!(["T1"]), "{s:?}");
+
+    // The pause turn ends with no block and no wait row.
+    let stop = || r.hook("stop", json!({"session_id": "s1", "transcript_path": t}));
+    assert_eq!(stop(), json!({}));
+    assert_eq!(stops(&r).len(), 1, "{:?}", stops(&r));
+
+    // The worker hands back: no block sends the coordinator on.
+    r.write("greet.sh", "echo hello\n");
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    let w = r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:worker", "last_assistant_message": "done\nTASK: T1"}),
+    );
+    assert_eq!(w, json!({}));
+    assert_eq!(stop(), json!({}), "a paused build holds no turn");
+    assert_eq!(
+        stop(),
+        json!({}),
+        "nor one that tries to end again with nothing new"
+    );
+    // `lmc next` while paused starts nothing and says the result is recorded.
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(kinds(&v), vec!["wait_human"], "{v}");
+    assert_eq!(
+        action(&v, "wait_human")["message"],
+        "The result of the agent that finished is recorded."
+    );
+    assert!(
+        v["paused"]
+            .as_str()
+            .unwrap()
+            .contains("do not say again that it is paused"),
+        "{v}"
+    );
+    assert_eq!(stop(), json!({}));
+    assert_eq!(stops(&r).len(), 1, "{:?}", stops(&r));
+    assert_eq!(r.lmc(&["status"])["actionable"], false);
+}
+
+/// I16-03: the human's message after a pause they asked for writes no `interrupt` row (the turn
+/// before ended by itself), and the `lmc next` after it ends the pause and goes on.
+#[test]
+fn the_resume_after_a_pause_writes_no_interrupt_row_and_goes_on() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    lmc_call_from(&r, "s1");
+    assert_eq!(
+        action(&r.lmc(&["next"]), "agent")["agent"],
+        "lmc-sdlc:worker"
+    );
+    r.hook(
+        "prompt",
+        json!({"session_id": "s1", "prompt": "stop for now"}),
+    );
+    assert_eq!(rows(&ledger(&r), "interrupt").len(), 1, "the stop request");
+    assert_eq!(r.lmc(&["pause"])["ok"], true);
+    r.write("greet.sh", "echo hello\n");
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:worker", "last_assistant_message": "done\nTASK: T1"}),
+    );
+
+    r.hook(
+        "prompt",
+        json!({"session_id": "s1", "prompt": "/lmc-sdlc:run"}),
+    );
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "interrupt").len(), 1, "{led:?}");
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:reviewer", "{v}");
+    assert!(v.get("paused").is_none(), "{v}");
+    // The pause is over: the Stop hook holds the loop again.
+    let h = r.hook("stop", json!({"session_id": "s1"}));
+    assert_eq!(h["decision"], "block", "{h}");
 }

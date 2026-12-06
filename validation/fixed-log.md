@@ -153,6 +153,11 @@
 - I15-05 | Replan rebuilt T3, which the change did not touch and whose check had passed; neither question says so
 - I15-07 | Pre-approval Bash block still does not say how to undo; the Edit undo was denied and left a second fail row
 - I15-01 (follow-up by the second session) | With two agents in the background, the Stop hook sent the coordinator to `lmc next` as soon as one had ended, which would start the other a second time | The hook counts the agents ended since the last `lmc next` (`State.ended_n`) against the lmc agents started since (the transcript): while fewer have ended, the turn ends to wait. Test: a_wait_goes_on_while_another_started_agent_is_at_work. No live run yet.
+- I16-01 | Pause announced three times; the Stop hook asked for a turn with no message, which Claude Code rejects
+- I16-02 | The pause turn wrote a why=wait row; the pause was recorded only 40 s later in a second stop row
+- I16-03 | Resume after a recorded pause wrote an `interrupt` row
+- I16-04 | Approval pop-up rewrote double quotes as single quotes, showing a syntax the plan does not use
+- I16-05 | run.md said every agent runs in the foreground; in the terminal all ran in the background
 
 # Deferred (needs the owner)
 - I8-02 (part: recording a background agent's report) | No longer deferred | L12 gave the live evidence; fixed as I12-01 in 8a40b61 (the SubagentStop hook reads the agent's SubagentHandback message from that agent's own transcript). No live run of the fix yet.

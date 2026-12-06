@@ -14,7 +14,7 @@ Run `.checkpoint/lmc next --stage build` with Bash `timeout` = 600000: before th
 
 | `kind` | Do |
 |---|---|
-| `agent` | Call `Agent` with `subagent_type` = `agent`, `description` and `prompt` verbatim, and `run_in_background` = `false`: every agent runs in the foreground. Agents listed together go in one message, so they run in parallel. A reply that says an agent was launched in the background is not its result: until the agent has ended, do not run `lmc next` (it would start the agent a second time). End your turn instead, and never sleep or poll for the agent: its hand-back or its notification wakes you. A `[Subagent hand-back]` message is that agent's result and its end. When every agent you started has handed back, run `lmc next`, and wait for no other notice; while one is still at work, end your turn again. Do not repeat or summarise a reply: a hook has already recorded the result. |
+| `agent` | Call `Agent` with `subagent_type` = `agent`, `description` and `prompt` verbatim, and `run_in_background` = `false`. Claude Code may still run it in the background: in the interactive terminal it runs every agent there. Agents listed together go in one message, so they run in parallel. A reply that says an agent was launched in the background is not its result: until the agent has ended, do not run `lmc next` (it would start the agent a second time). End your turn instead, and never sleep or poll for the agent: its hand-back or its notification wakes you. A `[Subagent hand-back]` message is that agent's result and its end. When every agent you started has handed back, run `lmc next`, and wait for no other notice; while one is still at work, end your turn again. Do not repeat or summarise a reply: a hook has already recorded the result. |
 | `skill` | Call `Skill` with `skill` and `args`. If the skill is missing, run `fallback`. |
 | `run` | Run `command` with Bash, exactly as given, with `timeout` = `timeout_ms`. A failing exit is data for the next `lmc next`, not a stop. |
 | `open` | Run `command`. If that fails, show `message`. |
@@ -29,7 +29,7 @@ When the human asks to change the plan during the build, at any point, run `.che
 
 Rules:
 - Never edit under `.checkpoint/`.
-- When the human asks in words to stop, say in one line that the build is paused and that `/lmc-sdlc:run` resumes it, then end your turn.
+- When the human asks in words to stop or pause for now, run `.checkpoint/lmc pause` alone, show its `message` in one line, then end your turn. It records the pause; `lmc next` then starts nothing until the human writes again, and a hand-back that wakes you is answered with the one line `lmc next` gives. Never run `lmc pause` unless the human asked: it refuses when the human has written nothing since the last `lmc next`.
 - Never answer a question for the human, and never pass `answers` to AskUserQuestion.
 - When a hook denies a command, do what its message says; never look for another way to the same effect.
 - Run `.checkpoint/lmc` bare: no `cd`, no `$(...)`, no redirect into a file.

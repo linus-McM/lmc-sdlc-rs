@@ -149,8 +149,10 @@ fn answer_text(a: &Value) -> String {
 }
 
 /// A `"<question>"="<answer>"` pair in the text form of the tool result, for a tagged question.
+/// It is read from the tag, which ends the question, so a double quote inside the question (an
+/// assumption such as `author:"jane austen"`) cannot break it. The first group is the tag.
 static PAIR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#""([^"]*\[lmc [a-z]+-\d+\][^"]*)"="([^"]*)""#).unwrap());
+    LazyLock::new(|| Regex::new(r#"(\[lmc [a-z]+-\d+\])"="([^"]*)""#).unwrap());
 
 /// Every string inside `v`, one per line, such as the text blocks of a tool result.
 fn strings(v: &Value, out: &mut String) {
