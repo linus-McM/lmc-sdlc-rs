@@ -36,7 +36,9 @@ pub fn ask(
             format!("{kind}-{}", st.decision_seq)
         }
     };
-    let question = format!("{prompt} [lmc {id}]");
+    // The tag is the one place lmc reads the answer from. Plan text in the question that
+    // imitates a tag (an assumption, a change) is defused, so it can never pair with an answer.
+    let question = format!("{} [lmc {id}]", prompt.replace("[lmc ", "[lmc: "));
     st.pending = Some(Pending {
         id,
         kind: kind.into(),
@@ -150,7 +152,8 @@ fn answer_text(a: &Value) -> String {
 
 /// A `"<question>"="<answer>"` pair in the text form of the tool result, for a tagged question.
 /// It is read from the tag, which ends the question, so a double quote inside the question (an
-/// assumption such as `author:"jane austen"`) cannot break it. The first group is the tag.
+/// assumption such as `author:"jane austen"`) cannot break it. The first group is the tag. `ask`
+/// defuses a tag inside the question's own text, so plan text cannot imitate a pair.
 static PAIR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(\[lmc [a-z]+-\d+\])"="([^"]*)""#).unwrap());
 
@@ -179,8 +182,15 @@ pub fn answers_of(ev: &Value) -> Vec<(String, String)> {
     }
     let mut text = String::new();
     strings(&ev["tool_response"], &mut text);
-    PAIR.captures_iter(&text)
+    let pairs: Vec<(String, String)> = PAIR
+        .captures_iter(&text)
         .map(|c| (c[1].to_string(), c[2].to_string()))
+        .collect();
+    // Two pairs for one tag that disagree are no answer: lmc cannot tell which the human gave.
+    pairs
+        .iter()
+        .filter(|(q, a)| pairs.iter().all(|(q2, a2)| q != q2 || a == a2))
+        .cloned()
         .collect()
 }
 

@@ -152,7 +152,7 @@ The plugin adds no project policy, isolation or Code Mode. Set up CHECKPOINT §5
 ## Develop
 
 ```sh
-(cd cli && cargo test)                     # 152 end-to-end tests; human answers replay the hook event
+(cd cli && cargo test)                     # 154 end-to-end tests; human answers replay the hook event
 (cd cli && cargo clippy --all-targets -- -D warnings)
 scripts/lmc --version                      # rebuilds scripts/lmc-bin if cli/ changed
 claude plugin validate lmc-sdlc
