@@ -3173,7 +3173,7 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan) -> String {
         );
         for a in plan.assumptions.iter().take(ASSUMPTIONS_SHOWN) {
             // No double quote in the question: the text form of an answer event pairs on them.
-            s += &format!("\n- {}", a.trim().replace('"', "'"));
+            s += &format!("\n- {}", plain(a, usize::MAX));
         }
         if plan.assumptions.len() > ASSUMPTIONS_SHOWN {
             s += &format!(

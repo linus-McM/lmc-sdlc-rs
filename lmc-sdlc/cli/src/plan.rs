@@ -601,10 +601,20 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
             let Some(Ok(rule)) = a.rule_text().map(Rule::parse) else {
                 continue;
             };
-            if rule.mode == "deny" && rule.stops("Bash", &segments) {
+            if !rule.stops("Bash", &segments) {
+                continue;
+            }
+            if rule.mode == "deny" {
                 e.push(format!(
                     "baseline: `{cmd}` performs `{}`, which its rule denies: lmc runs the baseline before the build, \
                      so name another command or leave `baseline` out",
+                    a.action
+                ));
+            } else {
+                // An `ask` rule hands the call to the human each time; lmc runs the baseline itself.
+                e.push(format!(
+                    "baseline: `{cmd}` performs `{}`, which its rule hands to the human: lmc runs the baseline \
+                     itself, with no question, so name another command or leave `baseline` out",
                     a.action
                 ));
             }

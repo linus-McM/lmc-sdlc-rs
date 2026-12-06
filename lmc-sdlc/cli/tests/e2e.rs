@@ -6252,6 +6252,16 @@ fn a_baseline_must_be_a_real_command_no_deny_rule_names() {
         let p = prompt(&v);
         assert!(p.contains(error), "{baseline}: {p}");
     }
+    // An `ask` rule hands its call to the human each time; lmc would run the baseline unasked.
+    let ask = json!([{"action": "migrate the database", "rule": "ask Bash(python3 -m app migrate:*)", "task": "T1"}]);
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({"baseline": {"check": "python3 -m app migrate --all"}, "irreversible": ask}));
+    let p = prompt(&r.lmc(&["next"]));
+    assert!(
+        p.contains("performs `migrate the database`, which its rule hands to the human"),
+        "{p}"
+    );
     // A real command passes validation.
     let r = Repo::new();
     r.lmc(&["init", "spec.md"]);
