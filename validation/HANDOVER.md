@@ -77,6 +77,26 @@ Iterations 12 and 13 ran in workflow run `wf_d808f387-d03` (finished), with the 
 closed). Args: `stamp: "v5"`, `order: [12, 13]`, `startLevel: 12`, `maxIter: 13`,
 `priorNestedUsd: 53.84`.
 
+**Update, 2026-12-06 14:00 AEDT.** The owner decided four deferred items, and they were applied in
+workflow run `wf_937b54e8-4a2` (four implementers in sequence, an independent review, a repair), in
+commits `76929b6` to `6508d4a` plus one follow-up by the second session:
+
+- I11-05: an Edit, MultiEdit, Write or NotebookEdit that the gate denies before approval leaves a
+  `pre-approval-edit` row (`denied: true`); a retry of the same denial writes no second row.
+- I2-03: each passing `signoff` row carries `evidence` (`git_user`, `os_user`, no e-mail); the first
+  sign-off question says that lmc cannot verify who typed the name.
+- I5-09 and I10-09: assumptions are no longer asked one by one. The approval question lists them
+  (the first 8, the rest in `plan.md`) and the `approve` row records their count. A real open point
+  with two or more options stays a question.
+- I7-04 and I8-06: optional plan field `baseline` (`{"check", "timeout"}`). lmc runs it after
+  approval and before the first worker, probes each final check for exit 126 or 127, and on a
+  failure asks Retry, Build anyway, Replan or Not yet. The review found two real faults (time limits
+  that did not hold and a rerun loop; "Build anyway" not carried to verify); both are fixed.
+
+143 tests pass. None of this has had a live run. Iterations 14 (`owner-decisions`) and 15
+(`terminal-build`) are the live runs for it; see the workflow script. Still deferred: I8-10 (by
+design) and I8-14 (measure only).
+
 **The loop is finished. No workflow is running. The plugin is not validated**: no run of the 13 was
 clean. Functional or major plugin issues per run, in the order run: 15, 16, 20, 17, 14, 6, 6 (L8),
 6 (L5), 4 (L9), 5 (L10), 3 (L11), 4 (L12), 2 (L13). Every run reached `done` with a correct deliverable. 135 issues are fixed and 8
