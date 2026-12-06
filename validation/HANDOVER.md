@@ -68,8 +68,8 @@ Resume works from that session only.
 | L10 | capstone | `v3-L10-...` | done, 7 fixed, 1 deferred | `c103385` |
 | (launcher) | hook review findings H-01 to H-03 | none | 3 fixed, no live run yet | `f132d13` |
 | L11 | launcher-and-regression | `v4-L11-...` | done, 3 minor functional issues; 5 fixed, 1 deferred | `78f1b12` |
-| L12 | capstone-repeat | `v5-L12-...` | done, 3 majors and 3 minor functional issues; 6 fixed | `7c4add1` |
-| L13 | launcher-and-regression-repeat | `v5-L13-...` | done, 1 major and 3 minor functional issues; 4 fixed | `4a20a7c` |
+| L12 | capstone-repeat | `v5-L12-...` | done, 3 majors, 1 minor functional issue and 2 UX points; 6 fixed | `7c4add1` |
+| L13 | launcher-and-regression-repeat | `v5-L13-...` | done, 1 major, 1 minor functional issue and 2 polish points; 4 fixed | `4a20a7c` |
 | (review) | Stop hook let a turn end after one block even when it had built since | none | tightened by hand, no live run yet | `4fd49ee` |
 
 Iterations 12 and 13 ran in workflow run `wf_d808f387-d03` (finished), with the script now in
@@ -79,8 +79,7 @@ closed). Args: `stamp: "v5"`, `order: [12, 13]`, `startLevel: 12`, `maxIter: 13`
 
 **The loop is finished. No workflow is running. The plugin is not validated**: no run of the 13 was
 clean. Functional or major plugin issues per run, in the order run: 15, 16, 20, 17, 14, 6, 6 (L8),
-6 (L5), 4 (L9), 5 (L10), 3 (L11), 4 (L12), 2 (L13; the recorder attributed 4 to the plugin, 2 of
-them functional). Every run reached `done` with a correct deliverable. 135 issues are fixed and 8
+6 (L5), 4 (L9), 5 (L10), 3 (L11), 4 (L12), 2 (L13). Every run reached `done` with a correct deliverable. 135 issues are fixed and 8
 entries are deferred (fixed-issue log). The last two commits have had no live run.
 
 What L12 and L13 found that the earlier runs could not, because they were the first to build in the
