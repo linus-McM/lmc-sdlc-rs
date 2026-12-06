@@ -152,9 +152,36 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
         return Ok(pass(rule));
     }
     Ok(match edit_refusal(ctx, &st, ti) {
-        Some(reason) => deny(&reason),
+        Some((reason, pre_approval)) => {
+            if let Some(file) = pre_approval {
+                note_denied_edit(ctx, &st, tool, &file);
+            }
+            deny(&reason)
+        }
         None => pass(rule),
     })
+}
+
+/// A code edit denied before approval is a `pre-approval-edit` failure in the ledger, as a shell
+/// command's write is. `denied` tells it from the Bash row: this call never ran, so there is
+/// nothing to take back. A retry of the same denied edit adds no second row.
+fn note_denied_edit(ctx: &Ctx, st: &State, tool: &str, file: &str) {
+    let again = ctx.ledger().last().is_some_and(|r| {
+        r["job"] == st.slug.as_str()
+            && r["gate"] == "pre-approval-edit"
+            && r["denied"] == true
+            && r["tool"] == tool
+            && r["detail"] == file
+    });
+    if !again {
+        ctx.record(
+            &st.slug,
+            "pre-approval-edit",
+            "fail",
+            file,
+            json!({"tool": tool, "phase": st.phase, "denied": true}),
+        );
+    }
 }
 
 /// The session a hook event names, when the event is the coordinator's own: an agent's call
@@ -269,28 +296,34 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
     0
 }
 
-/// Why Edit, Write or NotebookEdit may not write the file it names, if it may not.
-fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<String> {
+/// Why Edit, Write or NotebookEdit may not write the file it names, if it may not, and the
+/// project-relative file when the reason is a code edit before approval.
+fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<String>)> {
     let path = ti["file_path"].as_str().or(ti["notebook_path"].as_str())?;
     let r = rel(ctx, path)?;
     if r == GATE || r.starts_with(&format!("{GATE}/")) {
-        return Some(".checkpoint/ is gate-owned; only lmc writes there".into());
+        return Some((
+            ".checkpoint/ is gate-owned; only lmc writes there".into(),
+            None,
+        ));
     }
     let work = format!("{WORK}/{}/", st.slug);
     if PRE_APPROVAL.contains(&st.phase.as_str()) && !r.starts_with(&format!("{WORK}/")) {
-        return Some(format!(
+        let why = format!(
             "no code edits before the plan is approved (phase {}); write only under {work}",
             st.phase
-        ));
+        );
+        return Some((why, Some(r)));
     }
     if !PRE_APPROVAL.contains(&st.phase.as_str())
         && st.phase != "done"
         && (r == format!("{work}plan.json") || r == format!("{work}spec.md"))
     {
-        return Some(
+        return Some((
             "the plan is approved and pinned; ask the human to replan (`.checkpoint/lmc replan`)"
                 .into(),
-        );
+            None,
+        ));
     }
     None
 }

@@ -519,6 +519,81 @@ fn no_code_edits_before_approval() {
     assert_eq!(h, json!({}));
 }
 
+/// I11-05: an Edit, Write or NotebookEdit denied before approval leaves a `pre-approval-edit`
+/// row, marked `denied` so it reads apart from the Bash row. A retry of the same denial adds no
+/// row; other denies add none.
+#[test]
+fn a_code_edit_denied_before_approval_leaves_one_ledger_row() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let rows = || -> Vec<Value> {
+        ledger(&r)
+            .into_iter()
+            .filter(|l| l["gate"] == "pre-approval-edit")
+            .collect()
+    };
+    let edit = |tool: &str, key: &str, file: &str| {
+        let h = r.hook(
+            "pre-tool",
+            json!({"tool_name": tool, "tool_input": {key: r.path(file)}}),
+        );
+        assert_eq!(deny_of(&h), "deny", "{tool} {file}");
+    };
+    edit("Write", "file_path", "greet.sh");
+    let led = rows();
+    assert_eq!(led.len(), 1, "{led:?}");
+    assert_eq!(led[0]["result"], "fail");
+    assert_eq!(led[0]["detail"], "greet.sh");
+    assert_eq!(led[0]["tool"], "Write");
+    assert_eq!(led[0]["denied"], true);
+    assert_eq!(led[0]["phase"], "planning");
+    // The model retries the same edit: no second row.
+    edit("Write", "file_path", "greet.sh");
+    edit("Write", "file_path", "greet.sh");
+    assert_eq!(rows().len(), 1, "{:?}", rows());
+    // Another tool or another file is another row.
+    edit("Edit", "file_path", "greet.sh");
+    edit("Edit", "file_path", "src/main.sh");
+    edit("NotebookEdit", "notebook_path", "nb.ipynb");
+    let led = rows();
+    let got: Vec<(String, String)> = led
+        .iter()
+        .map(|l| {
+            (
+                l["tool"].as_str().unwrap().into(),
+                l["detail"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Write", "greet.sh"),
+            ("Edit", "greet.sh"),
+            ("Edit", "src/main.sh"),
+            ("NotebookEdit", "nb.ipynb"),
+        ]
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+    );
+    // The same denial again after another row is recorded again.
+    edit("Write", "file_path", "greet.sh");
+    assert_eq!(rows().len(), 5);
+    // A write under .checkpoint/ is denied with no row; one under lmc/ is allowed with none.
+    let n = ledger(&r).len();
+    edit("Write", "file_path", ".checkpoint/state.json");
+    let h = r.hook("pre-tool", json!({"tool_name": "Write", "tool_input": {"file_path": r.path("lmc/add-greeting/plan.json")}}));
+    assert_eq!(h, json!({}));
+    assert_eq!(ledger(&r).len(), n);
+    // After approval the pinned plan is denied with no row.
+    r.plan(json!({}));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    let n = ledger(&r).len();
+    edit("Edit", "file_path", "lmc/add-greeting/plan.json");
+    assert_eq!(ledger(&r).len(), n);
+    assert_eq!(r.lmc(&["status"])["phase"], "building");
+}
+
 #[test]
 fn checkpoint_is_write_protected_against_shell_and_interpreters() {
     let r = Repo::new();
