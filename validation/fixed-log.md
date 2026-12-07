@@ -177,6 +177,7 @@
 - I20-05 | The Blocked question put its ask last; it now begins "Replan or abandon?"
 - I20-06 | README said each hand-back goes on with its own task while run.md says to wait for every agent; README now says what Claude does and that an earlier `lmc next` is safe
 - I20-07 | The coordinator answered a question the human had cut off with Esc, inside a hand-back turn; run.md now says such a turn does the loop only
+- L21-01 | After "Not yet" at the Blocked question of a failed final check, continue asked the old question again without running the checks, so "fix it outside, then say continue" was a dead end (found by the short live run on the iteration 20 fixes); continue now runs verify again
 
 # Deferred (needs the owner)
 - I8-02 (part: recording a background agent's report) | No longer deferred | L12 gave the live evidence; fixed as I12-01 in 8a40b61 (the SubagentStop hook reads the agent's SubagentHandback message from that agent's own transcript). No live run of the fix yet.
