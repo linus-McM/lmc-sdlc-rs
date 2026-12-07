@@ -1,5 +1,5 @@
 opus:
-    @claude --model opus "/caveman"
+    @claude --model opus
 
 fable:
-    @claude --model fable "/caveman"
+    @claude --model fable
