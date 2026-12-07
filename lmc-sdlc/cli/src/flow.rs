@@ -346,34 +346,25 @@ fn open_action(ctx: &Ctx, st: &State) -> Value {
 /// The plan's open questions, at most `ASK_MAX` at a time. The action carries no `record`: the
 /// PostToolUse hook records each answer (`record_plan_answers`), so no model types one.
 fn ask_action(st: &State, open: &[Question]) -> Value {
+    let shown = asked(st, open);
     let qs: Vec<Value> = open
         .iter()
-        .take(ASK_MAX)
-        .map(|q| {
+        .zip(&shown)
+        .map(|(q, text)| {
             let options: Vec<Value> = q
                 .options
                 .iter()
                 .map(|o| json!({"label": o.label, "description": o.description}))
                 .collect();
-            json!({"header": q.header, "question": q.text, "multiSelect": false, "options": options})
+            json!({"header": q.header, "question": text, "multiSelect": false, "options": options})
         })
         .collect();
-    // The count runs within the current round: a change the human asked for starts a new one, so
-    // the questions it raises are "1 to 4 of 4", not "8 to 11 of 11". So does a planner revision
-    // for the answers: the points it raises are "1 of 1 after your answers", not "9 of 9" after
-    // "5 to 8 of 8".
-    let answered = answered_questions(st).saturating_sub(st.round_base);
-    let (first, last, total) = (answered + 1, answered + qs.len(), answered + open.len());
-    let mut range = if first == last {
-        format!("Question {first} of {total}")
+    let (first, total, after) = ask_count(st, open);
+    let last = (first + qs.len()).saturating_sub(1);
+    let range = if first == last {
+        format!("Question {first} of {total}{after}")
     } else {
-        format!("Questions {first} to {last} of {total}")
-    };
-    range += match st.round_after.as_deref() {
-        Some("answers") => " after your answers",
-        Some(_) => " after your change",
-        None if !changes(st).is_empty() => " after your change",
-        None => "",
+        format!("Questions {first} to {last} of {total}{after}")
     };
     json!({
         "kind": "ask",
@@ -381,6 +372,37 @@ fn ask_action(st: &State, open: &[Question]) -> Value {
         "remaining": open.len(),
         "questions": qs,
     })
+}
+
+/// Where the next pop-up is in the count of open points: the number of its first question, the
+/// total, and what the count comes after.
+///
+/// The count runs within the current round: a change the human asked for starts a new one, so
+/// the questions it raises are "1 to 4 of 4", not "8 to 11 of 11". So does a planner revision
+/// for the answers: the points it raises are "1 of 1 after your answers", not "9 of 9" after
+/// "5 to 8 of 8".
+fn ask_count(st: &State, open: &[Question]) -> (usize, usize, &'static str) {
+    let answered = answered_questions(st).saturating_sub(st.round_base);
+    let after = match st.round_after.as_deref() {
+        Some("answers") => " after your answers",
+        Some(_) => " after your change",
+        None if !changes(st).is_empty() => " after your change",
+        None => "",
+    };
+    (answered + 1, answered + open.len(), after)
+}
+
+/// The questions of the next pop-up, at most `ASK_MAX`, as the human reads them: each says where
+/// it is in the count ("Question 2 of 5: ..."). The count is in the question, not only in
+/// `intro`: a pop-up shows the question, and the line before it only when the coordinator prints
+/// it. An answer is matched by this text (`record_plan_answers`).
+fn asked(st: &State, open: &[Question]) -> Vec<String> {
+    let (first, total, after) = ask_count(st, open);
+    open.iter()
+        .take(ASK_MAX)
+        .enumerate()
+        .map(|(i, q)| format!("Question {} of {total}{after}: {}", first + i, q.text))
+        .collect()
 }
 
 /// How many plan questions the human has answered. Changes they asked for (`C<n>`) are answers
@@ -846,6 +868,7 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
     let took = std::mem::take(&mut st.ended);
     st.ended_n = 0;
     let prompted = std::mem::take(&mut st.prompted);
+    st.human_now = prompted && st.human_turn;
     let stored = st.stage.clone();
     match args {
         [] => {}
@@ -1307,14 +1330,15 @@ pub fn in_flight(ctx: &Ctx, st: &State) -> Vec<String> {
         .collect()
 }
 
-/// True when the session was cut off after row `since`: another Claude Code session took over
-/// (`session`), or the human wrote while an agent was at work and the turn before had not ended
-/// by itself (`interrupt`: Esc, or Claude Code killed and resumed). The hooks record both. An
-/// agent that ran before such a row is gone, whatever it had finished. A message typed while the
-/// session sat idle, waiting on agents in the background, writes no row: they go on.
+/// True when the agents were cut off after row `since`: another Claude Code session took over
+/// (`session`), or Claude Code was killed and resumed in the same session (`interrupt` with `why:
+/// restart`). The hooks record both. An agent that ran before such a row is gone, whatever it had
+/// finished. An `interrupt` row with `why: turn` (Esc, or a message while the turn ran) ends no
+/// agent in the background, and neither does a message typed while the session sat idle, which
+/// writes no row: `State::awaiting` covers both.
 fn cut_off(led: &[Value], since: Option<u64>) -> bool {
     led.iter().any(|r| {
-        (r["gate"] == "session" || r["gate"] == "interrupt")
+        (r["gate"] == "session" || (r["gate"] == "interrupt" && r["why"] != "turn"))
             && since.map_or(true, |a| r["seq"].as_u64().unwrap_or(0) > a)
     })
 }
@@ -1533,7 +1557,18 @@ fn final_json(ctx: &Ctx, st: &State, plan: &Plan, files: &[String]) -> Value {
 
 /// The prompt points at the task instead of carrying it: the coordinator reads this prompt and
 /// types it again for the Agent call, so every byte here costs its context twice.
-fn worker_action(led: &[Value], st: &State, plan: &Plan, id: &str, note: Option<&str>) -> Value {
+/// How a worker's prompt names a new attempt after a failed one (a return counts), and a new
+/// start after a worker that was cut off (no return counts, and nobody calls it a retry).
+const RETRY: &str = "This is a retry";
+const AGAIN: &str = "This task starts again, and no attempt has failed";
+
+fn worker_action(
+    led: &[Value],
+    st: &State,
+    plan: &Plan,
+    id: &str,
+    note: Option<(&str, &str)>,
+) -> Value {
     let t = plan.task(id).map(|t| t.title.clone()).unwrap_or_default();
     let mut p = format!(
         "Task {id} of feature `{}`: {t}.\nFirst run `{CLI} task show {id}`: it prints the task as JSON (requirements, files, \
@@ -1543,8 +1578,8 @@ fn worker_action(led: &[Value], st: &State, plan: &Plan, id: &str, note: Option<
          {WORKER_REPLY_MAX} characters.",
         st.slug
     );
-    if let Some(n) = note {
-        p += &format!("\n\nThis is a retry: {n}");
+    if let Some((lead, n)) = note {
+        p += &format!("\n\n{lead}: {n}");
     }
     let keep = work_in_files(led, plan, id);
     let ids: Vec<&str> = keep.iter().filter_map(|k| k["task"].as_str()).collect();
@@ -1669,6 +1704,162 @@ fn reviewer_action(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Res<Value> {
     Ok(agent("reviewer", &format!("review {id}"), p))
 }
 
+/// What became of an agent that `lmc next` sent and that has given no result.
+enum Agent {
+    /// Its process is gone (`cut_off`): it starts again.
+    Gone,
+    /// The human ran the build again after they were told that it had no result: it starts again.
+    Again,
+    /// It may still be at work in the background: it is left to its work.
+    AtWork,
+    /// It ended: an agent's hand-back began this turn, and no agent is left at work.
+    Ended,
+}
+
+/// What became of the agent of `id` (a task, or FINAL) that was sent after row `mark` and has
+/// given no result. `gate` is the row that says the agent is left at work: `task-wait` for a
+/// worker, `review-wait` for a reviewer.
+///
+/// The agent is gone for certain only when its process is (`cut_off`). When the human wrote and
+/// this is the first `lmc next` of their turn, no agent's end led here: after Esc, a question, a
+/// pause or `/lmc-sdlc:run`, the agent may still be at work in the background, and a second
+/// worker would write the same files. The agent is left to its work once (one `gate` row), and
+/// the human is told so when nothing else is left to do: their next `/lmc-sdlc:run` starts it
+/// again. A `lmc next` in a turn that an agent's hand-back began proves that the agent ended,
+/// unless the task waits already (`State::awaiting`): then another agent's hand-back led here.
+fn agent_state(
+    ctx: &Ctx,
+    st: &mut State,
+    led: &[Value],
+    id: &str,
+    mark: Option<u64>,
+    gate: &str,
+) -> Agent {
+    if cut_off(led, mark) {
+        return Agent::Gone;
+    }
+    let told = last(led, gate, id, mark).is_some();
+    if st.human_now && told {
+        return Agent::Again;
+    }
+    if st.human_now {
+        let who = if gate == "task-wait" {
+            "worker"
+        } else {
+            "reviewer"
+        };
+        let what = if gate == "task-wait" {
+            "the task is not started again"
+        } else {
+            "no second reviewer is sent"
+        };
+        ctx.record(
+            &st.slug,
+            gate,
+            "hold",
+            &format!(
+                "the human wrote and the {who} has not handed back; it may still be at work in the background, so {what}"
+            ),
+            json!({"task": id}),
+        );
+        return Agent::AtWork;
+    }
+    if st.awaiting.contains(id) {
+        return Agent::AtWork;
+    }
+    Agent::Ended
+}
+
+/// The reviewer of `id` (a task whose check passed, or FINAL), or `None` when the reviewer that
+/// `lmc next` sent before is left at work (`agent_state`): `left` then holds `id`.
+fn review_step(
+    ctx: &Ctx,
+    st: &mut State,
+    plan: &Plan,
+    led: &[Value],
+    id: &str,
+    left: &mut Vec<String>,
+) -> Res<Option<Value>> {
+    if st.review_sent.get(id).copied().unwrap_or(0) > 0 {
+        let mark = st.review_mark.get(id).copied();
+        if let Agent::AtWork = agent_state(ctx, st, led, id, mark, "review-wait") {
+            st.awaiting.insert(id.to_string());
+            left.push(id.to_string());
+            return Ok(None);
+        }
+    }
+    let a = review_or_pause(ctx, st, plan, id)?;
+    if a["kind"] == "agent" {
+        // The rows of this call come after the mark; an `interrupt` row is the prompt hook's,
+        // written before `lmc next` ran.
+        let seq = led.last().and_then(|r| r["seq"].as_u64()).unwrap_or(0);
+        st.review_mark.insert(id.to_string(), seq);
+    }
+    Ok(Some(a))
+}
+
+/// The agents left at work have no result yet, and nothing else is to do: the human is told.
+/// `reviews` are the ids of `left` whose reviewer is the agent at work.
+fn wait_verdict(st: &State, left: &[String], reviews: &[String]) -> Value {
+    let items: Vec<String> = left
+        .iter()
+        .map(|id| match (reviews.contains(id), id.as_str()) {
+            (true, "FINAL") => "the final review".to_string(),
+            (true, _) => format!("the review of {id}"),
+            (false, _) => id.clone(),
+        })
+        .collect();
+    let items: Vec<&str> = items.iter().map(String::as_str).collect();
+    let (has, it, starts) = if items.len() == 1 {
+        ("has", "it", "starts")
+    } else {
+        ("have", "they", "start")
+    };
+    let agent = if reviews.is_empty() {
+        "A worker"
+    } else if reviews.len() == left.len() {
+        "A reviewer"
+    } else {
+        "An agent"
+    };
+    let list = id_list(&items);
+    let mut head = list.chars();
+    let list = match head.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + head.as_str(),
+        None => list,
+    };
+    verdict(
+        st,
+        vec![wait_human(
+            format!(
+                "{list} {has} no result yet. {agent} started before your message may still be at work in the \
+                 background: when it hands back, the build goes on by itself. If no agent is running, run \
+                 `/lmc-sdlc:run` again: {it} {starts} again, and no return is counted."
+            ),
+            vec![next_cmd(st)],
+        )],
+    )
+}
+
+/// The verify step: `lmc verify`, or a wait while one still runs. A verify that outlives the
+/// session's time limit goes on in the background (`Ctx::verify_running`), and its end wakes the
+/// coordinator: a second one would run every check twice at once.
+fn verify_step(ctx: &Ctx, st: &State) -> Value {
+    match ctx.verify_running() {
+        Some(v) => verdict(st, vec![wait_human(verify_wait(&v), vec![next_cmd(st)])]),
+        None => verdict(st, vec![run(format!("{CLI} verify"), 600_000)]),
+    }
+}
+
+fn verify_wait(v: &Value) -> String {
+    format!(
+        "Verification is still running in the background: {} of {} done. When it ends, the build goes on by \
+         itself. Start nothing, and end your turn.",
+        v["done"].as_u64().unwrap_or(0),
+        n(v["total"].as_u64().unwrap_or(0) as usize, "check")
+    )
+}
+
 /// How often `lmc next` sends the reviewer of one task with no verdict in between.
 const REVIEW_TRIES: u32 = 2;
 
@@ -1725,7 +1916,7 @@ fn next_build(ctx: &Ctx, st: &mut State) -> Res<Value> {
             let why = verify_blocked(ctx, st, &plan);
             Ok(stop_ask(st, &why, false))
         }
-        "verifying" => Ok(verdict(st, vec![run(format!("{CLI} verify"), 600_000)])),
+        "verifying" => Ok(verify_step(ctx, st)),
         "final_review" => next_final(ctx, st, &plan),
         "signoff" => signoff_ask(ctx, st),
         _ => Ok(verdict(
@@ -1867,8 +2058,9 @@ fn signoff_ask(ctx: &Ctx, st: &mut State) -> Res<Value> {
                 )
             })
             .unwrap_or_default();
+        // A refused name is the news, so it leads; then the ask, as in every decision question.
         let question = format!(
-            "{refused}{needs} What is signed has not changed: {}, {} of {} passed, {}. The full brief is in {}. {HOW}",
+            "{refused}{HOW} {needs} What is signed has not changed: {}, {} of {} passed, {}. The full brief is in {}.",
             st.title,
             count(st, "passed").len(),
             n(st.tasks.len(), "task"),
@@ -1890,7 +2082,7 @@ fn signoff_ask(ctx: &Ctx, st: &mut State) -> Res<Value> {
         )?;
         // What the human answers comes first: a pop-up cuts the end of a long question. Fewer
         // findings are shown until it fits; the file has every one.
-        let ask = format!("{needs} {WHAT} {HOW}");
+        let ask = format!("{HOW} {needs} {WHAT}");
         let room = QUESTION_MAX - TAG_ROOM - ask.chars().count() - 1;
         let mut brief = String::new();
         for k in (0..=FINDINGS_SHOWN).rev() {
@@ -2249,9 +2441,9 @@ fn baseline_step(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Option<Value>> {
     let same = same_as_baseline(plan);
     // The choice comes first: a pop-up cuts the end of a long question.
     let mut ask = format!(
-        "No task has run yet: the build has not started, because the project failed when lmc ran the \
-         baseline{seen}. Fix the project and pick Retry: lmc runs the baseline again. If you have fixed it \
-         since, pick Retry now. Or pick Build anyway to accept the failure."
+        "Retry the baseline, or build anyway? The project failed when lmc ran the baseline{seen}, so no task \
+         has run and the build has not started. Fix the project and pick Retry: lmc runs the baseline again. \
+         If you have fixed it since, pick Retry now. Or pick Build anyway to accept the failure."
     );
     let mut anyway =
         "Accept the failure; the build starts, and the sign-off and the report say so".to_string();
@@ -2349,15 +2541,25 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
     }
     let led = ctx.ledger_of(&st.slug);
     let mut actions = vec![];
+    // Tasks left to an agent that may still be at work (`State::awaiting`): all of them, and
+    // those of them whose agent is a reviewer. `sent` are the tasks this call sends an agent for.
+    let (mut left, mut reviews, mut sent): (Vec<String>, Vec<String>, Vec<String>) =
+        Default::default();
     for id in count(st, "in_progress") {
         let s = st.tasks[&id].clone();
         let human = plan.task(&id).is_some_and(|t| t.by_human());
         let latest = last(&led, "task-check", &id, s.start);
         let chk = latest.filter(|r| r["result"] == "pass");
+        // A worker that was cut off did not fail: the task starts again and no return is
+        // counted. Only once for each cut: the `task-resume` row is the new mark.
+        let mark = last(&led, "task-resume", &id, s.start)
+            .and_then(|r| r["seq"].as_u64())
+            .or(s.start);
         if let Some(chk) = chk {
             match last(&led, "review", &id, chk["seq"].as_u64()) {
                 Some(rev) if rev["result"] == "pass" => {
                     st.review_sent.remove(&id);
+                    st.review_mark.remove(&id);
                     st.tasks.get_mut(&id).unwrap().status = "passed".into();
                     ctx.record(&st.slug, "task-done", "pass", "", json!({"task": id}));
                     record_irreversible(ctx, st, &led, &id, human, chk);
@@ -2365,6 +2567,7 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                 }
                 Some(rev) => {
                     st.review_sent.remove(&id);
+                    st.review_mark.remove(&id);
                     let detail = rev["detail"].as_str().unwrap_or("").to_string();
                     bounce(ctx, st, &id, &detail);
                     drop_patches(ctx, st, Some(&id));
@@ -2373,9 +2576,15 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                 // check: the worker was cut off between the two. The pass counts only for the
                 // files it saw, so the check runs again when they have changed since; otherwise
                 // the review goes on, and a row says why the task has no report.
+                //
+                // Unless the worker may still be at work (`agent_state`): a check that passed is
+                // not its end, and it may run the check again before it reports.
                 None if !human && last(&led, "task-report", &id, s.start).is_none() => {
                     let files = plan.task(&id).map(|t| t.files.clone()).unwrap_or_default();
-                    if chk["files_sha"].as_str() == Some(files_hash(ctx, &files).as_str()) {
+                    if let Agent::AtWork = agent_state(ctx, st, &led, &id, mark, "task-wait") {
+                        st.awaiting.insert(id.clone());
+                        left.push(id.clone());
+                    } else if chk["files_sha"].as_str() == Some(files_hash(ctx, &files).as_str()) {
                         ctx.record(
                             &st.slug,
                             "task-report",
@@ -2383,7 +2592,13 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                             NO_REPORT,
                             json!({"task": id, "by": "lmc"}),
                         );
-                        actions.push(review_or_pause(ctx, st, plan, &id)?);
+                        match review_step(ctx, st, plan, &led, &id, &mut left)? {
+                            Some(a) => {
+                                sent.push(id.clone());
+                                actions.push(a);
+                            }
+                            None => reviews.push(id.clone()),
+                        }
                     } else {
                         actions.push(run(
                             format!("{CLI} task check {id}"),
@@ -2391,7 +2606,13 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                         ));
                     }
                 }
-                None => actions.push(review_or_pause(ctx, st, plan, &id)?),
+                None => match review_step(ctx, st, plan, &led, &id, &mut left)? {
+                    Some(a) => {
+                        sent.push(id.clone());
+                        actions.push(a);
+                    }
+                    None => reviews.push(id.clone()),
+                },
             }
         } else if human {
             match latest {
@@ -2409,37 +2630,46 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                 )),
             }
         } else if s.dispatched {
-            // A worker that was cut off did not fail: the task starts again and no return is
-            // counted. Only once for each cut: the `task-resume` row is the new mark.
-            let mark = last(&led, "task-resume", &id, s.start)
-                .and_then(|r| r["seq"].as_u64())
-                .or(s.start);
-            if cut_off(&led, mark) {
-                ctx.record(
-                    &st.slug,
-                    "task-resume",
-                    "pass",
-                    "the worker was not started or was cut off before a passing check; the task starts again and no return is counted",
-                    json!({"task": id}),
-                );
-                actions.push(worker_action(
-                    &led,
-                    st,
-                    plan,
-                    &id,
-                    Some(
-                        "an earlier worker of this task was not started or was cut off before its check passed. The \
-                         task's files may hold its unfinished work: read them before you write",
-                    ),
-                ));
-            } else {
-                bounce(ctx, st, &id, "the worker ended without a passing check");
+            // The worker has no passing check: what became of it says `agent_state`.
+            match agent_state(ctx, st, &led, &id, mark, "task-wait") {
+                state @ (Agent::Gone | Agent::Again) => {
+                    ctx.record(
+                        &st.slug,
+                        "task-resume",
+                        "pass",
+                        if let Agent::Gone = state {
+                            "the worker was not started or was cut off before a passing check; the task starts again and no return is counted"
+                        } else {
+                            "the human ran the build again and the worker had given no result; the task starts again and no return is counted"
+                        },
+                        json!({"task": id}),
+                    );
+                    sent.push(id.clone());
+                    actions.push(worker_action(
+                        &led,
+                        st,
+                        plan,
+                        &id,
+                        Some((
+                            AGAIN,
+                            "an earlier worker of this task was not started or was cut off before its check passed. The \
+                             task's files may hold its unfinished work: read them before you write",
+                        )),
+                    ));
+                }
+                Agent::AtWork => {
+                    st.awaiting.insert(id.clone());
+                    left.push(id.clone());
+                }
+                Agent::Ended => bounce(ctx, st, &id, "the worker ended without a passing check"),
             }
         } else {
             st.tasks.get_mut(&id).unwrap().dispatched = true;
+            sent.push(id.clone());
             actions.push(worker_action(&led, st, plan, &id, None));
         }
     }
+    st.awaiting.retain(|id| left.contains(id));
     // The rows this call wrote count from here on: a task returned just now is a retry, and the
     // question about a stuck task quotes the review that made it stuck, not the one before.
     let led = ctx.ledger_of(&st.slug);
@@ -2453,26 +2683,39 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
         s.dispatched = true;
         // What the human decided when the task was stuck goes with the attempt.
         let note = match (retry, s.decision.is_some()) {
-            (true, false) => {
-                Some("the previous attempt failed; `last_failure` in the task JSON says why")
-            }
-            (true, true) => Some(
+            (true, false) => Some((
+                RETRY,
+                "the previous attempt failed; `last_failure` in the task JSON says why",
+            )),
+            (true, true) => Some((
+                RETRY,
                 "the previous attempt failed; `last_failure` in the task JSON says why, and `decision` is what the \
                  human decided about it: follow it",
-            ),
-            (false, true) => Some(
+            )),
+            (false, true) => Some((
+                RETRY,
                 "the task was stuck; `decision` in the task JSON is what the human decided: follow it",
-            ),
+            )),
             (false, false) => None,
         };
+        sent.push(id.clone());
         actions.push(worker_action(&led, st, plan, &id, note));
+    }
+    // While a task waits for an agent that may be at work, the agents do not hand back together:
+    // the hand-back of one wakes the coordinator while the others work on. An agent sent now
+    // waits the same way, so that hand-back does not send it a second time.
+    if !left.is_empty() {
+        st.awaiting.extend(sent);
     }
     write_diagram_quiet(ctx, st, plan);
     if !actions.is_empty() {
         return Ok(verdict(st, actions));
     }
+    if !left.is_empty() {
+        return Ok(wait_verdict(st, &left, &reviews));
+    }
     if st.tasks.values().all(|s| s.status == "passed") {
-        return Ok(verdict(st, vec![run(format!("{CLI} verify"), 600_000)]));
+        return Ok(verify_step(ctx, st));
     }
     // The human's own steps come when no agent has work left: they are asked once for every step
     // that is ready, not once per step while workers still run.
@@ -2614,9 +2857,16 @@ fn write_diagram_quiet(ctx: &Ctx, st: &State, plan: &Plan) {
 fn next_final(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
     let led = ctx.ledger_of(&st.slug);
     let Some(rev) = last(&led, "review", "FINAL", st.verify_seq) else {
-        let a = review_or_pause(ctx, st, plan, "FINAL")?;
-        return Ok(verdict(st, vec![a]));
+        let mut left = vec![];
+        let a = review_step(ctx, st, plan, &led, "FINAL", &mut left)?;
+        st.awaiting.retain(|id| left.contains(id));
+        return Ok(match a {
+            Some(a) => verdict(st, vec![a]),
+            None => wait_verdict(st, &left, &left),
+        });
     };
+    st.awaiting.remove("FINAL");
+    st.review_mark.remove("FINAL");
     st.review_sent.remove("FINAL");
     // The review is recorded: nothing reads its diff again.
     drop_patches(ctx, st, Some("FINAL"));
@@ -2961,12 +3211,20 @@ fn record_plan_answers(ctx: &Ctx, st: &mut State, ev: &Value) -> (bool, Option<S
         return (false, None);
     }
     let (mut changed, mut unread) = (false, vec![]);
-    for q in &open {
-        let given = decide::answer_to(ev, &q.text)
+    // The text the pop-up showed (`asked`), read before an answer moves the count on. The
+    // planner's own text counts too: a session that began before the count was in the question
+    // asked it that way.
+    let shown = asked(st, &open);
+    for (i, q) in open.iter().enumerate() {
+        let texts = [shown.get(i).map(String::as_str), Some(q.text.as_str())];
+        let given = texts
+            .iter()
+            .flatten()
+            .find_map(|t| decide::answer_to(ev, t))
             .map(|a| a.trim().to_string())
             .filter(|a| !a.is_empty());
         let Some(given) = given else {
-            if decide::asks(ev, &q.text) {
+            if texts.iter().flatten().any(|t| decide::asks(ev, t)) {
                 unread.push(q.id.clone());
             }
             continue;
@@ -3248,12 +3506,12 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
         let cmd = b.check.trim();
         s += &if cmd.chars().count() <= BASELINE_SHOWN_MAX && !cmd.contains('\n') {
             format!(
-                " Baseline: lmc runs `{}` before the first task; it must pass on the project as it is.",
+                " Baseline: lmc runs `{}` before the first task, on the project as it is; if it fails, lmc asks you before the build starts.",
                 cmd
             )
         } else {
             format!(
-                " Baseline: lmc runs the command in {md} before the first task; it must pass on the project as it is."
+                " Baseline: lmc runs the command in {md} before the first task, on the project as it is; if it fails, lmc asks you before the build starts."
             )
         };
     }
@@ -4052,11 +4310,16 @@ pub fn cmd_task(ctx: &Ctx, args: &[String]) -> Res<Value> {
             }
             let (code, out) = run_shell(&ctx.root, &t.check, t.timeout.unwrap_or(600));
             let result = if code == 0 { "pass" } else { "fail" };
+            // A check that prints nothing still leaves a row that says what was seen.
+            let mut seen = tail(&out, 20);
+            if seen.trim().is_empty() {
+                seen = format!("the check printed nothing (exit {code})");
+            }
             ctx.record(
                 &st.slug,
                 "task-check",
                 result,
-                &tail(&out, 20),
+                &seen,
                 json!({"task": id, "exit": code, "head": ctx.head(), "files_sha": files_hash(ctx, &t.files)}),
             );
             let mut v = json!({"ok": code == 0, "task": id, "exit": code, "tail": tail(&out, 40)});
@@ -4076,10 +4339,8 @@ pub fn cmd_task(ctx: &Ctx, args: &[String]) -> Res<Value> {
     }
 }
 
-pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
-    let mut st = ctx.state()?;
-    guard_tamper(ctx, &st)?;
-    let plan = load_plan(ctx, &st)?;
+/// `lmc verify` runs after the build, when every task has passed.
+fn verify_ready(st: &State) -> Res<()> {
     if st.phase != "building" && st.phase != "verifying" {
         return fail(format!(
             "verify runs after the build, not in phase {}",
@@ -4089,12 +4350,41 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     if st.tasks.values().any(|s| s.status != "passed") {
         return fail("every task must pass first: `lmc next`");
     }
-    st.phase = "verifying".into();
+    Ok(())
+}
+
+/// Removes the mark of the running verify when `cmd_verify` returns, however it returns.
+struct VerifyMark<'a>(&'a Ctx);
+
+impl Drop for VerifyMark<'_> {
+    fn drop(&mut self) {
+        self.0.verify_clear();
+    }
+}
+
+pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
+    let st = ctx.state()?;
+    guard_tamper(ctx, &st)?;
+    let plan = load_plan(ctx, &st)?;
+    verify_ready(&st)?;
+    // One verify at a time: the one that runs may be in the background, past the session's time
+    // limit for a command, and its end wakes the coordinator.
+    if let Some(v) = ctx.verify_running() {
+        return Ok(
+            json!({"ok": true, "running": true, "message": verify_wait(&v),
+            "after": format!("end your turn; when the verification ends, run `{}`", next_cmd(&st))}),
+        );
+    }
+    let started = now();
+    let total = plan.tasks.len() + plan.checks.len();
+    ctx.verify_mark(&started, 0, total);
+    let _mark = VerifyMark(ctx);
     let mut results = vec![];
     let mut reopened = vec![];
     for t in &plan.tasks {
         let (code, out) = run_shell(&ctx.root, &t.check, t.timeout.unwrap_or(600));
         results.push(json!({"check": t.id, "exit": code}));
+        ctx.verify_mark(&started, results.len(), total);
         if code != 0 {
             reopened.push(t.id.clone());
             ctx.record(
@@ -4113,6 +4403,7 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
         let fid = format!("F{}", i + 1);
         let (code, out) = run_shell(&ctx.root, c, 1800);
         results.push(json!({"check": fid, "exit": code}));
+        ctx.verify_mark(&started, results.len(), total);
         if code != 0 {
             // The end of the output only: the coordinator acts on none of it, and the ledger row
             // below keeps more for the question the human is asked.
@@ -4125,6 +4416,16 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
                 json!({"check": c, "id": fid}),
             );
         }
+    }
+    // The checks may have run for minutes, and in the background: the hooks and `lmc next` wrote
+    // the state meanwhile. It is read again, so nothing they wrote is undone. A build that the
+    // human changed in that time (a replan) is not verified by checks of the plan before.
+    let mut st = ctx.state()?;
+    if verify_ready(&st).is_err() {
+        return fail_with(
+            "the build changed while the verification ran, so its result does not count",
+            json!({"after": format!("run `{}`", next_cmd(&st))}),
+        );
     }
     for id in &reopened {
         st.tasks.insert(

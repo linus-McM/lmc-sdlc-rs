@@ -270,6 +270,30 @@ pub struct State {
     /// then cuts nothing off. SessionStart clears it when Claude Code starts or resumes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub idle: bool,
+    /// Claude Code started or resumed (SessionStart) and the human has not written since. The
+    /// agents of the process before are gone, so the `interrupt` row of their next message says
+    /// `why: restart`, and a task in progress starts again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restarted: bool,
+    /// The turn that runs now began with a message from the human, not with an agent's
+    /// hand-back or notification. A `lmc next` in such a turn does not prove that a worker ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub human_turn: bool,
+    /// Tasks in progress (and `FINAL`) whose agent `lmc next` left at work: it did not start the
+    /// worker or send the reviewer again when the human wrote, because that agent may still be at
+    /// work in the background (Esc and a message end no agent there). An agent sent while another
+    /// task waits that way is here too: a hand-back that wakes the coordinator is then no proof
+    /// that every agent ended. The agent's hand-back goes on with the task; the human's next
+    /// `/lmc-sdlc:run` starts it again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub awaiting: BTreeSet<String>,
+    /// The last ledger row when `lmc next` last sent the reviewer of a task (or of FINAL): a
+    /// restart of Claude Code after that row cut the reviewer off.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub review_mark: BTreeMap<String, u64>,
+    /// This `lmc next` is the first since the human wrote, in the turn their message began.
+    #[serde(skip)]
+    pub human_now: bool,
     /// The open, unanswered decision while `lmc next` runs: if the state machine asks the same
     /// kind again, it keeps this id, so a repeated `lmc next` re-issues the same question.
     #[serde(skip)]
@@ -369,6 +393,40 @@ impl Ctx {
             self.reseal();
         }
         Ok(())
+    }
+
+    /// Where a running `lmc verify` says that it runs: `{pid, started, done, total}`.
+    fn verify_path(&self) -> PathBuf {
+        self.gate.join("verify.run")
+    }
+
+    /// The `lmc verify` that runs now, if one does. Claude Code moves a command that outlives its
+    /// time limit to the background, where it goes on: a second verify would run every check
+    /// twice at once. A mark whose process is gone counts for nothing.
+    pub fn verify_running(&self) -> Option<Value> {
+        let text = fs::read_to_string(self.verify_path()).ok()?;
+        let v: Value = serde_json::from_str(&text).ok()?;
+        let pid = v["pid"].as_u64()?;
+        // The process must be an lmc: another program may have the number of one that died.
+        let out = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .contains("lmc")
+            .then_some(v)
+    }
+
+    /// This process runs verify, and `done` of its `total` checks have ended.
+    pub fn verify_mark(&self, started: &str, done: usize, total: usize) {
+        let _ = fs::create_dir_all(&self.gate);
+        let body =
+            json!({"pid": std::process::id(), "started": started, "done": done, "total": total});
+        let _ = fs::write(self.verify_path(), body.to_string() + "\n");
+    }
+
+    pub fn verify_clear(&self) {
+        let _ = fs::remove_file(self.verify_path());
     }
 
     pub fn work(&self, st: &State) -> PathBuf {
