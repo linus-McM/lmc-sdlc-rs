@@ -1313,6 +1313,23 @@ pub fn actionable(ctx: &Ctx, st: &State) -> bool {
     }
 }
 
+/// The ids of the plan's open points the human was asked and has not answered. They are a
+/// question that is open, as a decision is (`State::pending`): the hooks name them when the
+/// human's message or another session cuts the turn that asked them.
+pub fn open_points(ctx: &Ctx, st: &State) -> Vec<String> {
+    if st.phase != "questions" {
+        return vec![];
+    }
+    let Ok(plan) = load_plan(ctx, st) else {
+        return vec![];
+    };
+    let (errors, open, _) = plan::triage(&plan, &st.answers);
+    if !errors.is_empty() {
+        return vec![];
+    }
+    open.into_iter().map(|q| q.id).collect()
+}
+
 /// The tasks an agent is at work on: in progress, and not a step the human does.
 pub fn in_flight(ctx: &Ctx, st: &State) -> Vec<String> {
     if st.phase != "building" {
@@ -1854,7 +1871,7 @@ fn verify_step(ctx: &Ctx, st: &State) -> Value {
 fn verify_wait(v: &Value) -> String {
     format!(
         "Verification is still running in the background: {} of {} done. When it ends, the build goes on by \
-         itself. Start nothing, and end your turn.",
+         itself.",
         v["done"].as_u64().unwrap_or(0),
         n(v["total"].as_u64().unwrap_or(0) as usize, "check")
     )
@@ -1901,7 +1918,7 @@ fn next_build(ctx: &Ctx, st: &mut State) -> Res<Value> {
         } else {
             "Restore it by hand, or replan."
         };
-        return Ok(stop_ask(st, &format!("{r}. {what}"), restore));
+        return Ok(stop_ask(st, &format!("{r}. {what}"), "", restore));
     }
     clear_alarm(
         ctx,
@@ -1913,8 +1930,18 @@ fn next_build(ctx: &Ctx, st: &mut State) -> Res<Value> {
     match st.phase.as_str() {
         "building" => next_building(ctx, st, &plan),
         "verifying" if st.verify_escalated => {
-            let why = verify_blocked(ctx, st, &plan);
-            Ok(stop_ask(st, &why, false))
+            // What the failing checks printed is in the question itself: the end of each output,
+            // fewer lines of it when the question would not fit the pop-up.
+            let mut asked = (String::new(), String::new());
+            for tail in (0..=6).rev() {
+                asked = verify_blocked(ctx, st, &plan, tail);
+                if stop_question(&asked.0, &asked.1, false).chars().count()
+                    <= QUESTION_MAX - TAG_ROOM
+                {
+                    break;
+                }
+            }
+            Ok(stop_ask(st, &asked.0, &asked.1, false))
         }
         "verifying" => Ok(verify_step(ctx, st)),
         "final_review" => next_final(ctx, st, &plan),
@@ -2494,34 +2521,52 @@ fn same_as_baseline(plan: &Plan) -> Vec<String> {
         .collect()
 }
 
-/// The final checks that failed in the latest `lmc verify`: its rows follow one another.
-fn last_verify_failures(led: &[Value]) -> Vec<String> {
+/// The rows of the final checks that failed in the latest `lmc verify`, in the order they ran:
+/// its rows follow one another.
+fn last_verify_failures(led: &[Value]) -> Vec<&Value> {
     let Some(end) = led.iter().rposition(|r| r["gate"] == "verify") else {
         return vec![];
     };
-    led[..=end]
+    let mut rows: Vec<&Value> = led[..=end]
         .iter()
         .rev()
         .take_while(|r| r["gate"] == "verify")
-        .filter_map(|r| r["id"].as_str().map(String::from))
-        .collect()
+        .filter(|r| r["result"] == "fail" && r["id"].is_string())
+        .collect();
+    rows.reverse();
+    rows
 }
 
-/// Why verify is blocked, for the Blocked question. A failing final check that runs the baseline
-/// the human accepted with Build anyway is named: that acceptance held for the build only.
-fn verify_blocked(ctx: &Ctx, st: &State, plan: &Plan) -> String {
-    let mut why = "A final check fails while every task check passes. Fix the plan's final checks (replan) or the environment.".to_string();
+/// Why verify is blocked, for the Blocked question, and what each failing check printed (at most
+/// `tail` lines of each). The failing checks are named: the human decides on them, and the
+/// session may have printed nothing about them. A failing final check that runs the baseline the
+/// human accepted with Build anyway is named too: that acceptance held for the build only.
+fn verify_blocked(ctx: &Ctx, st: &State, plan: &Plan, tail: usize) -> (String, String) {
+    let led = ctx.ledger_of(&st.slug);
+    let rows = last_verify_failures(&led);
+    let failed: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+    let mut why = match failed.len() {
+        0 => "A final check fails while every task check passes.".to_string(),
+        1 => format!(
+            "Final check {} fails while every task check passes.",
+            failed[0]
+        ),
+        _ => format!(
+            "Final checks {} fail while every task check passes.",
+            id_list(&failed)
+        ),
+    };
+    why += " Fix the plan's final checks (replan) or the environment.";
     if st
         .baseline_run
         .as_ref()
         .is_some_and(|b| b.result == "accepted")
     {
-        let failed = last_verify_failures(&ctx.ledger_of(&st.slug));
         let all = same_as_baseline(plan);
         let same: Vec<&str> = all
             .iter()
-            .filter(|f| failed.contains(f))
             .map(|f| f.as_str())
+            .filter(|f| failed.contains(f))
             .collect();
         if let (false, Some(b)) = (same.is_empty(), &plan.baseline) {
             why += &format!(
@@ -2532,7 +2577,25 @@ fn verify_blocked(ctx: &Ctx, st: &State, plan: &Plan) -> String {
             );
         }
     }
-    why
+    let mut printed = vec![];
+    for r in &rows {
+        let id = r["id"].as_str().unwrap_or("?");
+        let cmd = plain(r["check"].as_str().unwrap_or(""), 100);
+        let out: Vec<String> = r["detail"]
+            .as_str()
+            .unwrap_or("")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| format!("  {}", plain(l, 200)))
+            .collect();
+        if out.is_empty() || tail == 0 {
+            printed.push(format!("- {id} `{cmd}`."));
+        } else {
+            printed.push(format!("- {id} `{cmd}` printed:"));
+            printed.extend(out[out.len().saturating_sub(tail)..].iter().cloned());
+        }
+    }
+    (why, printed.join("\n"))
 }
 
 fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
@@ -2919,6 +2982,7 @@ fn next_final(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                 "The final review failed without naming a task to reopen: {}",
                 why_text(&detail)
             ),
+            "",
             false,
         ));
     }
@@ -3650,15 +3714,31 @@ fn clear_alarm(ctx: &Ctx, st: &mut State, gate: &str, how: &str) {
     }
 }
 
+/// The text of the Blocked question. The choice comes first: a pop-up cuts the end of a long
+/// question. The reason follows in the question itself: the human must see it, whatever the
+/// session printed first. `printed` is what a failing command printed, on lines of its own.
+fn stop_question(why: &str, printed: &str, restore: bool) -> String {
+    let lead = if restore {
+        "Restore the approved plan, replan or abandon?"
+    } else {
+        "Replan or abandon?"
+    };
+    let mut reason = sentences(why, 1400);
+    if !reason.ends_with(['.', '…', '!', '?']) {
+        reason.push('.');
+    }
+    let mut question = format!("{lead} The build cannot continue as approved. {reason}");
+    if !printed.is_empty() {
+        question.push('\n');
+        question += printed;
+    }
+    question
+}
+
 /// A blocking problem: the human picks replan or abandon, or restores the approved plan when
 /// `restore` is set.
-fn stop_ask(st: &mut State, why: &str, restore: bool) -> Value {
-    // The reason is in the question: the human must see it, whatever the session printed first.
-    let mut question = sentences(why, 1400);
-    if !question.ends_with(['.', '…', '!', '?']) {
-        question.push('.');
-    }
-    question += " The build cannot continue as approved. What now?";
+fn stop_ask(st: &mut State, why: &str, printed: &str, restore: bool) -> Value {
+    let question = stop_question(why, printed, restore);
     let mut options = vec![];
     if restore {
         options.push((

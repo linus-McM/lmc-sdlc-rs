@@ -7335,6 +7335,9 @@ fn a_verify_that_still_runs_is_not_started_twice() {
         "{m}"
     );
     assert!(m.contains(" of 2 checks done"), "{m}");
+    // I20-04: the message is shown to the human as it is, so it holds no order for Claude.
+    assert!(m.ends_with("the build goes on by itself."), "{m}");
+    assert!(!m.contains("end your turn"), "{m}");
     let again = r.lmc(&["verify"]);
     assert_eq!(again["running"], true, "{again}");
     let h = r.hook(
@@ -7413,4 +7416,159 @@ fn each_open_point_says_where_it_is_in_the_count() {
     r.to_ready();
     r.answer_q("Which shell?", "sh");
     assert_eq!(rows(&ledger(&r), "human").len(), 1);
+}
+
+/// A build with one task passed and reviewed, so that `lmc verify` is next.
+fn built_to_verify(r: &Repo, checks: Value) {
+    r.approved(json!({"tasks": one_task(), "checks": checks}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+}
+
+/// I20-01: a check's output is kept in the order the command wrote it, whichever stream each
+/// line went to. A check that writes its test log to stderr and then prints its reason to stdout
+/// (a buffered stdout is written at exit) has the reason at the end of the `verify` row.
+#[test]
+fn a_failed_final_check_keeps_the_reason_it_printed_last_on_stdout() {
+    let r = Repo::new();
+    built_to_verify(
+        &r,
+        json!(["seq 1 30 >&2; echo 'violations: mock in tests/test_a.py'; false"]),
+    );
+    let v = r.lmc(&["verify"]);
+    assert_eq!(v["ok"], false, "{v}");
+    let tail = v["final_failures"][0]["tail"].as_str().unwrap();
+    assert!(
+        tail.ends_with("30\nviolations: mock in tests/test_a.py"),
+        "{tail}"
+    );
+    let led = ledger(&r);
+    let row = rows(&led, "verify")[0];
+    assert_eq!(row["id"], "F1", "{row}");
+    let detail = row["detail"].as_str().unwrap();
+    assert!(
+        detail.ends_with("violations: mock in tests/test_a.py"),
+        "{detail}"
+    );
+    // A line written to stdout before the stderr lines stays before them.
+    let r = Repo::new();
+    built_to_verify(&r, json!(["echo first; seq 1 3 >&2; echo last; false"]));
+    let v = r.lmc(&["verify"]);
+    assert_eq!(
+        v["final_failures"][0]["tail"], "first\n1\n2\n3\nlast",
+        "{v}"
+    );
+}
+
+/// I20-01 and I20-05: the Blocked question after a failed final check begins with what the human
+/// answers, names each failing check and shows the end of what it printed. It fits the pop-up.
+#[test]
+fn the_blocked_question_names_the_failing_check_and_what_it_printed() {
+    let r = Repo::new();
+    built_to_verify(
+        &r,
+        json!([
+            "sh greet.sh",
+            "seq 1 30 >&2; echo 'violations: mock in tests/test_a.py'; false"
+        ]),
+    );
+    r.lmc(&["verify"]);
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["ask"], "{v}");
+    let q = question(&v);
+    assert!(
+        q.starts_with(
+            "Replan or abandon? The build cannot continue as approved. Final check F2 fails \
+             while every task check passes."
+        ),
+        "{q}"
+    );
+    assert!(q.contains("\n- F2 `seq 1 30 >&2; echo"), "{q}");
+    assert!(
+        q.contains("printed:\n") && q.contains("\n  violations: mock in tests/test_a.py"),
+        "{q}"
+    );
+    assert!(!q.contains("What now?"), "{q}");
+    assert!(q.chars().count() <= 1900, "{}", q.chars().count());
+    // The same question, with the same id, until the human answers.
+    assert_eq!(question(&r.lmc(&["next"])), q);
+    r.answer(&v, "Replan");
+    assert_eq!(rows(&ledger(&r), "replan").len(), 1);
+
+    // Two failing checks are both named, and long output is cut to fit the pop-up.
+    let r = Repo::new();
+    let long = "x".repeat(190);
+    built_to_verify(
+        &r,
+        json!([
+            format!("for i in 1 2 3 4 5 6 7 8; do echo {long}; done; false"),
+            "echo second; false"
+        ]),
+    );
+    r.lmc(&["verify"]);
+    let q = question(&r.lmc(&["next"]));
+    assert!(
+        q.contains("Final checks F1 and F2 fail while every task check passes."),
+        "{q}"
+    );
+    assert!(q.contains("\n  second"), "{q}");
+    assert!(q.chars().count() <= 1900, "{}", q.chars().count());
+}
+
+/// I20-03: open points the human was asked and has not answered are a question that is open. A
+/// message that cuts the turn that asked them writes an `interrupt` row that lists them, with
+/// `why: restart` after a kill and resume. Once they are answered, a message writes none.
+#[test]
+fn a_message_with_open_points_unanswered_is_an_interrupt() {
+    let plan = json!({
+        "questions": [{"id": "Q1", "header": "Shell", "text": "Which shell?", "options": ["sh", "bash"]},
+                      {"id": "Q2", "header": "Word", "text": "Which word?", "options": ["hello", "hi"]}]
+    });
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(plan);
+    let v = r.to_ready();
+    assert_eq!(r.lmc(&["status"])["phase"], "questions");
+    lmc_call_from(&r, "s1");
+    r.hook(
+        "session-start",
+        json!({"session_id": "s1", "source": "resume"}),
+    );
+    say(&r, "/lmc-sdlc:plan");
+    let led = ledger(&r);
+    let cut = rows(&led, "interrupt");
+    assert_eq!(cut.len(), 1, "{led:?}");
+    assert_eq!(cut[0]["why"], "restart", "{cut:?}");
+    assert_eq!(cut[0]["points"], json!(["Q1", "Q2"]), "{cut:?}");
+    assert!(cut[0].get("open").is_none(), "{cut:?}");
+    assert_eq!(
+        cut[0]["detail"],
+        "the human sent a message with open points Q1, Q2 of the plan unanswered"
+    );
+    // The questions are asked again as they were.
+    let again = r.lmc(&["next", "--stage", "plan"]);
+    assert_eq!(
+        action(&again, "ask")["questions"],
+        action(&v, "ask")["questions"]
+    );
+    // One answered: the row of a later cut names only the other.
+    r.answer_q("Which shell?", "sh");
+    say(&r, "wait");
+    let led = ledger(&r);
+    let cut = rows(&led, "interrupt");
+    assert_eq!(cut.len(), 2, "{led:?}");
+    assert_eq!(cut[1]["why"], "turn", "{cut:?}");
+    assert_eq!(cut[1]["points"], json!(["Q2"]), "{cut:?}");
+    assert!(cut[1]["detail"]
+        .as_str()
+        .unwrap()
+        .ends_with("open point Q2 of the plan unanswered"));
+    // All answered: nothing is open, so a message cuts nothing off.
+    r.answer_q("Which word?", "hi");
+    say(&r, "go on");
+    assert_eq!(rows(&ledger(&r), "interrupt").len(), 2);
 }

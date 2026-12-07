@@ -859,6 +859,11 @@ fn kill_group(_pgid: u32) {}
 
 /// Run a shell command in the project root with a timeout; returns (exit code, combined output).
 ///
+/// The output is what a terminal would show: stdout and stderr in one stream, in the order the
+/// command wrote them (`exec 2>&1` before the command). A check that prints its reason to stdout
+/// and a test runner that writes to stderr both end up where they were written, so the end of
+/// the output is the end of the run, not the end of stderr.
+///
 /// The shell runs in a process group of its own. On timeout the whole group is killed, not only
 /// `sh`: a command such as `sleep 1; sleep 20` would otherwise keep the output open, and lmc would
 /// wait for it past the limit. Output that is still open once the limit is past is not waited for.
@@ -868,7 +873,7 @@ pub fn run_shell(root: &Path, command: &str, timeout_s: u64) -> (i32, String) {
     use std::time::{Duration, Instant};
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
-        .arg(command)
+        .arg(format!("exec 2>&1\n{command}"))
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

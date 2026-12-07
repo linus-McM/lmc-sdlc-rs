@@ -33,5 +33,6 @@ Rules:
 - Never edit under `.checkpoint/`.
 - When the human asks in words to stop or pause for now, run `.checkpoint/lmc pause` alone, show its `message` in one line, then end your turn. It records the pause; `lmc next` then starts nothing until the human writes again, and a hand-back that wakes you is answered with the one line `lmc next` gives. Never run `lmc pause` unless the human asked: it refuses when the human has written nothing since the last `lmc next`.
 - Never answer a question for the human, and never pass `answers` to AskUserQuestion.
+- A turn that an agent's hand-back or a notification began does the loop and nothing else. A message of the human that they cut off with Esc, or that their `/lmc-sdlc:run` followed, is withdrawn: never go back to answer it in a later turn.
 - When a hook denies a command, do what its message says; never look for another way to the same effect.
 - Run `.checkpoint/lmc` bare: no `cd`, no `$(...)`, no redirect into a file.

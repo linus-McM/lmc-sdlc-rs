@@ -204,8 +204,9 @@ fn open_question(st: &State, led: &[Value]) -> Option<String> {
         .map(|p| p.id.clone())
 }
 
-/// What a session left unfinished, in words: the tasks its agents worked on and its open question.
-fn unfinished(tasks: &[String], open: &Option<String>) -> Vec<String> {
+/// What a session left unfinished, in words: the tasks its agents worked on, its open question,
+/// and the open points of the plan it had asked (`points`).
+fn unfinished(tasks: &[String], open: &Option<String>, points: &[String]) -> Vec<String> {
     let mut what = vec![];
     if !tasks.is_empty() {
         what.push(format!("{} in progress", tasks.join(", ")));
@@ -213,7 +214,20 @@ fn unfinished(tasks: &[String], open: &Option<String>) -> Vec<String> {
     if let Some(id) = open {
         what.push(format!("the question [lmc {id}] open"));
     }
+    match points {
+        [] => {}
+        [one] => what.push(format!("open point {one} of the plan unanswered")),
+        many => what.push(format!(
+            "open points {} of the plan unanswered",
+            many.join(", ")
+        )),
+    }
     what
+}
+
+/// `points` as a ledger field: left out when there are none.
+fn points_field(points: Vec<String>) -> Option<Vec<String>> {
+    Some(points).filter(|p| !p.is_empty())
 }
 
 /// A Bash call of `lmc next` by the coordinator of another Claude Code session than the one
@@ -240,7 +254,8 @@ fn note_session(ctx: &Ctx, ev: &Value, root: &str) {
     }
     let tasks = crate::flow::in_flight(ctx, &st);
     let open = open_question(&st, &ctx.ledger_of(&st.slug));
-    let what = unfinished(&tasks, &open);
+    let points = crate::flow::open_points(ctx, &st);
+    let what = unfinished(&tasks, &open, &points);
     let detail = if what.is_empty() {
         "another Claude Code session runs lmc".to_string()
     } else {
@@ -255,7 +270,8 @@ fn note_session(ctx: &Ctx, ev: &Value, root: &str) {
         "session",
         "pass",
         &detail,
-        json!({"session": sid, "before": before, "tasks": tasks, "open": open}),
+        json!({"session": sid, "before": before, "tasks": tasks, "open": open,
+               "points": points_field(points)}),
     );
 }
 
@@ -303,7 +319,8 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
     }
     let tasks = crate::flow::in_flight(ctx, &st);
     let open = open_question(&st, &ctx.ledger_of(&st.slug));
-    let what = unfinished(&tasks, &open);
+    let points = crate::flow::open_points(ctx, &st);
+    let what = unfinished(&tasks, &open, &points);
     if !what.is_empty() {
         let tasks = Some(tasks).filter(|t| !t.is_empty());
         ctx.record(
@@ -311,7 +328,7 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
             "interrupt",
             "pass",
             &format!("the human sent a message with {}", what.join(" and ")),
-            json!({"session": sid, "tasks": tasks, "open": open,
+            json!({"session": sid, "tasks": tasks, "open": open, "points": points_field(points),
                    "why": if restarted { "restart" } else { "turn" }}),
         );
     }

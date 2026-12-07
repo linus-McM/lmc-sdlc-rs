@@ -170,6 +170,13 @@
 - I19-01 | commands/run.md kept the coordinator from running `lmc next` in a turn the human began while agents were at work, so the `task-wait` path never ran live (with it: a reviewer at work, and a worker between its passing check and its report, are left at work too; agents that hand back one by one after a wait are not sent twice)
 - I19-02 | `lmc verify` outlived its 600 s limit and went on in the background; `lmc next` then asked for a second verify and the ledger recorded a stop nobody asked for
 - I19-03 | The open-points count was only in `intro`, which the coordinator may not print; each question now says where it is in the count
+- I20-01 | A failed `verify` row lost the reason a check printed to stdout (stderr was appended after stdout and only the tail kept), and the Blocked question did not name the failing check; output is now kept in the order written, and the question names each failing check and shows the end of what it printed
+- I20-02 | The planner wrote a final check wider than the rule it tests (it banned `mock` in every test file; the spec banned it in one kind of test), which failed verify after every task had passed; planner.md now says a global rule's test checks the rule exactly in the scope the spec states
+- I20-03 | A restart with the open-points question open wrote no `interrupt` row; unanswered open points now count as an open question, and the `interrupt` and `session` rows list them (`points`)
+- I20-04 | The verify wait message shown to the human ended with an order for Claude ("Start nothing, and end your turn.")
+- I20-05 | The Blocked question put its ask last; it now begins "Replan or abandon?"
+- I20-06 | README said each hand-back goes on with its own task while run.md says to wait for every agent; README now says what Claude does and that an earlier `lmc next` is safe
+- I20-07 | The coordinator answered a question the human had cut off with Esc, inside a hand-back turn; run.md now says such a turn does the loop only
 
 # Deferred (needs the owner)
 - I8-02 (part: recording a background agent's report) | No longer deferred | L12 gave the live evidence; fixed as I12-01 in 8a40b61 (the SubagentStop hook reads the agent's SubagentHandback message from that agent's own transcript). No live run of the fix yet.
