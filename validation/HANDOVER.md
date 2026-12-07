@@ -80,6 +80,8 @@ Resume works from that session only.
 | L17 | fresh-clone-pause-and-kill | `v7-L17-...` | done, every targeted behaviour held; 1 latent minor functional issue and 3 nits; 2 fixed, 1 covered, 1 by design | `c48a0fa` |
 | L18 | fresh-clone-idle-esc-baseline | `v7-L18-...` | done, clean by the bar (no functional plugin issue); 2 minor and 3 nit wording points, all fixed; one hazard found beside the run (a second worker after Esc), fixed | `d11c713` |
 | L19 | fresh-clone-esc-race | `v7-L19-...` | done, not clean: 2 majors and 1 minor (the coordinator skipped `lmc next` while agents ran, so the new wait path never ran; verify outlived its time limit); 3 fixed | `6fc8c30` |
+| L20 | fresh-clone-clean-attempt | `v7-L20-...` | done, not clean: 0 majors, 3 minors and 4 nits in the plugin (a failed final check lost its reason; the planner's final check was wider than its rule; no `interrupt` row for open points); 7 fixed | `6897592` |
+| L21 | small-fix-proof (short run, runner only) | `v7-L21-...` | done; the 4 checks on the iteration 20 fixes pass; 1 new bug (continue after "Not yet" at a failed final check ran nothing), fixed | `26fdb9f` |
 
 Iterations 12 and 13 ran in workflow run `wf_d808f387-d03` (finished), with the script now in
 `validation/validate-loop.workflow.js` (levels 12 and 13 repeat L10 and L11 with their coverage gaps
@@ -373,6 +375,89 @@ retry and not used: `/Users/linus/.claude/jobs/f69fde03/tmp/esc-race.sh` (untest
 
 `validation/live-test.workflow.js` is now the iteration 19 script. The harness reports 0.00 USD
 (terminal legs are not counted). The live harness `config.json` points at the worktree plugin again.
+
+## State after iteration 20 and the short run 21 (2026-12-07 13:45 AEDT)
+
+PR #2 is merged (`ed8fc07` on `main`). The work below is on the same branch and in draft PR #3
+(https://github.com/linus-McM/lmc-sdlc-rs/pull/3). The plugin version is 0.4.1.
+
+**Iteration 20** (`v7-L20-fresh-clone-clean-attempt`, workflow run `wf_be2f8767-8f7`, a runner and
+a recorder) ran against a fresh clone of `136b232`
+(`/Users/linus/.claude/jobs/f69fde03/tmp/clone-pr2-r2`). Every module carried one 60-second
+real-clock test, so verify ran for 18 minutes. It reached done in 82 minutes with a correct
+deliverable (44 tests, 6 of them real-clock).
+
+It is **not a clean run**: no blocker and no major, but one minor functional plugin bug (I20-01).
+The count of clean runs is 0.
+
+Held live, for the first time (the fixes of `6fc8c30`):
+
+- `/lmc-sdlc:run` ran `lmc next` at once every time, with no agent listing.
+- The Esc race on three parallel workers, fired by `esc-race.sh` on its first window: `interrupt`
+  with `why: turn`, three `task-wait` rows, no `task-resume`, one worker and one reviewer per task.
+- `/lmc-sdlc:run` while idle on a worker (`task-wait`), during a task review and during the final
+  review (`review-wait`), and 14 s after a pause (`stop` with `why: stop`, then `task-wait`).
+- Verify past 10 minutes, twice: `stop` with `why: wait` "verification at work", no second verify,
+  and the build went on by itself. The message during verify said "7 of 10 checks done".
+- "Question N of 3" in each open point of the real pop-up, each answer recorded.
+- 18 agent calls in all, 0 returns, nothing typed to get a stalled build going.
+
+What it found, fixed in `6897592`:
+
+- **I20-01 (minor, bug).** The failed `verify` row lost the reason the check printed to stdout:
+  stderr was appended after stdout and only the tail kept. Output is now one stream in the order
+  written. The Blocked question names each failing check and shows the end of its output.
+- **I20-02 (minor, planner).** A final check banned `mock` in every test file; the spec banned it
+  in real-clock tests only. Every task passed, verify failed after 18 minutes, and a replan and a
+  second verify followed. `planner.md` now says a global rule's check tests the rule in the scope
+  the spec states.
+- **I20-03 (minor, logic gap).** A restart with the open-points question open wrote no `interrupt`
+  row. Unanswered open points now count as an open question (`points` in the row).
+- I20-04 (nit): the verify wait message ended with an order for Claude. I20-05 (nit): the Blocked
+  question put its ask last. I20-06 (nit): README and `run.md` differed on hand-backs after a
+  wait. I20-07 (nit): the coordinator answered a question the human had cut off with Esc.
+- Not changed: I20-08 (the nested session compacted once; environment), I20-09 (harness notes: the
+  switch from `h turn` to the terminal needs `h kill`; `h cost` shows 0 for terminal legs).
+
+**Short run 21** (`v7-L21-small-fix-proof`, one runner agent, no recorder, 22 minutes) ran against
+a copy of the fixed plugin (`/Users/linus/.claude/jobs/f69fde03/tmp/copy-l21`, version 0.4.0, the
+same sources as `6897592` apart from the version). Two tasks, fast checks, a seeded audit script
+that the runner made fail at verify. It reached done. Its four checks pass:
+
+1. I20-03: `interrupt` row with `why: restart` and `points: ["Q1","Q2"]` after a kill and resume
+   with the open-points pop-up open.
+2. I20-02: the planner's check for "library modules under textkit/ must not call print()" greps
+   `textkit/` only. One sample of a model's behaviour: weak evidence.
+3. I20-07: after the Esc race the coordinator ran the loop only and never went back to the
+   cancelled question. One sample; the hand-back was queued into the `/lmc-sdlc:run` turn.
+4. I20-01 and I20-05: the `verify` row ends with the audit's stdout reason, and the pop-up begins
+   "Replan or abandon? The build cannot continue as approved. Final check F2 fails while every
+   task check passes." followed by "- F2 `sh tools/audit.sh` printed:" and six lines of output.
+   The coordinator ran no search before it asked.
+
+It found one more bug, fixed in `26fdb9f`:
+
+- **L21-01 (minor, logic gap).** After "Not yet" at that Blocked question, continue asked the old
+  question again and ran no check: `verify_escalated` was cleared only by a new approval or a
+  passing verify. The option text "fix it outside, then say continue" was false, and the only way
+  out was to replan and approve the same plan again. `lmc resume` after such a pause now runs
+  verify again; a new failure asks again. End-to-end test only: no live run of this fix yet.
+
+Seen in run 21 and not changed (both follow from that forced replan): the sign-off said "The plan
+was changed 1 time after its first approval" although the same plan was approved again, and the
+re-approval question still named the baseline step while T1 and T2 stayed passed.
+
+Not exercised live: the verify wait message without its last sentence (needs a verify past 10
+minutes; test only); one-by-one hand-backs after a wait (the workers ended within 20 s of each
+other); a worker with a passing check and no report; a review failure after a wait; a kill and
+resume during the build.
+
+The next full run should be a normal clean attempt on the branch head. The bar is still two clean
+runs in a row.
+
+`validation/live-test.workflow.js` is the iteration 20 script. `esc-race.sh`
+(`/Users/linus/.claude/jobs/f69fde03/tmp/esc-race.sh <run> <label> [min-starts]`) is tested live
+and fires on the first window. The live harness `config.json` points at the worktree plugin again.
 
 ## Deferred: needs the owner's decision
 
