@@ -503,6 +503,37 @@ Fixed as H-01, H-02 and H-03: hooks.json starts `lmc-bin` directly and falls bac
 - **I11-05.** A gate deny before approval leaves no ledger row. The README promises deny rows only
   for irreversible rules; logging every deny is a new audit feature.
 
+## Agents with the session's MCP tools (2026-12-07 15:50 AEDT, version 0.4.3)
+
+Not from a live run. The owner ran the plugin in a project of their own whose hook denies the
+built-in Read and sends Claude to an MCP code index. The worker listed six built-in tools
+(I2-13, added for context growth), so it could read nothing and task T1 stayed blocked.
+
+**Change (O-01 in `fixed-log.md`).** No agent file lists `tools`. Each inherits the session's
+tools and lists what it never gets: planner `Bash, NotebookEdit, Agent, AskUserQuestion`; worker
+`Agent, AskUserQuestion`; reviewer `Edit, Write, NotebookEdit, Bash, Agent, AskUserQuestion`. The
+gates no longer lean on a tool list:
+
+- `pre-tool` keeps the tree before a connector call (`mcp__*`) and the new `post-mcp` hook
+  compares it, as for Bash: `pre-approval-edit` before approval, `plan-sync` during the build.
+- `pre-tool` denies a connector call whose input names `.checkpoint/` or `.lmc/seals`.
+- `pre-tool` denies a reviewer's Edit, Write, MultiEdit, NotebookEdit and Bash in every phase.
+- A file of the plan that changes while a reviewer's connector call runs is a `review-write`
+  row, unless its task's worker may still be at work. `subagent-stop` records that reviewer's
+  verdict as FAIL; a final review then reopens the tasks that own the files.
+
+**Proof.** 177 tests (four new, one replaced). One probe in a nested headless session with the
+Gortex server and the plugin from the worktree: the worker and the reviewer each listed the 21
+`mcp__gortex__*` tools and called `mcp__gortex__capabilities`; the reviewer had no Edit, Write or
+Bash; neither had Agent or AskUserQuestion. MCP tool definitions were deferred (loaded by tool
+search), so the inherited tools cost little context.
+
+**Not proven.** No full live run on 0.4.3, and none with an MCP server in the build: the harness
+starts Claude with `--strict-mcp-config`. Open risks to watch in such a run: two agents at once
+make the tree comparison blame the caller for another agent's file outside the plan (the message
+tells a caller whose call wrote nothing to go on, but a `plan-sync` row is written); permission
+prompts of background agents for MCP tools that the owner has not allowed.
+
 ## How to continue
 
 When the workflow finishes, a task notification arrives with its result (`stopReason`, `validated`,

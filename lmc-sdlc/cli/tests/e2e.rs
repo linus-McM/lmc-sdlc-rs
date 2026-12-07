@@ -1943,18 +1943,40 @@ fn agent_file(name: &str) -> String {
     fs::read_to_string(p).unwrap()
 }
 
-/// I2-13: a worker carries only the tools it needs.
+/// No agent pins a tool list: each inherits the session's tools, those of its MCP servers
+/// included, and names only what it never gets. (I2-13 gave the worker six tools; a project whose
+/// hook sends reads to an MCP tool then had a worker that could read nothing.)
 #[test]
-fn the_worker_declares_its_tools() {
-    let w = agent_file("worker.md");
-    let front = w.split("---").nth(1).unwrap();
-    let tools = front
-        .lines()
-        .find_map(|l| l.strip_prefix("tools:"))
-        .expect("a tools line");
-    let mut tools: Vec<&str> = tools.split(',').map(str::trim).collect();
-    tools.sort();
-    assert_eq!(tools, ["Bash", "Edit", "Glob", "Grep", "Read", "Write"]);
+fn the_agents_inherit_tools_and_name_what_they_never_get() {
+    for (file, want) in [
+        ("worker.md", vec!["Agent", "AskUserQuestion"]),
+        (
+            "planner.md",
+            vec!["Agent", "AskUserQuestion", "Bash", "NotebookEdit"],
+        ),
+        (
+            "reviewer.md",
+            vec![
+                "Agent",
+                "AskUserQuestion",
+                "Bash",
+                "Edit",
+                "NotebookEdit",
+                "Write",
+            ],
+        ),
+    ] {
+        let text = agent_file(file);
+        let front = text.split("---").nth(1).unwrap();
+        assert!(!front.lines().any(|l| l.starts_with("tools:")), "{file}");
+        let line = front
+            .lines()
+            .find_map(|l| l.strip_prefix("disallowedTools:"))
+            .unwrap_or_else(|| panic!("{file}: a disallowedTools line"));
+        let mut got: Vec<&str> = line.split(',').map(str::trim).collect();
+        got.sort();
+        assert_eq!(got, want, "{file}");
+    }
 }
 
 /// I2-14: a planner or worker reply over the limit is sent back, twice at most, and the prompt
@@ -5169,11 +5191,12 @@ fn a_human_step_outside_the_repo_needs_no_files() {
 
 // ------------------------------------------------------------------ the launcher and hooks.json
 
-const HOOKS: [&str; 7] = [
+const HOOKS: [&str; 8] = [
     "prompt",
     "pre-tool",
     "post-edit",
     "post-bash",
+    "post-mcp",
     "post-ask",
     "subagent-stop",
     "stop",
@@ -7622,4 +7645,284 @@ fn continue_after_not_yet_at_a_failed_final_check_runs_verify_again() {
     assert_eq!(r.lmc(&["status"])["phase"], "final_review");
     let led = ledger(&r);
     assert_eq!(rows(&led, "replan").len(), 0, "{led:?}");
+}
+
+// ------------------------------------------------- agents with the session's MCP tools
+
+/// A connector call names no file lmc can read, so it meets the two edit gates as a shell
+/// command does: the tree is kept before the call and compared after it.
+#[test]
+fn a_file_changed_during_a_connector_call_meets_both_edit_gates() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let call = |id: &str, tool: &str, write: &dyn Fn()| {
+        let ev = json!({"tool_name": tool, "tool_use_id": id, "tool_input": {"path": "greet.sh"}});
+        assert_eq!(r.hook("pre-tool", ev.clone()), json!({}), "{tool}");
+        write();
+        r.hook("post-mcp", ev)
+    };
+    let reason = |h: &Value| h["reason"].as_str().unwrap_or("").to_string();
+
+    // A call that changes nothing passes, before approval and after it.
+    assert_eq!(call("m0", "mcp__index__read", &|| ()), json!({}));
+    let h = call("m1", "mcp__index__change", &|| {
+        r.write("greet.sh", "echo hello\n")
+    });
+    assert_eq!(h["decision"], "block", "{h}");
+    assert!(
+        reason(&h).contains("greet.sh changed while the call of `mcp__index__change` ran"),
+        "{h}"
+    );
+    assert!(reason(&h).contains("before the plan is approved"), "{h}");
+    assert!(
+        reason(&h).contains("if the call wrote it, undo only what it wrote"),
+        "{h}"
+    );
+    let led = ledger(&r);
+    let row = rows(&led, "pre-approval-edit")[0];
+    assert_eq!(row["detail"], "greet.sh");
+    assert_eq!(row["tool"], "mcp__index__change");
+    // The planner writes its plan under lmc/<slug>/, with whatever tool the project gives it.
+    let h = call("m2", "mcp__index__change", &|| {
+        r.write("lmc/add-greeting/notes.md", "x\n")
+    });
+    assert_eq!(h, json!({}), "{h}");
+
+    fs::remove_file(r.root.join("greet.sh")).unwrap();
+    r.plan(json!({}));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    r.lmc(&["next"]);
+
+    // During the build a file of the plan passes; a file of no task is a plan-sync failure.
+    let h = call("m3", "mcp__index__change", &|| {
+        r.write("greet.sh", "echo hello\n")
+    });
+    assert_eq!(h, json!({}), "a file of the plan: {h}");
+    let h = call("m4", "mcp__index__change", &|| {
+        r.write("other.py", "x = 1\n")
+    });
+    assert_eq!(h["decision"], "block", "{h}");
+    assert!(
+        reason(&h).contains("other.py changed while the call of `mcp__index__change` ran"),
+        "{h}"
+    );
+    assert!(reason(&h).contains("no task lists it"), "{h}");
+    // Two agents can run at once: a caller whose call wrote nothing is told to go on.
+    assert!(
+        reason(&h).contains("If the call wrote nothing, go on."),
+        "{h}"
+    );
+    let led = ledger(&r);
+    let sync = rows(&led, "plan-sync");
+    assert_eq!(sync.len(), 1, "{sync:?}");
+    assert_eq!(sync[0]["detail"], "other.py");
+    assert_eq!(sync[0]["tool"], "mcp__index__change");
+    // PostToolUse runs the gate for every connector call.
+    let hooks: Value = serde_json::from_str(&plugin_file("hooks/hooks.json")).unwrap();
+    let post = hooks["hooks"]["PostToolUse"].as_array().unwrap();
+    let mcp = post
+        .iter()
+        .find(|h| h["matcher"] == "mcp__.*")
+        .expect("a PostToolUse entry for mcp__.*");
+    assert!(
+        mcp["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("hook post-mcp"),
+        "{mcp}"
+    );
+}
+
+/// `.checkpoint/` is gate-owned for a connector call too: its input may not name the folder or
+/// the seals, in any field.
+#[test]
+fn a_connector_call_may_not_name_the_gate_folder() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let pre = |input: Value| {
+        r.hook(
+            "pre-tool",
+            json!({"tool_name": "mcp__index__change", "tool_use_id": "g1", "tool_input": input}),
+        )
+    };
+    for input in [
+        json!({"path": ".checkpoint/state.json", "content": "{}"}),
+        json!({"edits": [{"file": r.path(".checkpoint/log.jsonl"), "text": ""}]}),
+        json!({"path": "/home/me/.lmc/seals/abc"}),
+    ] {
+        let h = pre(input.clone());
+        assert_eq!(deny_of(&h), "deny", "{input}: {h}");
+        let why = h["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        assert!(why.contains("gate-owned"), "{why}");
+        assert!(why.contains("`.checkpoint/lmc <command>`"), "{why}");
+    }
+    assert_eq!(pre(json!({"path": "greet.sh"})), json!({}));
+    assert_eq!(pre(json!({"path": "docs/checkpoint.md"})), json!({}));
+}
+
+/// A reviewer inherits the session's tools and stays read-only by gate. Its Edit, Write,
+/// NotebookEdit and Bash calls are denied whatever its agent file says, and a review during
+/// which a file of the plan changed under one of its connector calls is recorded as failed.
+#[test]
+fn a_reviewer_is_read_only_whatever_tools_it_has() {
+    let r = Repo::new();
+    let tasks = json!([
+        {"id": "T1", "title": "a", "req": ["R1"], "files": ["a.sh"], "check": "test -f a.sh"},
+        {"id": "T2", "title": "b", "req": ["R2"], "files": ["b.sh"], "check": "test -f b.sh"}
+    ]);
+    r.approved(json!({"tasks": tasks, "checks": ["true"]}));
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["agent", "agent"], "{v}");
+    r.write("a.sh", "echo a\n");
+    r.lmc(&["task", "check", "T1"]);
+    let h = r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:worker", "agent_id": "w1", "last_assistant_message": "Wrote a.sh.\nTASK: T1"}),
+    );
+    assert_eq!(h, json!({}), "{h}");
+    let v = r.lmc(&["next"]);
+    assert!(prompt(&v).contains("review"), "{v}");
+
+    // The write tools and the shell: denied to the reviewer, open to the worker.
+    let pre = |agent: &str, tool: &str, input: Value| {
+        r.hook(
+            "pre-tool",
+            json!({"agent_type": format!("lmc-sdlc:{agent}"), "agent_id": "x1", "tool_name": tool,
+                   "tool_use_id": "p1", "tool_input": input}),
+        )
+    };
+    for (tool, input) in [
+        ("Edit", json!({"file_path": r.path("a.sh")})),
+        ("Write", json!({"file_path": r.path("a.sh")})),
+        ("NotebookEdit", json!({"notebook_path": r.path("a.ipynb")})),
+        ("Bash", json!({"command": "cat a.sh"})),
+    ] {
+        let h = pre("reviewer", tool, input.clone());
+        assert_eq!(deny_of(&h), "deny", "{tool}: {h}");
+        assert!(
+            h["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .contains("a reviewer is read-only"),
+            "{h}"
+        );
+        if tool != "NotebookEdit" {
+            assert_eq!(pre("worker", tool, input), json!({}), "{tool}");
+        }
+    }
+
+    let call = |agent_id: &str, id: &str, write: &dyn Fn()| {
+        let ev = json!({"agent_type": "lmc-sdlc:reviewer", "agent_id": agent_id, "tool_name": "mcp__index__read",
+                        "tool_use_id": id, "tool_input": {"path": "a.sh"}});
+        assert_eq!(r.hook("pre-tool", ev.clone()), json!({}));
+        write();
+        r.hook("post-mcp", ev)
+    };
+    let reason = |h: &Value| h["reason"].as_str().unwrap_or("").to_string();
+    // A read changes nothing. T2's worker is still at work: its file is its own to write.
+    assert_eq!(call("r1", "c1", &|| ()), json!({}));
+    assert_eq!(call("r1", "c2", &|| r.write("b.sh", "echo b\n")), json!({}));
+    // A file of no task is the plan-sync failure it is for every agent, and no more.
+    let h = call("r1", "c3", &|| r.write("notes.txt", "x\n"));
+    assert!(reason(&h).contains("no task lists it"), "{h}");
+    assert!(rows(&ledger(&r), "review-write").is_empty());
+    // The file under review changed: the reviewer is told, and the row names its agent.
+    let h = call("r1", "c4", &|| r.write("a.sh", "echo changed\n"));
+    assert_eq!(h["decision"], "block", "{h}");
+    assert!(
+        reason(&h).contains("a.sh changed while the call of `mcp__index__read` ran"),
+        "{h}"
+    );
+    assert!(reason(&h).contains("A reviewer is read-only"), "{h}");
+    assert!(reason(&h).contains("recorded as failed"), "{h}");
+    let led = ledger(&r);
+    let row = rows(&led, "review-write")[0];
+    assert_eq!(row["result"], "fail");
+    assert_eq!(row["agent_id"], "r1");
+    assert_eq!(row["files"], json!(["a.sh"]));
+
+    // T2's worker ends meanwhile.
+    r.lmc(&["task", "check", "T2"]);
+    r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:worker", "agent_id": "w3", "last_assistant_message": "Wrote b.sh.\nTASK: T2"}),
+    );
+
+    // Its PASS is recorded as a FAIL that names the file, and the task goes back to a worker.
+    let of_t1 = |led: &[Value], gate: &str| -> Vec<Value> {
+        rows(led, gate)
+            .into_iter()
+            .filter(|l| l["task"] == "T1")
+            .cloned()
+            .collect()
+    };
+    let verdict = |agent_id: &str| {
+        let msg = json!({"task": "T1", "verdict": "PASS", "passed": ["R1"], "criteria": [], "findings": []});
+        r.hook(
+            "subagent-stop",
+            json!({"agent_type": "lmc-sdlc:reviewer", "agent_id": agent_id, "last_assistant_message": msg.to_string()}),
+        )
+    };
+    verdict("r1");
+    let rev = of_t1(&ledger(&r), "review")[0].clone();
+    assert_eq!(rev["result"], "fail", "{rev}");
+    let detail = rev["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("a.sh changed while the reviewer's own tool calls ran"),
+        "{detail}"
+    );
+    let v = r.lmc(&["next"]);
+    let done = of_t1(&ledger(&r), "task-done");
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0]["result"], "fail");
+    let sent = v["actions"].to_string();
+    assert!(
+        sent.contains("lmc-sdlc:worker") && sent.contains("T1"),
+        "{v}"
+    );
+
+    // The next reviewer wrote nothing: the row of the first one does not count against it.
+    r.lmc(&["task", "check", "T1"]);
+    r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:worker", "agent_id": "w2", "last_assistant_message": "Restored a.sh.\nTASK: T1"}),
+    );
+    r.lmc(&["next"]);
+    verdict("r2");
+    let revs = of_t1(&ledger(&r), "review");
+    assert_eq!(revs.len(), 2, "{revs:?}");
+    assert_eq!(revs[1]["result"], "pass", "{}", revs[1]);
+}
+
+/// A final review that changed a file of the plan reopens the tasks that own it, so the human is
+/// not asked to replan over a review that did not count.
+#[test]
+fn a_final_review_that_changed_a_file_reopens_its_task() {
+    let r = Repo::new();
+    built_to_verify(&r, json!(["true"]));
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["status"])["phase"], "final_review");
+    let ev = json!({"agent_type": "lmc-sdlc:reviewer", "agent_id": "f1", "tool_name": "mcp__index__read",
+                    "tool_use_id": "f1c", "tool_input": {"path": "greet.sh"}});
+    assert_eq!(r.hook("pre-tool", ev.clone()), json!({}));
+    r.write("greet.sh", "echo changed\n");
+    let h = r.hook("post-mcp", ev);
+    assert_eq!(h["decision"], "block", "{h}");
+    let msg = json!({"task": "FINAL", "verdict": "PASS", "passed": ["R1", "R2"], "criteria": [], "findings": [], "reopen": []});
+    r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:reviewer", "agent_id": "f1", "last_assistant_message": msg.to_string()}),
+    );
+    let led = ledger(&r);
+    let rev = *rows(&led, "review").last().unwrap();
+    assert_eq!(rev["task"], "FINAL");
+    assert_eq!(rev["result"], "fail", "{rev}");
+    assert_eq!(rev["reopen"], json!(["T1"]), "{rev}");
+    let v = r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["status"])["phase"], "building", "{v}");
+    assert!(prompt(&v).contains("T1"), "{v}");
 }

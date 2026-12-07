@@ -67,6 +67,21 @@ fn rel(ctx: &Ctx, p: &str) -> Option<String> {
         .map(|r| r.to_string_lossy().replace('\\', "/"))
 }
 
+/// The role of the agent a hook event names: `worker`, `reviewer` or `planner` for the plugin's
+/// agents (`lmc-sdlc:reviewer`), and empty for the coordinator, whose events name no agent.
+fn role(ev: &Value) -> &str {
+    ev["agent_type"]
+        .as_str()
+        .unwrap_or("")
+        .rsplit(':')
+        .next()
+        .unwrap_or("")
+}
+
+/// The tools a reviewer never gets. Its agent file withholds them (`disallowedTools`); this gate
+/// holds when the file is changed or the host ignores the line.
+const REVIEWER_DENIED: [&str; 5] = ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"];
+
 /// True when the shell segment is a bare call of this project's `lmc`: by the relative path, or
 /// by the absolute path of the same file. Another folder's `.checkpoint/lmc` is not this one.
 fn lmc_call(seg: &str, root: &str) -> bool {
@@ -127,11 +142,27 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
         return Ok(0);
     }
     let root = ctx.root.display().to_string();
+    let reviewer = role(ev) == "reviewer";
+    if reviewer && REVIEWER_DENIED.contains(&tool) {
+        return Ok(deny(
+            "a reviewer is read-only: it writes no file and runs no command. Report what you found as a finding",
+        ));
+    }
     if tool == "Bash" {
         if let Some(r) = bash_refusal(ti["command"].as_str().unwrap_or(""), &root) {
             return Ok(deny(&r));
         }
         note_session(ctx, ev, &root);
+    }
+    if tool.starts_with("mcp__") {
+        // A connector's input has no fixed shape, so every string of it is searched.
+        let input = ti.to_string();
+        if input.contains(&format!("{GATE}/")) || input.contains(".lmc/seals") {
+            return Ok(deny(&format!(
+                "{GATE}/ is gate-owned and only lmc touches its seals; a connector call may not name them (CHECKPOINT D-3). \
+                 Use `.checkpoint/lmc <command>`, or a plain read in the shell such as `cat`."
+            )));
+        }
     }
     let rule = irreversible_rule(ctx, &st, tool, ti, &root);
     if let Some((true, out)) = rule {
@@ -140,7 +171,13 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
     // An `ask` rule hands the call to the human; the edit gates below still judge it.
     let pass = |rule: Option<(bool, Value)>| rule.map_or(0, |(_, out)| emit(out));
     if tool.starts_with("mcp__") {
-        return Ok(pass(rule)); // a connector call is judged by the rules above only
+        // A connector call may write files, and its input does not say which. The edit gates
+        // judge it as they judge a shell command: the tree is kept now, and `post-mcp` compares.
+        // A reviewer's call is judged in every phase: it changes no file at any time.
+        if reviewer || edits_are_gated(&st) {
+            save_tree(ctx, ev);
+        }
+        return Ok(pass(rule));
     }
     if tool == "Bash" {
         let cmd = ti["command"].as_str().unwrap_or("");
@@ -508,7 +545,8 @@ fn tree(ctx: &Ctx) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Where the tree of one Bash call is kept between its PreToolUse and PostToolUse events.
+/// Where the tree of one Bash or connector call is kept between its PreToolUse and PostToolUse
+/// events.
 fn tree_path(ctx: &Ctx, ev: &Value) -> PathBuf {
     let id: String = ev["tool_use_id"]
         .as_str()
@@ -539,20 +577,33 @@ fn save_tree(ctx: &Ctx, ev: &Value) {
     let _ = fs::write(path, json!(tree(ctx)).to_string());
 }
 
-/// PostToolUse on Bash: the files the command changed are judged as an Edit of them would be.
-/// Before approval any project file is a code edit; during the build a file outside every
-/// task's `files` is a `plan-sync` failure. Bash cannot be denied a write it has not made yet, so
-/// the gate records the write and tells the caller to take it back.
-fn post_bash(ctx: &Ctx, ev: &Value) -> Res<i32> {
+/// PostToolUse on Bash and on a connector (`mcp__`) call: the files that changed while it ran are
+/// judged as an Edit of them would be. Before approval any project file is a code edit; during
+/// the build a file outside every task's `files` is a `plan-sync` failure. Such a call cannot be
+/// denied a write it has not made yet, so the gate records the write and tells the caller to
+/// take it back.
+///
+/// A reviewer changes no file in any phase. A file of the plan that changed while its call ran
+/// is a `review-write` failure, and `subagent-stop` records that review as failed. The files of
+/// a task whose worker may still be at work are left out: that worker writes them.
+fn post_run(ctx: &Ctx, ev: &Value) -> Res<i32> {
     let st = ctx.state()?;
     let path = tree_path(ctx, ev);
     let Ok(text) = fs::read_to_string(&path) else {
         return Ok(0); // no tree was kept: an lmc call, or a phase without an edit gate
     };
     let _ = fs::remove_file(&path);
-    if !edits_are_gated(&st) {
+    let reviewer = role(ev) == "reviewer";
+    if !edits_are_gated(&st) && !reviewer {
         return Ok(0);
     }
+    let tool = ev["tool_name"].as_str().unwrap_or("Bash");
+    // What ran, and the short name the message uses for it afterwards.
+    let (ran, it) = if tool == "Bash" {
+        ("this Bash command".to_string(), "the command")
+    } else {
+        (format!("the call of `{tool}`"), "the call")
+    };
     let before: BTreeMap<String, String> = serde_json::from_str(&text).unwrap_or_default();
     let mut changed: Vec<String> = tree(ctx)
         .into_iter()
@@ -576,11 +627,11 @@ fn post_bash(ctx: &Ctx, ev: &Value) -> Res<i32> {
             "pre-approval-edit",
             "fail",
             &list(&changed),
-            json!({"tool": "Bash", "phase": st.phase}),
+            json!({"tool": tool, "phase": st.phase}),
         );
         return Ok(block(&format!(
-            "{} changed while this Bash command ran, before the plan is approved (phase {}). No code edits before \
-             approval: if the command wrote it, undo only what it wrote, with a shell command that removes just that \
+            "{} changed while {ran} ran, before the plan is approved (phase {}). No code edits before \
+             approval: if {it} wrote it, undo only what it wrote, with a shell command that removes just that \
              (Edit and Write are blocked before approval). {UNDO} Write only under {WORK}/{}/.",
             list(&changed),
             st.phase,
@@ -588,17 +639,55 @@ fn post_bash(ctx: &Ctx, ev: &Value) -> Res<i32> {
         )));
     }
     let plan = load_plan(ctx, &st)?;
+    if reviewer {
+        let led = ctx.ledger_of(&st.slug);
+        let at_work = |id: &str| {
+            st.tasks.get(id).is_some_and(|s| {
+                s.status == "in_progress" && last(&led, "task-report", id, s.start).is_none()
+            })
+        };
+        let judged: Vec<String> = changed
+            .iter()
+            .filter(|p| {
+                let mut owners = plan.tasks.iter().filter(|t| t.files.contains(p)).peekable();
+                owners.peek().is_some() && !owners.any(|t| at_work(&t.id))
+            })
+            .cloned()
+            .collect();
+        if !judged.is_empty() {
+            ctx.record(
+                &st.slug,
+                "review-write",
+                "fail",
+                &list(&judged),
+                json!({"tool": tool, "agent_id": ev["agent_id"], "files": judged}),
+            );
+            return Ok(block(&format!(
+                "{} changed while {ran} ran. A reviewer is read-only: it judges the files and changes none. If {it} \
+                 wrote it, take back exactly what it wrote. {UNDO} This review is recorded as failed, because a file \
+                 it judges changed under it.",
+                list(&judged)
+            )));
+        }
+        if st.phase != "building" {
+            return Ok(0);
+        }
+    }
     changed.retain(|p| !plan.tasks.iter().any(|t| t.files.contains(p)));
     if changed.is_empty() {
         return Ok(0);
     }
     for p in &changed {
-        ctx.record(&st.slug, "plan-sync", "fail", p, json!({"tool": "Bash"}));
+        ctx.record(&st.slug, "plan-sync", "fail", p, json!({"tool": tool}));
     }
+    let after = if tool == "Bash" {
+        "Write files with Edit or Write, not through the shell."
+    } else {
+        "If the call wrote nothing, go on."
+    };
     Ok(block(&format!(
-        "{} changed while this Bash command ran, and no task lists it in its files. If the command wrote it, undo \
-         only what it wrote, or end with `BLOCKED: <id> needs <file>` so the human can replan. {UNDO} Write files \
-         with Edit or Write, not through the shell.",
+        "{} changed while {ran} ran, and no task lists it in its files. If {it} wrote it, undo \
+         only what it wrote, or end with `BLOCKED: <id> needs <file>` so the human can replan. {UNDO} {after}",
         list(&changed)
     )))
 }
@@ -729,10 +818,50 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
         // The verdict is not taken on trust: a PASS stands only when every criterion passed and
         // every finding is a nit. Anything else is recorded as a failed review.
         let clean = all(&v["criteria"], "result", "PASS") && all(&v["findings"], "severity", "nit");
-        let pass = is(&v["verdict"], "PASS") && clean;
+        // Nor does a review count when a file it judged changed while this reviewer's own call
+        // ran (`post_run`): the files it passed are not the files that are there now.
+        let led = ctx.ledger_of(&st.slug);
+        let wrote: Vec<&Value> = led
+            .iter()
+            .filter(|r| {
+                r["gate"] == "review-write"
+                    && ev["agent_id"].is_string()
+                    && r["agent_id"] == ev["agent_id"]
+            })
+            .collect();
+        let pass = is(&v["verdict"], "PASS") && clean && wrote.is_empty();
         let mut body =
             json!({"passed": v["passed"], "criteria": v["criteria"], "findings": v["findings"]});
-        if is(&v["verdict"], "PASS") && !clean {
+        let mut reopen = v["reopen"].clone();
+        if !wrote.is_empty() {
+            let mut files: Vec<&str> = wrote
+                .iter()
+                .flat_map(|r| r["files"].as_array().into_iter().flatten())
+                .filter_map(Value::as_str)
+                .collect();
+            files.sort();
+            files.dedup();
+            body = json!({"gate": format!(
+                              "{} changed while the reviewer's own tool calls ran. A reviewer changes no file, so this \
+                               review is recorded as FAIL. Read each file named, restore what the task needs, and run \
+                               the check again", files.join(", ")),
+                          "passed": v["passed"], "criteria": v["criteria"], "findings": v["findings"]});
+            // The final review reopens the tasks that own the files, with those it named itself.
+            if is(&v["task"], "FINAL") {
+                let mut ids: Vec<String> = reopen
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect();
+                for t in &load_plan(ctx, &st)?.tasks {
+                    if t.files.iter().any(|f| files.contains(&f.as_str())) && !ids.contains(&t.id) {
+                        ids.push(t.id.clone());
+                    }
+                }
+                reopen = json!(ids);
+            }
+        } else if is(&v["verdict"], "PASS") && !clean {
             body = json!({"gate": "the reviewer said PASS with a failed criterion or a finding that is not a nit; recorded as FAIL",
                           "passed": v["passed"], "criteria": v["criteria"], "findings": v["findings"]});
         }
@@ -763,7 +892,7 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
             "review",
             if pass { "pass" } else { "fail" },
             &detail,
-            json!({"task": task, "reopen": v["reopen"], "agent_id": ev["agent_id"],
+            json!({"task": task, "reopen": reopen, "agent_id": ev["agent_id"],
                    "findings": if findings.is_empty() { Value::Null } else { json!(findings) }}),
         );
         return ended(ctx);
@@ -1090,7 +1219,7 @@ pub fn run(name: &str) -> i32 {
     let r = match name {
         "pre-tool" => pre_tool(&ctx, &ev),
         "post-edit" => post_edit(&ctx, &ev),
-        "post-bash" => post_bash(&ctx, &ev),
+        "post-bash" | "post-mcp" => post_run(&ctx, &ev),
         "post-ask" => crate::flow::on_answer(&ctx, &ev).map(|m| m.map_or(0, |m| block(&m))),
         "subagent-stop" => subagent_stop(&ctx, &ev),
         "stop" => stop(&ctx, &ev),

@@ -59,6 +59,17 @@
         ]
       },
       {
+        "matcher": "mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -x \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" ] && exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" hook post-mcp; exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook post-mcp",
+            "timeout": 10,
+            "onFailure": "block"
+          }
+        ]
+      },
+      {
         "matcher": "AskUserQuestion",
         "hooks": [
           {
