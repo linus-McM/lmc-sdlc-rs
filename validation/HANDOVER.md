@@ -378,8 +378,9 @@ retry and not used: `/Users/linus/.claude/jobs/f69fde03/tmp/esc-race.sh` (untest
 
 ## State after iteration 20 and the short run 21 (2026-12-07 13:45 AEDT)
 
-PR #2 is merged (`ed8fc07` on `main`). The work below is on the same branch and in draft PR #3
-(https://github.com/linus-McM/lmc-sdlc-rs/pull/3). The plugin version is 0.4.1.
+PR #2 and PR #3 are merged (`83eed87` on `main`, version 0.4.1 with the iteration 20 fixes). The
+fix of the short run 21 came after that merge: it is on the same branch, in the pull request that
+follows PR #3, as version 0.4.2.
 
 **Iteration 20** (`v7-L20-fresh-clone-clean-attempt`, workflow run `wf_be2f8767-8f7`, a runner and
 a recorder) ran against a fresh clone of `136b232`
