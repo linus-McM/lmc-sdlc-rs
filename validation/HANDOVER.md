@@ -456,9 +456,9 @@ resume during the build.
 The next full run should be a normal clean attempt on the branch head. The bar is still two clean
 runs in a row.
 
-`validation/live-test.workflow.js` is the iteration 20 script. `esc-race.sh`
-(`/Users/linus/.claude/jobs/f69fde03/tmp/esc-race.sh <run> <label> [min-starts]`) is tested live
-and fires on the first window. The live harness `config.json` points at the worktree plugin again.
+`validation/live-test.workflow.js` is the iteration 20 script. `esc-race.sh` is tested live and
+fires on the first window. It is kept in `validation/harness/esc-race.sh`; the copy the live runs
+use is `/Users/linus/.claude/jobs/f69fde03/tmp/esc-race.sh <run> <label> [min-starts]`. The live harness `config.json` points at the worktree plugin again.
 
 ## Deferred: needs the owner's decision
 
