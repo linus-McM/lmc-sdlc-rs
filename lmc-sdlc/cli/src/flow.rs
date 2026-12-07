@@ -4234,6 +4234,12 @@ pub fn cmd_resume(ctx: &Ctx, _args: &[String]) -> Res<Value> {
             json!({"phase": st.phase}),
         );
     }
+    // "Not yet" at a failed final check means the human fixes the environment outside and says
+    // continue: the checks run again, and only a new failure asks again. Without a pause the
+    // question is still open and is asked again as it is.
+    if st.held && st.phase == "verifying" {
+        st.verify_escalated = false;
+    }
     st.held = false;
     st.hold_reason = None;
     st.pending = None;

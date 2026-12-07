@@ -7572,3 +7572,54 @@ fn a_message_with_open_points_unanswered_is_an_interrupt() {
     say(&r, "go on");
     assert_eq!(rows(&ledger(&r), "interrupt").len(), 2);
 }
+
+/// L21: "Not yet" at the Blocked question of a failed final check pauses so that the human can
+/// fix the environment outside. Continue then runs the checks again: a pass goes on to the final
+/// review, and a new failure asks again. Before, continue asked the old question without end.
+#[test]
+fn continue_after_not_yet_at_a_failed_final_check_runs_verify_again() {
+    let r = Repo::new();
+    built_to_verify(
+        &r,
+        json!(["test -f ../audit-ok-l21 || { echo 'audit: marker missing'; false; }"]),
+    );
+    let marker = r.root.parent().unwrap().join("audit-ok-l21");
+    let _ = fs::remove_file(&marker);
+    assert_eq!(r.lmc(&["verify"])["ok"], false);
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).starts_with("Replan or abandon?"), "{v}");
+    // No pause: the question is open and is asked again, and no check runs.
+    let again = r.lmc(&["resume"]);
+    assert_eq!(kinds(&again), ["ask"], "{again}");
+    assert_eq!(rows(&ledger(&r), "verify").len(), 1);
+
+    r.answer(&again, "Not yet");
+    let paused = r.lmc(&["next"]);
+    assert_eq!(kinds(&paused), ["wait_human"], "{paused}");
+    // Still broken: continue runs verify, it fails again, and the human is asked again.
+    let v = r.lmc(&["resume"]);
+    assert_eq!(
+        action(&v, "run")["command"],
+        ".checkpoint/lmc verify",
+        "{v}"
+    );
+    assert_eq!(r.lmc(&["verify"])["ok"], false);
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains("audit: marker missing"), "{v}");
+    r.answer(&v, "Not yet");
+
+    // Fixed outside: continue runs verify, and the build goes on to the final review.
+    fs::write(&marker, "").unwrap();
+    let v = r.lmc(&["resume"]);
+    assert_eq!(
+        action(&v, "run")["command"],
+        ".checkpoint/lmc verify",
+        "{v}"
+    );
+    let ok = r.lmc(&["verify"]);
+    fs::remove_file(&marker).unwrap();
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(r.lmc(&["status"])["phase"], "final_review");
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "replan").len(), 0, "{led:?}");
+}
