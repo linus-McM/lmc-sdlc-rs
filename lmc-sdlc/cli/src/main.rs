@@ -12,6 +12,7 @@ mod hooks;
 mod knowledge;
 mod plan;
 mod settings;
+mod worktree;
 
 use ctx::{Ctx, Res};
 use serde_json::{json, Value};
@@ -24,7 +25,7 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
     (
         "init",
         flow::cmd_init,
-        "init <spec> [--slug s]        start a feature; protects .checkpoint/",
+        "init <spec> [--slug s] [--branch b] [--no-worktree]\n                              start a feature in its git worktree; protects .checkpoint/",
     ),
     (
         "next",

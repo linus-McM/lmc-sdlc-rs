@@ -6,7 +6,7 @@ allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/scripts/lmc *), Bash(.checkpoint/lmc *
 Arguments: $ARGUMENTS
 
 - `status`: run `.checkpoint/lmc status` and show its `message`. Stop.
-- A spec path: run `"${CLAUDE_PLUGIN_ROOT}/scripts/lmc" init <spec-path>`, then the loop.
+- A spec path: run `"${CLAUDE_PLUGIN_ROOT}/scripts/lmc" init <spec-path>`, then the loop. Add `--no-worktree` or `--branch <name>` only when the human asked for it. When the verdict has `worktree.message`, show it verbatim before the loop.
 - Nothing: the loop (it resumes the plan in progress).
 
 ## Loop
@@ -21,7 +21,7 @@ Run `.checkpoint/lmc next --stage plan`. It prints one JSON verdict. Do every en
 | `ask` | Show `intro` verbatim if present. Call `AskUserQuestion` with `questions` exactly as given, and never pass `answers`. A hook records every answer from the human's reply: record nothing yourself, and never reword a question, because an answer counts only for the exact text. |
 | `wait_human` | Show `message` verbatim, then end your turn. When the human replies, run the matching entry of `commands` (`change` with their words, or `resume`). That command prints a verdict too: do its `actions` in order, then do what its `after` says. |
 | `handoff` | Show `message` verbatim and end your turn. Do not start the build: the human runs `command`. |
-| `done` | Report `report`: tasks, returns, `replans` and `changes` when present (how often the plan was changed after approval, and by which changes), reviews, every entry of `findings` (what the reviews left open), sign-offs, every entry of `files` (what changed or is new), of `deleted` (what the change removed) and of `other_files` when present (changed or new files no task lists, such as what a check wrote), of `earlier_files` when present (files that were already uncommitted when this feature began: not its work), `commit` verbatim (nothing is committed for the human), the ledger and the diagram path. Then end your turn: start nothing else, and never run `lmc init` in the turn that reached `done`. |
+| `done` | Report `report`: tasks, returns, `replans` and `changes` when present (how often the plan was changed after approval, and by which changes), reviews, every entry of `findings` (what the reviews left open), sign-offs, every entry of `files` (what changed or is new), of `deleted` (what the change removed) and of `other_files` when present (changed or new files no task lists, such as what a check wrote), of `earlier_files` when present (files that were already uncommitted when this feature began: not its work), `commit` verbatim (nothing is committed for the human), `worktree.message` verbatim when present (where the work is, and what its pre-merge gate said), the ledger and the diagram path. Then end your turn: start nothing else, and never run `lmc init` in the turn that reached `done`. |
 
 When the plan is approved and the human asks to change it, run `.checkpoint/lmc replan '<what they want changed, in their words>'`, or `.checkpoint/lmc replan` when they did not say what. It asks them to confirm. Then do what its `after` says.
 
