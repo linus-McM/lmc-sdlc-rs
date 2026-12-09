@@ -9,6 +9,7 @@ mod decide;
 mod diagram;
 mod flow;
 mod hooks;
+mod knowledge;
 mod plan;
 mod settings;
 
@@ -80,6 +81,11 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
         flow::cmd_abandon,
         "abandon                       ask the human to end the feature",
     ),
+    (
+        "knowledge",
+        knowledge::cmd_knowledge,
+        "knowledge bootstrap|status|refresh|check|unhook   the code graph and the OKF bundle",
+    ),
 ];
 
 fn main() {
@@ -90,13 +96,15 @@ fn main() {
             for (_, _, help) in COMMANDS {
                 println!("  {help}");
             }
-            println!("  hook <pre-tool|post-edit|post-bash|post-ask|subagent-stop|stop|prompt|session-start>\n\nThe plan's open questions and the human decisions (approve, sign-off, retry, replan, abandon)\nare asked with AskUserQuestion; only the PostToolUse hook records an answer.");
+            println!("  hook <pre-tool|post-edit|post-bash|post-ask|subagent-stop|stop|prompt|session-start>\n  hook post-commit              git's post-commit hook: re-index the knowledge layer\n\nThe plan's open questions and the human decisions (approve, sign-off, retry, replan, abandon)\nare asked with AskUserQuestion; only the PostToolUse hook records an answer.");
             0
         }
         Some("--version") => {
             println!("lmc {VERSION}");
             0
         }
+        // Git's hook, not Claude Code's: it has no event on stdin and no gate to run.
+        Some("hook") if args.get(1).is_some_and(|e| e == "post-commit") => knowledge::post_commit(),
         Some("hook") => hooks::run(args.get(1).map(String::as_str).unwrap_or("")),
         Some(name) => match COMMANDS.iter().find(|(n, _, _)| *n == name) {
             None => {
@@ -108,7 +116,8 @@ fn main() {
             }
             Some((_, f, _)) => {
                 let ctx = Ctx::discover();
-                let free = ["init", "status", "next"].contains(&name);
+                // `knowledge` reads and writes nothing under `.checkpoint/`.
+                let free = ["init", "status", "next", "knowledge"].contains(&name);
                 let verdict = match ctx.broken_seal().filter(|_| !free) {
                     Some(why) => {
                         json!({"ok": false, "reason": format!("{why}; run `lmc next` so the human can decide")})

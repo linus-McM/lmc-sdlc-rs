@@ -308,6 +308,13 @@ fn planner_action(
                 .join(", ")
         );
     }
+    if let Some(k) = crate::knowledge::concepts_for(ctx, &[]) {
+        p += &format!(
+            "\nKnowledge base: {} indexes the project's modules, its most connected symbols and its earlier \
+             features. Read it before you search the code, and follow a link only where the spec touches that part.\n",
+            k["index"].as_str().unwrap_or_default()
+        );
+    }
     p += &answers_block(st, mode == "write");
     // The task count only: lmc counts the open points itself (it adds a question per undecided
     // irreversible action; an assumption is not a question, the approval covers it).
@@ -744,6 +751,12 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
                 stem
             }
         });
+    // `lmc/knowledge/` is the knowledge bundle, not a feature.
+    let slug = if slug == crate::knowledge::BUNDLE {
+        format!("{slug}-feature")
+    } else {
+        slug
+    };
     let work = ctx.root.join(WORK).join(&slug);
     io("create work dir", fs::create_dir_all(&work))?;
     io("copy spec", fs::write(work.join("spec.md"), &text))?;
@@ -797,17 +810,20 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
         &format!("spec {}", spec.display()),
         json!({"hash": sha_file(&work.join("spec.md"))}),
     );
+    // The knowledge layer is an index, not a gate: whatever becomes of it, the feature starts.
+    let knowledge = crate::knowledge::bootstrap_at_init(ctx);
     Ok(
         json!({"ok": true, "slug": slug, "title": title, "spec": format!("{WORK}/{slug}/spec.md"),
-              "cli": CLI, "settings": settings, "git_excluded": excluded,
+              "cli": CLI, "settings": settings, "git_excluded": excluded, "knowledge": knowledge,
               "after": format!("run `{CLI} next --stage plan`")}),
     )
 }
 
 /// lmc's working files are not project files. List them in the clone's `.git/info/exclude`, so
 /// `git status`, and any check built on it, does not count them. Nothing is committed and no
-/// tracked file changes. `.claude/settings.json` is listed only when lmc created it.
-fn exclude_own_paths(ctx: &Ctx, own_settings: bool) -> Vec<String> {
+/// tracked file changes. `.claude/settings.json` is listed only when lmc created it, and the
+/// code graph (`graphify-out/`) only while the knowledge layer is on.
+pub fn exclude_own_paths(ctx: &Ctx, own_settings: bool) -> Vec<String> {
     let (Some(file), Some(prefix)) = (
         ctx.git(&["rev-parse", "--git-path", "info/exclude"]),
         ctx.git(&["rev-parse", "--show-prefix"]),
@@ -823,6 +839,9 @@ fn exclude_own_paths(ctx: &Ctx, own_settings: bool) -> Vec<String> {
     ];
     if own_settings {
         own.push(".claude/settings.json".into());
+    }
+    if crate::knowledge::enabled() {
+        own.push(format!("{}/", crate::knowledge::GRAPH_DIR));
     }
     let added: Vec<String> = own
         .iter()
@@ -1405,6 +1424,10 @@ fn task_json(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Value {
     if !keep.is_empty() {
         v["keep_work_of"] = json!(keep);
     }
+    // Where the knowledge bundle describes this task's files, when there is a bundle.
+    if let Some(k) = crate::knowledge::concepts_for(ctx, &t.files) {
+        v["knowledge"] = k;
+    }
     v
 }
 
@@ -1531,9 +1554,10 @@ fn deleted_files(ctx: &Ctx, files: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// True for a path lmc or Claude Code owns, not the project: `.checkpoint/`, `lmc/`, `.claude/`.
+/// True for a path lmc or Claude Code owns, not the project: `.checkpoint/`, `lmc/`, `.claude/`,
+/// and the code graph of the knowledge layer (`graphify-out/`).
 pub fn own_path(f: &str) -> bool {
-    [GATE, WORK, ".claude"]
+    [GATE, WORK, ".claude", crate::knowledge::GRAPH_DIR]
         .iter()
         .any(|d| f == *d || f.starts_with(&format!("{d}/")))
 }
