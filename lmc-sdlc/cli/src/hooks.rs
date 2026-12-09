@@ -531,11 +531,16 @@ fn lmc_only(cmd: &str, root: &str) -> bool {
 const BYPRODUCTS: [&str; 4] = ["__pycache__", ".pytest_cache", "node_modules", ".DS_Store"];
 
 /// The changed and new files of the project as git sees them, each with its size and time of
-/// change. lmc's own folders are left out. Empty outside a git repository.
+/// change. lmc's own folders and the code graph (`graphify-out/`, which the knowledge layer
+/// rebuilds in the background after a commit) are left out. Empty outside a git repository.
 fn tree(ctx: &Ctx) -> BTreeMap<String, String> {
     ctx.dirty()
         .into_iter()
-        .filter(|p| ![GATE, WORK].iter().any(|d| p.starts_with(&format!("{d}/"))))
+        .filter(|p| {
+            ![GATE, WORK, crate::knowledge::GRAPH_DIR]
+                .iter()
+                .any(|d| p.starts_with(&format!("{d}/")))
+        })
         .map(|p| {
             let sig = fs::metadata(ctx.root.join(&p))
                 .map(|m| format!("{}:{:?}", m.len(), m.modified().ok()))

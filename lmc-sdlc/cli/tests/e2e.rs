@@ -13,6 +13,9 @@ const SLUG: &str = "add-greeting";
 struct Repo {
     _tmp: TempDir,
     root: PathBuf,
+    /// The knowledge layer is off unless a test is about it (`Repo::with_knowledge`): it builds a
+    /// code graph and installs a git hook, and the machine may have Graphify installed.
+    knowledge: bool,
 }
 
 struct TempDir(PathBuf);
@@ -59,7 +62,39 @@ impl Repo {
             .status()
             .unwrap();
         fs::write(root.join("spec.md"), "# Add greeting\n\nPrint hello.\n").unwrap();
-        Repo { _tmp: tmp, root }
+        Repo {
+            _tmp: tmp,
+            root,
+            knowledge: false,
+        }
+    }
+
+    /// A repository with the knowledge layer on and a stand-in for Graphify: `graphify update .`
+    /// writes the graph of `graph_fixture`, stamped with HEAD, and counts its calls. With a file
+    /// `frozen` next to it, it leaves a graph that exists as it is, as Graphify does after a
+    /// commit that changed no symbol and no edge.
+    fn with_knowledge() -> Repo {
+        let mut r = Repo::new();
+        r.knowledge = true;
+        let bin = r._tmp.0.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("graph.json"), graph_fixture().to_string()).unwrap();
+        let tool = bin.join("graphify");
+        fs::write(
+            &tool,
+            "#!/bin/sh\n[ \"$1\" = update ] || exit 2\nhere=$(dirname \"$0\")\nmkdir -p graphify-out\n\
+             echo update >> \"$here/calls\"\n\
+             [ -e \"$here/frozen\" ] && [ -e graphify-out/graph.json ] && exit 0\n\
+             head=$(git rev-parse -q --verify HEAD 2>/dev/null)\n\
+             sed \"s/__HEAD__/$head/\" \"$here/graph.json\" > graphify-out/graph.json\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        r
     }
 
     fn cmd(&self) -> Command {
@@ -71,7 +106,15 @@ impl Repo {
             .env_remove("CLAUDE_PROJECT_DIR")
             // Git reads only the project's own config: no system or XDG user.name leaks in.
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("XDG_CONFIG_HOME");
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("LMC_SKIP_HOOK")
+            .env_remove("GRAPHIFY_SKIP_HOOK");
+        if self.knowledge {
+            c.env("LMC_KNOWLEDGE", "on")
+                .env("LMC_GRAPHIFY", self._tmp.0.join("bin").join("graphify"));
+        } else {
+            c.env("LMC_KNOWLEDGE", "off");
+        }
         c
     }
 
@@ -7925,4 +7968,774 @@ fn a_final_review_that_changed_a_file_reopens_its_task() {
     let v = r.lmc(&["next"]);
     assert_eq!(r.lmc(&["status"])["phase"], "building", "{v}");
     assert!(prompt(&v).contains("T1"), "{v}");
+}
+
+// ---------------------------------------------------------------- knowledge layer
+
+/// The graph the stand-in for Graphify writes: two code communities big enough for a Module
+/// (Greeter, Store), one too small for one (Tiny), a document node, and one inferred edge.
+fn graph_fixture() -> Value {
+    let node = |id: &str, label: &str, file: &str, line: &str, community: i64, name: &str| {
+        json!({"id": id, "label": label, "file_type": "code", "_origin": "ast", "source_file": file,
+               "source_location": line, "community": community, "community_name": name})
+    };
+    let edge = |s: &str, t: &str, relation: &str, confidence: &str| json!({"source": s, "target": t, "relation": relation, "confidence": confidence});
+    json!({
+        "directed": true, "multigraph": false, "graph": {},
+        "nodes": [
+            node("src_greet", "greet.py", "src/greet.py", "L1", 0, "Greeter"),
+            node("src_greet_greet", "greet()", "src/greet.py", "L3", 0, "Greeter"),
+            node("src_greet_name", "name()", "src/greet.py", "L9", 0, "Greeter"),
+            node("src_store", "store.py", "src/store.py", "L1", 1, "Store"),
+            node("src_store_store", "Store", "src/store.py", "L2", 1, "Store"),
+            node("src_store_store_get", ".get()", "src/store.py", "L5", 1, "Store"),
+            node("src_tiny_one", "one()", "src/tiny.py", "L1", 2, "Tiny"),
+            {"id": "readme", "label": "README", "file_type": "document", "source_file": "README.md",
+             "community": 0, "community_name": "Greeter"}
+        ],
+        "links": [
+            edge("src_greet", "src_greet_greet", "contains", "EXTRACTED"),
+            edge("src_greet", "src_greet_name", "contains", "EXTRACTED"),
+            edge("src_greet_greet", "src_greet_name", "calls", "EXTRACTED"),
+            edge("src_greet_greet", "src_store_store_get", "calls", "EXTRACTED"),
+            edge("src_store", "src_store_store", "contains", "EXTRACTED"),
+            edge("src_store_store", "src_store_store_get", "method", "EXTRACTED"),
+            edge("src_store_store", "src_greet_name", "semantically_similar_to", "INFERRED"),
+            edge("src_tiny_one", "src_greet_greet", "calls", "EXTRACTED")
+        ],
+        "hyperedges": [],
+        "built_at_commit": "__HEAD__"
+    })
+}
+
+/// A file of the knowledge bundle, or nothing when it is not there.
+fn bundle(r: &Repo, p: &str) -> String {
+    fs::read_to_string(r.root.join("lmc/knowledge").join(p)).unwrap_or_default()
+}
+
+fn source_files(r: &Repo) {
+    fs::create_dir_all(r.root.join("src")).unwrap();
+    r.write("src/greet.py", "def greet():\n    return name()\n");
+    r.write("src/store.py", "class Store:\n    pass\n");
+    r.write("src/tiny.py", "def one():\n    return 1\n");
+}
+
+/// Git with the environment lmc gets, so the post-commit block runs as it does for the human.
+fn git_as(r: &Repo, args: &[&str], env: &[(&str, &str)]) -> String {
+    let mut c = Command::new("git");
+    c.current_dir(&r.root).args(args);
+    for (k, v) in r.cmd().get_envs() {
+        match v {
+            Some(v) => c.env(k, v),
+            None => c.env_remove(k),
+        };
+    }
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
+}
+
+/// Commit everything; the post-commit hook runs. Returns the new HEAD.
+fn commit(r: &Repo, message: &str, env: &[(&str, &str)]) -> String {
+    git_as(r, &["add", "-A"], &[]);
+    git_as(
+        r,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            message,
+        ],
+        env,
+    );
+    let head = git(r, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_eq!(head.len(), 40, "no commit was made");
+    head
+}
+
+/// Wait for the background job of the post-commit block to index \`head\` and to end.
+fn wait_for_index(r: &Repo, head: &str) -> Value {
+    for _ in 0..300 {
+        let state: Value = serde_json::from_str(&bundle(r, ".state.json")).unwrap_or(Value::Null);
+        if state["commit"] == head && !r.root.join("lmc/knowledge/.refresh.lock").exists() {
+            return state;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("the post-commit job did not index {head}");
+}
+
+/// What \`lmc hook post-commit\` prints: the line the block appends to the log.
+fn post_commit(r: &Repo, env: &[(&str, &str)]) -> String {
+    let mut c = r.cmd();
+    c.args(["hook", "post-commit"]).stdin(Stdio::null());
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
+}
+
+#[test]
+fn init_builds_the_graph_the_bundle_and_the_post_commit_block() {
+    let r = Repo::with_knowledge();
+    source_files(&r);
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(
+        v["git_excluded"],
+        json!([
+            "/.checkpoint/",
+            "/lmc/",
+            "/.claude/jobs/",
+            "/.claude/settings.json",
+            "/graphify-out/"
+        ]),
+        "{v}"
+    );
+    let k = &v["knowledge"];
+    assert_eq!(k["graphify"], "present", "{v}");
+    assert_eq!(k["hook"], "installed: .git/hooks/post-commit", "{v}");
+    assert!(
+        k["bundle"]
+            .as_str()
+            .unwrap()
+            .starts_with("built: lmc/knowledge/index.md: 7 concepts, 7 new"),
+        "{v}"
+    );
+    assert!(r.root.join("graphify-out/graph.json").is_file());
+
+    // The bundle is OKF v0.2: an index with the version, and concepts with a type.
+    let index = bundle(&r, "index.md");
+    assert!(
+        index.starts_with("---\nokf_version: \"0.2\"\n---\n"),
+        "{index}"
+    );
+    for line in [
+        "* [Add greeting](/features/add-greeting.md) - Print hello.",
+        "* [Greeter](/modules/greeter.md) - 2 symbols in 1 file under src: a code community of the Graphify graph.",
+        "* [Store](/modules/store.md)",
+        "* [greet()](/hubs/src-greet-greet.md)",
+    ] {
+        assert!(index.contains(line), "{line}\n{index}");
+    }
+    // A community of one node is no module, a node that stands for a file is no hub, and a
+    // document is not code.
+    assert!(
+        !index.contains("Tiny") && !index.contains("greet.py]") && !index.contains("README"),
+        "{index}"
+    );
+    let module = bundle(&r, "modules/greeter.md");
+    for part in [
+        "type: Module\ntitle: Greeter\n",
+        "status: draft\n",
+        "generated: { by: lmc/",
+        "stale_after: ",
+        "  - { id: S1, resource: src/greet.py, last_modified: ",
+        "# Symbols\n- `greet()`: `src/greet.py:L3`\n- `name()`: `src/greet.py:L9`\n",
+        "# Depends on\n- [Store](/modules/store.md): 1 edge (calls)\n",
+        "# Used by\n- no other module\n",
+    ] {
+        assert!(module.contains(part), "{part}\n{module}");
+    }
+    // An inferred edge is named apart from the parsed ones.
+    let store = bundle(&r, "modules/store.md");
+    assert!(
+        store.contains("# Used by\n- [Greeter](/modules/greeter.md): 1 edge (calls)\n"),
+        "{store}"
+    );
+    assert!(
+        store.contains("# Inferred\n- [Greeter](/modules/greeter.md): 1 inferred edge (semantically_similar_to)\n"),
+        "{store}"
+    );
+    let hub = bundle(&r, "hubs/src-greet-greet.md");
+    assert!(hub.contains("type: Hub\ntitle: greet()\n"), "{hub}");
+    assert!(
+        hub.contains("- Degree 4: 2 edges incoming and 2 edges outgoing."),
+        "{hub}"
+    );
+    assert!(
+        hub.contains("# Module\n- [Greeter](/modules/greeter.md)\n"),
+        "{hub}"
+    );
+    let feature = bundle(&r, "features/add-greeting.md");
+    assert!(
+        feature.contains("type: Feature\ntitle: Add greeting\n"),
+        "{feature}"
+    );
+    assert!(
+        feature.contains("tags: [feature, planning]\nstatus: draft\n"),
+        "{feature}"
+    );
+    assert!(bundle(&r, "log.md").contains("* **Creation**: [Greeter](/modules/greeter.md)."));
+
+    // Neither the bundle nor the graph is a project file to git, and the block calls the shim.
+    assert_eq!(git(&r, &["status", "--porcelain"]), "?? spec.md\n?? src/\n");
+    let hook = fs::read_to_string(r.root.join(".git/hooks/post-commit")).unwrap();
+    assert!(
+        hook.starts_with("#!/bin/sh\n# lmc-knowledge-start\n"),
+        "{hook}"
+    );
+    assert!(
+        hook.contains("/.checkpoint/lmc\" hook post-commit </dev/null"),
+        "{hook}"
+    );
+    assert!(hook.ends_with("# lmc-knowledge-end\n"), "{hook}");
+    let check = r.lmc(&["knowledge", "check"]);
+    assert_eq!(check["ok"], true, "{check}");
+    assert_eq!(check["concepts"], 7, "{check}");
+    assert_eq!(check["policy"], json!([]), "{check}");
+}
+
+#[test]
+fn a_commit_reindexes_the_graph_and_the_bundle_in_the_background() {
+    let r = Repo::with_knowledge();
+    source_files(&r);
+    r.lmc(&["init", "spec.md"]);
+    let calls = || {
+        fs::read_to_string(r._tmp.0.join("bin/calls"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    assert_eq!(calls(), 1);
+    let first = commit(&r, "base", &[]);
+    let state = wait_for_index(&r, &first);
+    assert_eq!(state["graph_commit"], first.as_str(), "{state}");
+    assert_eq!(
+        state["files"]["src/greet.py"],
+        json!(["modules/greeter.md"]),
+        "{state}"
+    );
+    assert_eq!(calls(), 2);
+    let status = r.lmc(&["knowledge", "status"]);
+    assert_eq!(status["current"], true, "{status}");
+    assert_eq!(status["graph"]["behind"], 0, "{status}");
+    assert_eq!(status["hook"]["installed"], true, "{status}");
+    // No file of a concept changed with the commit: the concept is as init wrote it.
+    let before = bundle(&r, "modules/greeter.md");
+    assert!(!before.contains("source_commit:"), "{before}");
+
+    // A changed source file: its concepts are generated again, at the new commit.
+    r.write("src/greet.py", "def greet():\n    return name().upper()\n");
+    let second = commit(&r, "shout", &[]);
+    wait_for_index(&r, &second);
+    let after = bundle(&r, "modules/greeter.md");
+    assert!(
+        after.contains(&format!("source_commit: {second}\n")),
+        "{after}"
+    );
+    assert_ne!(before, after);
+    assert!(!bundle(&r, "modules/store.md").contains("source_commit:"));
+    let log = bundle(&r, "log.md");
+    assert!(
+        log.contains("* **Update**: [Greeter](/modules/greeter.md)."),
+        "{log}"
+    );
+    assert!(
+        log.contains("* **Update**: [greet()](/hubs/src-greet-greet.md)."),
+        "{log}"
+    );
+    assert!(!log.contains("**Update**: [Store]"), "{log}");
+    // The job says what it did in the log the block names, and writes nothing lmc gates on.
+    let said = fs::read_to_string(r._tmp.0.join("home/.cache/lmc-knowledge.log")).unwrap();
+    assert!(
+        said.contains(&format!("{} re-indexed: ", &second[..7])),
+        "{said}"
+    );
+    assert_eq!(git(&r, &["status", "--porcelain"]), "");
+    assert!(ledger(&r).iter().all(|row| row["gate"] == "init"));
+
+    // LMC_SKIP_HOOK=1 skips one commit; the next refresh by hand catches up.
+    r.write("src/store.py", "class Store:\n    size = 0\n");
+    let third = commit(&r, "size", &[("LMC_SKIP_HOOK", "1")]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let status = r.lmc(&["knowledge", "status"]);
+    assert_eq!(status["current"], false, "{status}");
+    assert_eq!(status["bundle"]["behind"], 1, "{status}");
+    assert!(
+        status["reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("1 commit behind HEAD"),
+        "{status}"
+    );
+    let v = r.lmc(&["knowledge", "refresh"]);
+    assert_eq!(v["commit"], &third[..7], "{v}");
+    assert_eq!(v["graph_commit"], &third[..7], "{v}");
+    assert_eq!(r.lmc(&["knowledge", "status"])["current"], true);
+}
+
+/// Graphify writes no graph, and so no commit stamp, when a commit changed no symbol and no edge.
+#[test]
+fn a_commit_that_changes_no_symbol_still_leaves_the_graph_current() {
+    let r = Repo::with_knowledge();
+    source_files(&r);
+    r.lmc(&["init", "spec.md"]);
+    let calls = || {
+        fs::read_to_string(r._tmp.0.join("bin/calls"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    // The graph of init was built before the first commit: it names none.
+    let head = commit(&r, "base", &[("LMC_SKIP_HOOK", "1")]);
+    let status = r.lmc(&["knowledge", "status"]);
+    assert_eq!(status["current"], false, "{status}");
+    assert!(
+        status["reasons"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("the code graph names no commit"),
+        "{status}"
+    );
+    fs::write(r._tmp.0.join("bin/frozen"), "").unwrap();
+    let before = calls();
+    let v = r.lmc(&["knowledge", "refresh"]);
+    assert_eq!(calls(), before + 1);
+    assert_eq!(v["graph_commit"], &head[..7], "{v}");
+    assert!(v.get("graph_note").is_none(), "{v}");
+    assert!(!fs::read_to_string(r.root.join("graphify-out/graph.json"))
+        .unwrap()
+        .contains(&head));
+    let status = r.lmc(&["knowledge", "status"]);
+    assert_eq!(status["current"], true, "{status}");
+    assert_eq!(status["graph"]["behind"], 0, "{status}");
+    // Graphify answered for this commit: it is not asked again.
+    r.lmc(&["knowledge", "refresh"]);
+    assert_eq!(calls(), before + 1);
+
+    // The next commit is asked about again, also by the post-commit job.
+    r.write("notes.txt", "x\n");
+    let next = commit(&r, "notes", &[]);
+    let state = wait_for_index(&r, &next);
+    assert_eq!(state["graph_commit"], next.as_str(), "{state}");
+    assert_eq!(calls(), before + 2);
+    assert_eq!(r.lmc(&["knowledge", "status"])["current"], true);
+}
+
+#[test]
+fn a_refresh_that_finds_nothing_new_rewrites_nothing() {
+    let r = Repo::with_knowledge();
+    source_files(&r);
+    r.lmc(&["init", "spec.md"]);
+    commit(&r, "base", &[("LMC_SKIP_HOOK", "1")]);
+    let v = r.lmc(&["knowledge", "refresh"]);
+    assert_eq!(
+        (&v["created"], &v["updated"], &v["tombstoned"]),
+        (&json!(0), &json!(0), &json!(0)),
+        "{v}"
+    );
+    let read = || {
+        [
+            "index.md",
+            "log.md",
+            ".state.json",
+            "modules/greeter.md",
+            "modules/index.md",
+            "hubs/src-greet-greet.md",
+        ]
+        .map(|p| bundle(&r, p))
+    };
+    let before = read();
+    let calls = || {
+        fs::read_to_string(r._tmp.0.join("bin/calls"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let built = calls();
+    // The stamp of a second later would show in any file that was written again.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let v = r.lmc(&["knowledge", "refresh"]);
+    assert_eq!(
+        (&v["created"], &v["updated"]),
+        (&json!(0), &json!(0)),
+        "{v}"
+    );
+    assert_eq!(read(), before);
+    // The graph is at HEAD already: Graphify is not run again.
+    assert_eq!(calls(), built);
+}
+
+#[test]
+fn a_concept_the_graph_stops_producing_becomes_a_tombstone() {
+    let r = Repo::with_knowledge();
+    source_files(&r);
+    r.lmc(&["init", "spec.md"]);
+    let fixture = r._tmp.0.join("bin/graph.json");
+    let rebuild = |graph: &Value| {
+        fs::write(&fixture, graph.to_string()).unwrap();
+        fs::remove_file(r.root.join("graphify-out/graph.json")).unwrap();
+        r.lmc(&["knowledge", "refresh"])
+    };
+    let mut without = graph_fixture();
+    without["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|n| n["source_file"] != "src/store.py");
+    let v = rebuild(&without);
+    // The module and its two hubs are gone from the graph; what pointed at them is written again.
+    assert_eq!(v["tombstoned"], 3, "{v}");
+    assert_eq!(v["updated"], 3, "{v}");
+    let store = bundle(&r, "modules/store.md");
+    assert!(store.contains("type: Module\ntitle: Store\n"), "{store}");
+    assert!(store.contains("status: deprecated\n"), "{store}");
+    assert!(store.contains("\n# Deprecated\n- Since "), "{store}");
+    assert!(store.contains("# Files\n- `src/store.py`\n"), "{store}");
+    assert!(!bundle(&r, "index.md").contains("modules/store.md"));
+    assert!(!bundle(&r, "modules/index.md").contains("Store"));
+    assert!(bundle(&r, "log.md").contains("* **Deprecation**: [Store](/modules/store.md)."));
+    // A tombstone is a conforming concept, and it is not tombstoned twice.
+    assert_eq!(r.lmc(&["knowledge", "check"])["ok"], true);
+    assert_eq!(r.lmc(&["knowledge", "refresh"])["tombstoned"], 0);
+    assert_eq!(r.lmc(&["knowledge", "status"])["bundle"]["deprecated"], 3);
+
+    // The graph produces it again: it is a draft once more.
+    let v = rebuild(&graph_fixture());
+    assert_eq!(
+        (&v["updated"], &v["tombstoned"]),
+        (&json!(6), &json!(0)),
+        "{v}"
+    );
+    let store = bundle(&r, "modules/store.md");
+    assert!(
+        store.contains("status: draft\n") && !store.contains("# Deprecated"),
+        "{store}"
+    );
+
+    // A concept a human wrote is theirs: lmc neither rewrites nor tombstones it.
+    r.write(
+        "lmc/knowledge/modules/notes.md",
+        "---\ntype: Note\ntitle: Mine\n---\n\nKeep.\n",
+    );
+    assert_eq!(r.lmc(&["knowledge", "refresh"])["tombstoned"], 0);
+    assert_eq!(
+        bundle(&r, "modules/notes.md"),
+        "---\ntype: Note\ntitle: Mine\n---\n\nKeep.\n"
+    );
+    // A generated concept somebody cut down by hand still becomes a tombstone, by its path.
+    r.write(
+        "lmc/knowledge/hubs/gone.md",
+        "---\ntype: Hub\ngenerated: { by: lmc/0.5.0, at: \"2026-01-01T00:00:00Z\" }\n---\n\nOld.\n",
+    );
+    assert_eq!(r.lmc(&["knowledge", "refresh"])["tombstoned"], 1);
+    let gone = bundle(&r, "hubs/gone.md");
+    assert!(gone.contains("status: deprecated\n"), "{gone}");
+    assert!(bundle(&r, "log.md").contains("* **Deprecation**: [hubs/gone.md](/hubs/gone.md)."));
+}
+
+#[test]
+fn a_concept_verified_by_hand_keeps_its_mark_until_its_source_changes() {
+    let r = Repo::with_knowledge();
+    source_files(&r);
+    r.lmc(&["init", "spec.md"]);
+    let p = r.root.join("lmc/knowledge/modules/greeter.md");
+    let verified = fs::read_to_string(&p).unwrap().replace(
+        "status: draft\n",
+        "status: stable\nverified:\n  - { by: \"human:lin\", at: \"2026-12-01T00:00:00Z\" }\n",
+    );
+    fs::write(&p, &verified).unwrap();
+    assert_eq!(r.lmc(&["knowledge", "refresh"])["updated"], 0);
+    assert_eq!(fs::read_to_string(&p).unwrap(), verified);
+    let check = r.lmc(&["knowledge", "check"]);
+    assert_eq!(
+        check["trust"],
+        json!({"human_verified": 1, "process_verified": 0, "unverified": 6}),
+        "{check}"
+    );
+
+    r.write("src/greet.py", "def greet():\n    return 'hi'\n");
+    let v = r.lmc(&["knowledge", "refresh"]);
+    assert_eq!(v["updated"], 3, "{v}");
+    let now = fs::read_to_string(&p).unwrap();
+    assert!(
+        now.contains("status: draft\n") && !now.contains("verified:"),
+        "{now}"
+    );
+
+    // Frontmatter outside the subset fails no check of OKF as long as it has a type.
+    r.write(
+        "lmc/knowledge/modules/odd.md",
+        "---\ntype: Note\nnested:\n    deep: [1\n---\n\nText.\n",
+    );
+    r.write("lmc/knowledge/modules/bare.md", "No frontmatter.\n");
+    let check = r.lmc(&["knowledge", "check"]);
+    assert_eq!(check["ok"], false, "{check}");
+    assert_eq!(
+        check["conformance"],
+        json!(["modules/bare.md: no parseable frontmatter with a `type`"]),
+        "{check}"
+    );
+    assert_eq!(
+        check["policy"],
+        json!(["modules/odd.md: frontmatter outside the subset lmc reads"]),
+        "{check}"
+    );
+}
+
+#[test]
+fn without_graphify_the_bundle_holds_the_features() {
+    let r = Repo::with_knowledge();
+    fs::remove_file(r._tmp.0.join("bin/graphify")).unwrap();
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(
+        v["knowledge"]["graphify"]
+            .as_str()
+            .unwrap()
+            .starts_with("missing: install it with"),
+        "{v}"
+    );
+    assert!(
+        v["knowledge"]["bundle"]
+            .as_str()
+            .unwrap()
+            .contains("1 concept, 1 new"),
+        "{v}"
+    );
+    assert!(bundle(&r, "index.md").contains("* [Add greeting](/features/add-greeting.md)"));
+    assert!(!r.root.join("graphify-out").exists());
+    let status = r.lmc(&["knowledge", "status"]);
+    assert_eq!(status["graphify"]["installed"], false, "{status}");
+    assert!(
+        status["reasons"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("Graphify is not installed"),
+        "{status}"
+    );
+
+    // LMC_KNOWLEDGE=off: init leaves the layer alone, and every sub-command says so.
+    let off = Repo::new();
+    let v = off.lmc(&["init", "spec.md"]);
+    assert_eq!(
+        v["knowledge"],
+        json!({"skipped": "LMC_KNOWLEDGE=off"}),
+        "{v}"
+    );
+    assert!(!off.root.join("lmc/knowledge").exists());
+    assert!(!off.root.join(".git/hooks/post-commit").exists());
+    let v = off.lmc(&["knowledge", "refresh"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(
+        v["skipped"].as_str().unwrap().contains("LMC_KNOWLEDGE=off"),
+        "{v}"
+    );
+    assert!(!off.root.join("lmc/knowledge").exists());
+}
+
+#[test]
+fn a_finished_feature_is_stable_and_verified_by_its_signer() {
+    let r = Repo::with_knowledge();
+    first_feature_done(&r);
+    let v = r.lmc(&["knowledge", "refresh"]);
+    assert_eq!(v["updated"], 1, "{v}");
+    let feature = bundle(&r, "features/add-greeting.md");
+    for part in [
+        "tags: [feature, done]\nstatus: stable\n",
+        "verified:\n  - { by: \"human:dana-o-neill\", at: ",
+        "# Status\n- Phase: done (tier 1).\n- Signed off by Dana O'Neill.\n",
+        "# Requirements\n- R1: the file is there\n",
+        "# Tasks\n- T1: write it\n",
+        "# Files\n- `greet.sh` (T1)\n",
+        "- `lmc/add-greeting/signoff.md`\n",
+    ] {
+        assert!(feature.contains(part), "{part}\n{feature}");
+    }
+    let check = r.lmc(&["knowledge", "check"]);
+    assert_eq!(check["trust"]["human_verified"], 1, "{check}");
+}
+
+#[test]
+fn the_block_is_replaced_not_repeated_and_unhook_removes_only_it() {
+    let r = Repo::with_knowledge();
+    let hook = r.root.join(".git/hooks/post-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\necho mine\n").unwrap();
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(
+        v["knowledge"]["hook"], "installed: .git/hooks/post-commit",
+        "{v}"
+    );
+    let v = r.lmc(&["knowledge", "bootstrap"]);
+    assert_eq!(v["ok"], true, "{v}");
+    let steps = v["steps"].as_array().unwrap();
+    assert_eq!(
+        steps
+            .iter()
+            .map(|s| s["step"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["graphify", "exclude", "hook", "bundle"]
+    );
+    assert_eq!(steps[2]["state"], "present", "{v}");
+    // A block of an older lmc is replaced.
+    let text = fs::read_to_string(&hook)
+        .unwrap()
+        .replace("hook post-commit", "hook old-name");
+    fs::write(&hook, text).unwrap();
+    let v = r.lmc(&["knowledge", "bootstrap"]);
+    assert_eq!(v["steps"][2]["state"], "updated", "{v}");
+    let text = fs::read_to_string(&hook).unwrap();
+    assert!(
+        text.starts_with("#!/bin/sh\necho mine\n# lmc-knowledge-start\n"),
+        "{text}"
+    );
+    assert_eq!(text.matches("# lmc-knowledge-start").count(), 1, "{text}");
+    assert!(!text.contains("old-name"), "{text}");
+
+    let v = r.lmc(&["knowledge", "unhook"]);
+    assert_eq!(v["removed"], true, "{v}");
+    assert_eq!(fs::read_to_string(&hook).unwrap(), "#!/bin/sh\necho mine\n");
+    assert_eq!(r.lmc(&["knowledge", "unhook"])["removed"], false);
+    assert!(r.root.join("lmc/knowledge/index.md").is_file());
+
+    // A hook in another language is left alone, and so is a hooks folder the project tracks.
+    fs::write(&hook, "#!/usr/bin/env python3\nprint('mine')\n").unwrap();
+    let v = r.lmc(&["knowledge", "bootstrap"]);
+    assert_eq!(v["steps"][2]["state"], "skipped", "{v}");
+    assert!(
+        v["steps"][2]["detail"]
+            .as_str()
+            .unwrap()
+            .ends_with("is not a shell script"),
+        "{v}"
+    );
+    assert_eq!(
+        fs::read_to_string(&hook).unwrap(),
+        "#!/usr/bin/env python3\nprint('mine')\n"
+    );
+    fs::remove_file(&hook).unwrap();
+    git(&r, &["config", "core.hooksPath", ".githooks"]);
+    let v = r.lmc(&["knowledge", "bootstrap"]);
+    assert_eq!(v["steps"][2]["state"], "skipped", "{v}");
+    assert!(
+        v["steps"][2]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("core.hooksPath"),
+        "{v}"
+    );
+    assert!(!r.root.join(".githooks").exists());
+}
+
+#[test]
+fn the_post_commit_job_skips_what_must_not_reindex() {
+    let r = Repo::with_knowledge();
+    source_files(&r);
+    r.lmc(&["init", "spec.md"]);
+    let head = commit(&r, "base", &[("LMC_SKIP_HOOK", "1")]);
+    let state = || bundle(&r, ".state.json");
+    let before = state();
+    assert!(!before.contains(&head));
+
+    // Switched off for this commit, or altogether: not a word, and nothing is written.
+    assert_eq!(post_commit(&r, &[("LMC_SKIP_HOOK", "1")]), "");
+    assert_eq!(post_commit(&r, &[("GRAPHIFY_SKIP_HOOK", "1")]), "");
+    assert_eq!(post_commit(&r, &[("LMC_KNOWLEDGE", "off")]), "");
+    // A merge in progress makes its own commit when it ends.
+    r.write(".git/MERGE_HEAD", &head);
+    assert!(post_commit(&r, &[]).contains(&format!(
+        "{} skipped: MERGE_HEAD is in progress",
+        &head[..7]
+    )));
+    fs::remove_file(r.root.join(".git/MERGE_HEAD")).unwrap();
+    assert_eq!(state(), before);
+
+    // A commit of the index alone does not start the next index.
+    git_as(&r, &["add", "-f", "graphify-out/graph.json"], &[]);
+    let head = commit(&r, "graph", &[("LMC_SKIP_HOOK", "1")]);
+    assert!(post_commit(&r, &[]).contains("skipped: the commit changed only the index"));
+    assert_eq!(state(), before);
+
+    // Any other commit is indexed, and Git's own variables of a hook do not mislead the job.
+    r.write("src/tiny.py", "def one():\n    return 2\n");
+    let head2 = commit(&r, "two", &[("LMC_SKIP_HOOK", "1")]);
+    assert_ne!(head, head2);
+    let said = post_commit(
+        &r,
+        &[
+            ("GIT_INDEX_FILE", "/nonexistent/index"),
+            ("GIT_PREFIX", "src/"),
+        ],
+    );
+    assert!(
+        said.contains(&format!("{} re-indexed: ", &head2[..7])),
+        "{said}"
+    );
+    assert!(state().contains(&head2));
+}
+
+#[test]
+fn the_gates_ignore_the_code_graph() {
+    // The layer is off here, so git lists graphify-out/: the gate itself must leave it out.
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let ev = json!({"tool_name": "mcp__index__change", "tool_use_id": "g1", "tool_input": {"path": "x"}});
+    assert_eq!(r.hook("pre-tool", ev.clone()), json!({}));
+    fs::create_dir_all(r.root.join("graphify-out")).unwrap();
+    r.write("graphify-out/graph.json", "{}");
+    assert_eq!(r.hook("post-mcp", ev), json!({}));
+    assert!(rows(&ledger(&r), "pre-approval-edit").is_empty());
+}
+
+#[test]
+fn the_slug_knowledge_is_the_bundles() {
+    let r = Repo::new();
+    let v = r.lmc(&["init", "spec.md", "--slug", "knowledge"]);
+    assert_eq!(v["slug"], "knowledge-feature", "{v}");
+    assert!(r.root.join("lmc/knowledge-feature/spec.md").is_file());
+    assert!(!r.root.join("lmc/knowledge").exists());
+}
+
+#[test]
+fn the_planner_and_the_task_are_pointed_at_the_bundle() {
+    let r = Repo::with_knowledge();
+    source_files(&r);
+    r.lmc(&["init", "spec.md"]);
+    let v = r.lmc(&["next"]);
+    let prompt = action(&v, "agent")["prompt"].as_str().unwrap();
+    assert!(
+        prompt.contains("\nKnowledge base: lmc/knowledge/index.md indexes the project's modules"),
+        "{prompt}"
+    );
+    r.plan(json!({"tasks": [
+        {"id": "T1", "title": "shout", "req": ["R1", "R2"], "files": ["src/greet.py", "src/new.py"],
+         "check": "test -f src/greet.py"}],
+        "checks": ["test -f src/greet.py"]}));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    let v = r.lmc(&["task", "show", "T1"]);
+    assert_eq!(
+        v["knowledge"],
+        json!({"index": "lmc/knowledge/index.md", "modules": ["lmc/knowledge/modules/greeter.md"]}),
+        "{v}"
+    );
+    // The feature concept names the plan once a refresh reads it, and the module names the feature.
+    r.lmc(&["knowledge", "refresh"]);
+    let feature = bundle(&r, "features/add-greeting.md");
+    assert!(
+        feature.contains("- `src/greet.py` (T1): [Greeter](/modules/greeter.md)\n"),
+        "{feature}"
+    );
+    assert!(feature.contains("- `src/new.py` (T1)\n"), "{feature}");
+    assert!(bundle(&r, "modules/greeter.md")
+        .contains("# Features\n- [Add greeting](/features/add-greeting.md): T1\n"));
+
+    // Without a bundle nothing points at one.
+    let off = Repo::new();
+    off.lmc(&["init", "spec.md"]);
+    let v = off.lmc(&["next"]);
+    assert!(
+        !action(&v, "agent")["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Knowledge base"),
+        "{v}"
+    );
 }

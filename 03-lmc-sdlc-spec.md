@@ -36,7 +36,7 @@ lmc-sdlc is CHECKPOINT with a lifecycle on top. CHECKPOINT decides how work runs
 
 1. Each CHECKPOINT requirement (V-, P-, D-, J-, S-, C-, T-, K-, R-) applies unchanged. This spec cites them by ID and does not restate them.
 2. An sdlc behaviour carries over only if it fits CHECKPOINT. A behaviour that conflicts with CHECKPOINT is dropped or adapted. §11 lists every such decision.
-3. An sdlc behaviour outside the six phases does not carry over. This covers the knowledge bundle, Gortex wiring, Repomix packs and Archify documents.
+3. An sdlc behaviour outside the six phases does not carry over. This covers Gortex wiring, Repomix packs and Archify documents. The knowledge bundle came back in 0.5.0 as an aid outside the phases (see the non-goals in §1).
 4. When this spec and CHECKPOINT disagree, CHECKPOINT wins. Treat the disagreement as a defect in this spec.
 
 ### Tags
@@ -57,7 +57,7 @@ Goals G1–G5 are inherited from `[CP §1]`. lmc-sdlc adds three goals:
 
 Non-goals: the non-goals of `[CP §1]`, plus:
 
-- No code-knowledge layer. The graph, OKF bundle, Gortex, Repomix and Archify are not part of lmc-sdlc. A later layer may add them.
+- No code-knowledge gate. Since 0.5.0 lmc-sdlc keeps a Graphify code graph and an OKF bundle (`lmc/knowledge/`), re-indexed after each commit, as an aid for the planner, the worker and the reviewer: no gate reads it, it writes no ledger row, and `LMC_KNOWLEDGE=off` leaves it out. Gortex, Repomix and Archify are not part of lmc-sdlc.
 - No Workflow-tool fan-out by default. Multi-agent work goes through the coordinator (L5), not through Workflow scripts.
 
 ## 2. Architecture
@@ -505,4 +505,4 @@ The inherited tests AT-V1..3, AT-P1..2 and AT-D1..3 must pass first.
 | 3 | The Stop-hook cap is 8 consecutive blocks. | Ledger review catches it. Do not raise the cap by default `[CP §13 #4]`. |
 | 4 | The reviewer has no Bash, so it cannot inspect runtime behaviour. | Intended: runtime evidence comes from gates, and the reviewer judges evidence. |
 | 5 | Parallel Build steps on overlapping files. | `lmc` refuses to delegate steps whose `files` overlap, until the earlier step is green. |
-| 6 | Dropping the knowledge layer may cost context on large repos. | Measure in Phase 5. Reintroduce later as an opt-in L4 aid, never as a gate. |
+| 6 | Dropping the knowledge layer may cost context on large repos. | Reintroduced in 0.5.0 as an L4 aid, never as a gate: on unless `LMC_KNOWLEDGE=off`. Its effect on context is not measured yet. |

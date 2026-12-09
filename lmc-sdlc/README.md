@@ -20,7 +20,7 @@ claude plugin install lmc-sdlc@lmc-sdlc-rs
 
 To try it without installing, run `claude --plugin-dir ~/lmc-sdlc-rs/lmc-sdlc`.
 
-The plugin needs `git` and Rust 1.80 or later (`cargo`). `lmc` lays out the plan diagram itself, deterministically, at no cost to the session's context. To have the `drawio` skill (`~/.claude/skills/drawio`) draw it, set `LMC_DIAGRAM=skill` in the session's environment; that cost about 10,000 tokens of context for one drawing in a measured run, and after two drawings that fail `lmc diagram --check` the plugin uses its own layout. The draw.io desktop app is optional; it opens the diagram and exports it.
+The plugin needs `git` and Rust 1.80 or later (`cargo`). `lmc` lays out the plan diagram itself, deterministically, at no cost to the session's context. To have the `drawio` skill (`~/.claude/skills/drawio`) draw it, set `LMC_DIAGRAM=skill` in the session's environment; that cost about 10,000 tokens of context for one drawing in a measured run, and after two drawings that fail `lmc diagram --check` the plugin uses its own layout. The draw.io desktop app is optional; it opens the diagram and exports it. [Graphify](https://pypi.org/project/graphifyy/) is optional too: with it, the plugin keeps a code graph and a knowledge base of the project (see Knowledge base).
 
 No build step: `scripts/lmc` is a launcher that builds the Rust binary (`scripts/lmc-bin`) on first use, and again whenever a file under `cli/` is newer than it. A SessionStart hook runs it, so the first build (about a minute, then seconds) happens when the session opens. If cargo is missing, an existing binary still runs. The gate hooks never build: their 10-second timeout is shorter than a release build, so they start `scripts/lmc-bin` directly; a stale binary is rebuilt by the next `.checkpoint/lmc` call or session start. If the binary is missing, a hook in a project without an active feature (none started, or the last one done or abandoned) does nothing; with an active feature, the PreToolUse hook blocks every gated tool call, `.checkpoint/lmc` calls included, with one line that says so, and the other hooks stay silent, until a new session builds lmc.
 
@@ -63,7 +63,7 @@ The feature has one name: the spec's first heading. The planner's `title` in `pl
 
 `lmc` never commits. The final report lists every changed or new file that a task lists in `files`, every file the change removed in `deleted`, and every other changed or new file in `other_files` (what a check wrote, such as bytecode), and says that committing is left to you. A file that was already uncommitted when the feature began, and that no task lists, is in `earlier_files`: it is an earlier feature's work or your own, not this one's.
 
-The feature's slug is the spec's file name (`docs/slugify-spec.md` gives `slugify-spec`). When the file name says nothing (`spec.md`, `README.md`), it is the spec's first heading. It is at most 24 characters and is cut at a word. An accent is dropped and its letter kept (`überblick spec.md` gives `uberblick-spec`).
+The feature's slug is the spec's file name (`docs/slugify-spec.md` gives `slugify-spec`). When the file name says nothing (`spec.md`, `README.md`), it is the spec's first heading. It is at most 24 characters and is cut at a word. An accent is dropped and its letter kept (`überblick spec.md` gives `uberblick-spec`). `lmc/knowledge/` is the knowledge base's folder, so a spec whose slug would be `knowledge` gets `knowledge-feature`.
 
 ## How it maps to CHECKPOINT
 
@@ -150,6 +150,36 @@ Claude cannot answer for you:
 
 Verified live in the interactive terminal UI: after you answer, Claude Code sends a PostToolUse event for AskUserQuestion that carries the same object, keyed by the full question text, in both `tool_response.answers` and `tool_input.answers` (`{"<question> [lmc approve-3]": "Approve"}`), and the hook writes the `human` row from it. The tests replay that event shape and the two older ones.
 
+## Knowledge base
+
+`lmc init` gives the project a knowledge base and keeps it current with every commit. It is an aid for the agents and never a gate: no gate reads it, it writes no ledger row, and a failure in it stops nothing.
+
+- **The code graph.** Graphify parses the code into `graphify-out/graph.json`: symbols, the edges between them, and communities of symbols that belong together. No model is called and nothing leaves the machine (`graphify update .`).
+- **The bundle.** `lmc` writes `lmc/knowledge/` from the graph and from the feature folders, in the Open Knowledge Format v0.2: an `index.md` to read first, a `log.md` of what changed, and one Markdown concept per file with YAML frontmatter.
+  - `modules/`: one concept per code community of three symbols or more: its files, its symbols with their lines, the modules it depends on and the modules that use it (parsed edges apart from inferred ones), and the features whose tasks list its files.
+  - `hubs/`: the ten most connected symbols: change one and much of the project feels it.
+  - `features/`: one concept per `lmc/<slug>/`: summary, phase, requirements, tasks and files. A feature that passed its gates is `stable` and carries a `verified` event: the name of each signer, or `process:lmc-checkpoint` when no tier asked for a signature. Every other concept is a `draft`.
+- **Per commit.** `lmc init` adds one marked block to git's `post-commit` hook. After a commit it starts `lmc hook post-commit` in the background, so the commit does not wait: the graph is rebuilt at the new commit, and the concepts whose content or source files changed are written again. A concept whose sources did not change is not touched, and a refresh that finds nothing new writes no file. A concept the graph no longer produces becomes a `deprecated` tombstone, so links to it still resolve, and is removed after 90 days. A concept you wrote yourself, or verified by hand (`status: stable` with a `verified` entry), is left as it is until its source files change.
+
+The planner is told to read `lmc/knowledge/index.md` before it searches the code. A task's JSON names the module concepts of its files (`knowledge`), for the worker and for the reviewer.
+
+```sh
+.checkpoint/lmc knowledge status      # is the graph and the bundle at HEAD, is the hook in place
+.checkpoint/lmc knowledge refresh     # re-index now
+.checkpoint/lmc knowledge check       # OKF conformance, and what is stale or unverified
+.checkpoint/lmc knowledge bootstrap   # the steps of init again; --install installs Graphify with uv
+.checkpoint/lmc knowledge unhook      # take the block out of the post-commit hook
+```
+
+What to know:
+
+- **Graphify is optional.** Without it the bundle holds the features only, and `status` says how to install it: `uv tool install graphifyy`, or `lmc knowledge bootstrap --install`. `LMC_GRAPHIFY` names another launcher than the one on `PATH`.
+- **Nothing is committed and no tracked file changes.** `lmc/` and `graphify-out/` are in `.git/info/exclude`, so the bundle is local to your checkout, as the plan and the ledger are.
+- **The hook block.** It sits between `# lmc-knowledge-start` and `# lmc-knowledge-end`, next to whatever the hook already held, and `unhook` removes it alone. `lmc` installs no block in a linked worktree, in a hooks folder outside `.git` (`core.hooksPath`), or in a hook that is not a shell script; `bootstrap` says which. The job skips a commit made during a rebase, a merge or a cherry-pick, and a commit that changed only the index itself. Its output goes to `~/.cache/lmc-knowledge.log`.
+- **Switches.** `LMC_KNOWLEDGE=off` in the session's environment leaves the whole layer out: no graph, no bundle, no hook. `LMC_SKIP_HOOK=1 git commit …` skips the re-index of one commit.
+- **The first build.** `lmc init` waits up to 90 seconds for Graphify's first graph; a larger project gets its graph from the first commit's background job, or from `knowledge refresh`.
+- **A finished feature** is `stable` in the bundle from the next re-index: the commit of its work, or `knowledge refresh`.
+
 ## Files
 
 | Path | Written by | Holds |
@@ -164,6 +194,9 @@ Verified live in the interactive terminal UI: after you answer, Claude Code send
 | `.checkpoint/log.jsonl` | `lmc` | The ledger. A `task-check` or `verify` row carries `files_sha`, a hash of the files it ran on: nothing is committed during a build, so the commit alone does not identify the code. |
 | `.checkpoint/lmc` | `lmc init` | A shim, so agents call the CLI by a fixed path |
 | `.claude/jobs/<slug>.yaml` | `lmc` at approval | The CHECKPOINT job manifest |
+| `lmc/knowledge/` | `lmc init`, then the post-commit job | The knowledge base (OKF v0.2): `index.md`, `log.md`, `modules/`, `hubs/`, `features/`, and `.state.json` (the commit it was built at, and which module concepts describe which file) |
+| `graphify-out/` | Graphify, run by `lmc` | The code graph. The edit gates ignore it, as they ignore `lmc/` |
+| `.git/hooks/post-commit` | `lmc init` | One marked block that re-indexes the knowledge base after a commit |
 
 ## What this plugin does not set up
 
@@ -177,7 +210,7 @@ The plugin adds no project policy, isolation or Code Mode. Set up CHECKPOINT §5
 ## Develop
 
 ```sh
-(cd cli && cargo test)                     # 177 end-to-end tests; human answers replay the hook event
+(cd cli && cargo test)                     # 190 end-to-end tests and 3 unit tests; human answers replay the hook event
 (cd cli && cargo clippy --all-targets -- -D warnings)
 scripts/lmc --version                      # rebuilds scripts/lmc-bin if cli/ changed
 claude plugin validate lmc-sdlc
