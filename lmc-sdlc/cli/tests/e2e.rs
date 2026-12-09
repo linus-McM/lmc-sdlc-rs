@@ -16,6 +16,9 @@ struct Repo {
     /// The knowledge layer is off unless a test is about it (`Repo::with_knowledge`): it builds a
     /// code graph and installs a git hook, and the machine may have Graphify installed.
     knowledge: bool,
+    /// The feature is built in the session's checkout unless a test is about its worktree
+    /// (`Repo::with_worktree`): the machine may have Worktrunk installed, and no test runs it.
+    worktree: bool,
 }
 
 struct TempDir(PathBuf);
@@ -66,6 +69,7 @@ impl Repo {
             _tmp: tmp,
             root,
             knowledge: false,
+            worktree: false,
         }
     }
 
@@ -114,6 +118,12 @@ impl Repo {
                 .env("LMC_GRAPHIFY", self._tmp.0.join("bin").join("graphify"));
         } else {
             c.env("LMC_KNOWLEDGE", "off");
+        }
+        if self.worktree {
+            c.env("LMC_WORKTREE", "on")
+                .env("LMC_WT", self._tmp.0.join("bin").join("wt"));
+        } else {
+            c.env("LMC_WORKTREE", "off").env_remove("LMC_WT");
         }
         c
     }
@@ -8736,6 +8746,756 @@ fn the_planner_and_the_task_are_pointed_at_the_bundle() {
             .as_str()
             .unwrap()
             .contains("Knowledge base"),
+        "{v}"
+    );
+}
+
+// ---------------------------------------------------------------- the feature's git worktree
+
+/// A stand-in for Worktrunk: the commands lmc runs, over plain git. It keeps every call in
+/// `wt-calls` next to it, and files next to it change what it does: `setup-fails` fails the setup
+/// hook, `no-gate` leaves the repository without a pre-merge hook, `gate.sh` is the gate, and
+/// `unapproved` says the repository's own hooks wait for the human's approval.
+const FAKE_WT: &str = r##"#!/bin/sh
+here=$(dirname "$0")
+echo "$*" >> "$here/wt-calls"
+[ "$1" = --version ] && { echo "wt 0.0.0-test"; exit 0; }
+dir=.
+if [ "$1" = -C ]; then dir=$2; shift 2; fi
+cd "$dir" || exit 2
+case "$1 $2" in
+"switch --create")
+    top=$(git rev-parse --show-toplevel)
+    path="$top.$(echo "$3" | tr / -)"
+    git worktree add -q -b "$3" "$path" "$5" >/dev/null 2>&1 || { echo "cannot create $3"; exit 1; }
+    printf '{"action": "created", "branch": "%s", "path": "%s"}\n' "$3" "$path"
+    [ -e "$here/setup-fails" ] && { echo "pre-start: setup failed"; exit 1; }
+    exit 0;;
+"hook pre-start")
+    echo "$PWD" >> "$here/setup-calls"
+    [ -e "$here/setup-fails" ] && { echo "pre-start: setup failed"; exit 1; }
+    exit 0;;
+"hook pre-merge")
+    if [ -e "$here/no-gate" ]; then echo "▲ No pre-merge hooks configured"; exit 0; fi
+    if [ "$3" = --dry-run ]; then echo "○ pre-merge user:gate would run: sh gate.sh"; exit 0; fi
+    echo "$PWD" >> "$here/gate-calls"
+    [ -e "$here/gate.sh" ] || exit 0
+    sh "$here/gate.sh"; exit $?;;
+"config approvals")
+    state=approved; [ -e "$here/unapproved" ] && state=approval_required
+    printf '{"state": "%s"}\n' "$state"; exit 0;;
+esac
+if [ "$1" = switch ]; then
+    path=$(git worktree list --porcelain | awk -v b="refs/heads/$2" '/^worktree /{p=substr($0,10)} $1=="branch" && $2==b {print p}')
+    [ -n "$path" ] || { echo "no worktree for $2"; exit 1; }
+    printf '{"action": "existing", "branch": "%s", "path": "%s"}\n' "$2" "$path"
+    exit 0
+fi
+echo "fake wt: unknown: $*"; exit 2
+"##;
+
+impl Repo {
+    /// A repository with one commit and the stand-in for Worktrunk, with `LMC_WORKTREE=on`: the
+    /// feature is built in the worktree `repo.feat-add-greeting` next to the repository.
+    fn with_worktree() -> Repo {
+        let mut r = Repo::new();
+        r.fake_wt();
+        r.write("README.md", "# Greeting\n");
+        git(&r, &["add", "README.md"]);
+        git(
+            &r,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+        r
+    }
+
+    fn fake_wt(&mut self) {
+        self.worktree = true;
+        let bin = self._tmp.0.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let tool = bin.join("wt");
+        fs::write(&tool, FAKE_WT).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn tree(&self) -> PathBuf {
+        self._tmp.0.join("repo.feat-add-greeting")
+    }
+
+    fn in_tree(&self, p: &str) -> String {
+        self.tree().join(p).display().to_string()
+    }
+
+    fn write_tree(&self, p: &str, body: &str) {
+        fs::write(self.tree().join(p), body).unwrap();
+    }
+
+    /// A file next to the stand-in, which changes what it does.
+    fn mark(&self, name: &str, body: &str) {
+        fs::write(self._tmp.0.join("bin").join(name), body).unwrap();
+    }
+
+    fn unmark(&self, name: &str) {
+        fs::remove_file(self._tmp.0.join("bin").join(name)).unwrap();
+    }
+
+    /// The lines the stand-in wrote to `name`: its calls, or the folders a hook ran in.
+    fn calls(&self, name: &str) -> Vec<String> {
+        fs::read_to_string(self._tmp.0.join("bin").join(name))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+}
+
+fn deny_reason(h: &Value) -> &str {
+    h["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap_or("")
+}
+
+fn listed_folders(r: &Repo) -> Value {
+    settings(r)["permissions"]["additionalDirectories"].clone()
+}
+
+/// A build in the worktree with one task passed and reviewed, so that `lmc verify` is next.
+fn built_to_verify_in_the_worktree(r: &Repo) {
+    r.approved(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    r.write_tree("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+}
+
+/// `lmc init` makes the worktree with `wt switch --create`, lets the session edit it, and keeps its
+/// own files in the session's checkout.
+#[test]
+fn init_makes_the_worktree_and_lists_it_for_the_session() {
+    let r = Repo::with_worktree();
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(v["ok"], true, "{v}");
+    let tree = r.tree().display().to_string();
+    let w = &v["worktree"];
+    assert_eq!(w["used"], true, "{v}");
+    assert_eq!(w["created"], true, "{v}");
+    assert_eq!(w["branch"], "feat/add-greeting", "{v}");
+    assert_eq!(w["path"], tree, "{v}");
+    assert_eq!(w["gate"], json!(["sh gate.sh"]), "{v}");
+    assert_eq!(w["left_behind"], json!([]), "{v}");
+    let said = w["message"].as_str().unwrap();
+    assert!(
+        said.starts_with(&format!(
+            "The feature is built in the git worktree {tree} (branch feat/add-greeting, from "
+        )),
+        "{said}"
+    );
+    assert!(
+        said.ends_with(
+            "; this checkout stays as it is. `lmc verify` ends with its pre-merge gate: `sh gate.sh`."
+        ),
+        "{said}"
+    );
+    assert!(r.tree().join("README.md").exists());
+    // lmc's own files stay in the session's checkout.
+    assert!(r.root.join("lmc/add-greeting/spec.md").exists());
+    assert!(!r.tree().join("lmc").exists());
+    assert!(!r.tree().join(".checkpoint").exists());
+    assert_eq!(listed_folders(&r), json!([tree]));
+    // The shim finds the feature from the worktree too.
+    let shim = fs::read_to_string(r.root.join(".checkpoint/lmc")).unwrap();
+    assert!(
+        shim.contains(&format!(
+            "LMC_ROOT='{}'\nexport LMC_ROOT\n",
+            r.root.display()
+        )),
+        "{shim}"
+    );
+    let st = r.lmc(&["status"]);
+    assert_eq!(st["worktree"]["branch"], "feat/add-greeting", "{st}");
+    assert!(
+        st["message"].as_str().unwrap().contains(&format!(
+            " It is built in the git worktree {tree} (branch feat/add-greeting)."
+        )),
+        "{st}"
+    );
+    // No call gets past an approval or a hook.
+    let calls = r.calls("wt-calls");
+    assert!(
+        calls.iter().any(
+            |c| c.starts_with("switch --create feat/add-greeting --base ")
+                && c.ends_with(" --no-cd --format=json")
+        ),
+        "{calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.contains("--yes") || c.contains("--no-hooks")),
+        "{calls:?}"
+    );
+}
+
+/// The worktree is a default, not a demand: `--no-worktree` and `LMC_WORKTREE=off` build in the
+/// session's checkout and run no `wt` command, and only `LMC_WORKTREE=on` refuses where none can be
+/// made.
+#[test]
+fn the_worktree_is_switched_off_by_a_flag_or_the_environment() {
+    let r = Repo::with_worktree();
+    let v = r.lmc(&["init", "spec.md", "--no-worktree"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["worktree"]["used"], false, "{v}");
+    assert!(!r.tree().exists());
+    assert!(listed_folders(&r).is_null());
+    assert!(r.calls("wt-calls").is_empty());
+    assert!(!fs::read_to_string(r.root.join(".checkpoint/lmc"))
+        .unwrap()
+        .contains("LMC_ROOT"));
+
+    let r = Repo::with_worktree();
+    let out = r
+        .cmd()
+        .env("LMC_WORKTREE", "off")
+        .args(["init", "spec.md"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let v = last_json(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(v["worktree"]["used"], false, "{v}");
+    assert!(r.calls("wt-calls").is_empty());
+
+    // A branch of the human's choice.
+    let r = Repo::with_worktree();
+    let v = r.lmc(&["init", "spec.md", "--branch", "fix/hello"]);
+    assert_eq!(v["worktree"]["branch"], "fix/hello", "{v}");
+    assert!(r._tmp.0.join("repo.fix-hello").is_dir(), "{v}");
+
+    // A repository without a commit has nothing to branch from.
+    let mut r = Repo::new();
+    r.fake_wt();
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(
+        v["reason"],
+        "LMC_WORKTREE=on, but the repository has no commit yet"
+    );
+    assert!(!r.root.join(".checkpoint/state.json").exists());
+    let out = r
+        .cmd()
+        .env("LMC_WORKTREE", "auto")
+        .args(["init", "spec.md"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let v = last_json(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(
+        v["worktree"],
+        json!({"used": false, "why": "the repository has no commit yet"}),
+        "{v}"
+    );
+}
+
+/// A setup hook that fails leaves the worktree and no feature. The next `lmc init` enters the
+/// worktree and runs the hook again; it makes none. Hooks of the repository that wait for the
+/// human's approval stop `lmc init` before any worktree is made.
+#[test]
+fn a_failed_setup_hook_leaves_no_feature_and_the_worktree_is_entered_again() {
+    let r = Repo::with_worktree();
+    r.mark("setup-fails", "");
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(v["ok"], false, "{v}");
+    let why = v["reason"].as_str().unwrap();
+    assert!(why.contains("is there, but its setup hook fails"), "{why}");
+    assert!(
+        v["tail"]
+            .as_str()
+            .unwrap()
+            .contains("pre-start: setup failed"),
+        "{v}"
+    );
+    assert!(r.tree().is_dir());
+    assert!(!r.root.join(".checkpoint/state.json").exists());
+    assert!(!r.root.join("lmc").exists());
+
+    r.unmark("setup-fails");
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["worktree"]["created"], false, "{v}");
+    assert!(
+        v["worktree"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(" The branch was there: lmc entered its worktree and made none."),
+        "{v}"
+    );
+    let calls = r.calls("wt-calls");
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.starts_with("switch --create"))
+            .count(),
+        1,
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&"switch feat/add-greeting --no-cd --format=json".to_string()),
+        "{calls:?}"
+    );
+    let tree = r.tree().display().to_string();
+    assert_eq!(r.calls("setup-calls"), [tree.clone(), tree]);
+
+    let r = Repo::with_worktree();
+    fs::create_dir_all(r.root.join(".config")).unwrap();
+    r.write(".config/wt.toml", "[pre-start]\ndeps = \"true\"\n");
+    r.mark("unapproved", "");
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(v["ok"], false, "{v}");
+    let why = v["reason"].as_str().unwrap();
+    assert!(
+        why.contains("are not approved. Run `wt config approvals add` in your own terminal"),
+        "{why}"
+    );
+    assert!(!r.tree().exists());
+    assert!(!r.root.join(".checkpoint/state.json").exists());
+}
+
+/// The code is edited and checked in the worktree: an edit of the session's checkout is refused
+/// while the feature is built, and so is an edit of lmc's own paths in the worktree. The gate runs
+/// at the end of `lmc verify`, and the report says where the work is.
+#[test]
+fn the_feature_is_built_checked_and_gated_in_the_worktree() {
+    let r = Repo::with_worktree();
+    r.lmc(&["init", "spec.md"]);
+    let tree = r.tree().display().to_string();
+    let write = |path: String| {
+        r.hook(
+            "pre-tool",
+            json!({"tool_name": "Write", "tool_input": {"file_path": path}}),
+        )
+    };
+    // Before approval the worktree's code is code.
+    assert_eq!(deny_of(&write(r.in_tree("greet.sh"))), "deny");
+    assert_eq!(write(r.path("lmc/add-greeting/plan.json")), json!({}));
+    r.plan(json!({}));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    assert_eq!(r.lmc(&["status"])["phase"], "building");
+
+    let h = write(r.path("greet.sh"));
+    assert_eq!(deny_of(&h), "deny", "{h}");
+    assert!(
+        deny_reason(&h).contains(&format!(
+            "this feature is built in its git worktree, and the session's checkout stays as it is: edit {tree}/greet.sh"
+        )),
+        "{h}"
+    );
+    assert_eq!(write(r.in_tree("greet.sh")), json!({}));
+    for own in ["lmc/add-greeting/plan.json", ".checkpoint/state.json"] {
+        assert_eq!(deny_of(&write(r.in_tree(own))), "deny", "{own}");
+    }
+    // Worktrunk's configuration is not changed to make a gate pass.
+    let user = r._tmp.0.join("home/.config/worktrunk/auto.toml");
+    assert_eq!(deny_of(&write(user.display().to_string())), "deny");
+    assert_eq!(deny_of(&write(r.in_tree(".config/wt.toml"))), "deny");
+
+    // A file of the session's checkout proves nothing: the check runs in the worktree.
+    let v = r.lmc(&["next"]);
+    let prompt = action(&v, "agent")["prompt"].as_str().unwrap();
+    assert!(
+        prompt.contains(&format!(
+            "\nThe code is in the git worktree `{tree}`, not in the session's folder"
+        )),
+        "{prompt}"
+    );
+    assert_eq!(r.lmc(&["task", "show", "T1"])["worktree"], tree);
+    r.write("greet.sh", "echo hello\n");
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], false);
+    fs::remove_file(r.root.join("greet.sh")).unwrap();
+    r.write_tree("greet.sh", "echo hello\n");
+    for t in ["T1", "T2"] {
+        r.lmc(&["next"]);
+        assert_eq!(r.lmc(&["task", "check", t])["ok"], true, "{t}");
+        let v = r.lmc(&["next"]);
+        let prompt = action(&v, "agent")["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains(&format!("\nCode: the git worktree `{tree}`.")),
+            "{prompt}"
+        );
+        r.review(t, "PASS", &[]);
+    }
+    r.lmc(&["next"]);
+    let v = r.lmc(&["verify"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(
+        v["passed"],
+        "2 task checks and 1 final check, and the worktree's pre-merge gate"
+    );
+    assert_eq!(r.calls("gate-calls"), std::slice::from_ref(&tree));
+    let led = ledger(&r);
+    let row = rows(&led, "wt-gate")[0];
+    assert_eq!(row["result"], "pass", "{row}");
+    assert_eq!(row["runs"], 1, "{row}");
+    assert_eq!(row["staged"], json!([]), "{row}");
+    assert!(
+        row["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" hook pre-merge"),
+        "{row}"
+    );
+
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    let report = &action(&v, "done")["report"];
+    assert_eq!(report["files"], json!(["greet.sh"]), "{report}");
+    assert!(
+        report["commit"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!(" They are in the git worktree {tree}.")),
+        "{report}"
+    );
+    assert_eq!(report["worktree"]["gate"], "passed", "{report}");
+    assert_eq!(
+        report["worktree"]["message"],
+        format!(
+            "The work is in the git worktree {tree} (branch feat/add-greeting), not in this checkout. Its pre-merge \
+             gate passed. The worktree is left in place: commit there, and run `wt remove feat/add-greeting` after \
+             the pull request merges."
+        ),
+        "{report}"
+    );
+    // The feature ended: the folder is no longer listed, and the worktree stays for the commit.
+    assert!(listed_folders(&r).is_null());
+    assert!(r.tree().join("greet.sh").exists());
+    assert!(!r.root.join("greet.sh").exists());
+}
+
+/// A file a shell command writes in the session's checkout is seen while the feature is built in
+/// its worktree, and the message says where the code is.
+#[test]
+fn a_shell_write_in_the_session_checkout_is_flagged_during_a_worktree_build() {
+    let r = Repo::with_worktree();
+    r.approved(json!({}));
+    let ev = json!({"tool_name": "Bash", "tool_use_id": "b1", "tool_input": {"command": "echo hello > greet.sh"}});
+    assert_eq!(r.hook("pre-tool", ev.clone()), json!({}));
+    r.write("greet.sh", "echo hello\n");
+    let h = r.hook("post-bash", ev);
+    assert_eq!(h["decision"], "block", "{h}");
+    let why = h["reason"].as_str().unwrap();
+    assert!(
+        why.starts_with(&format!(
+            "lmc-sdlc: {} changed while this Bash command ran",
+            r.path("greet.sh")
+        )),
+        "{why}"
+    );
+    assert!(
+        why.ends_with(&format!(
+            " This feature is built in the git worktree {}: the session's checkout stays as it is.",
+            r.tree().display()
+        )),
+        "{why}"
+    );
+
+    // The same command in the worktree writes a file of the plan.
+    let ev = json!({"tool_name": "Bash", "tool_use_id": "b2", "tool_input": {"command": "echo hello > greet.sh"}});
+    assert_eq!(r.hook("pre-tool", ev.clone()), json!({}));
+    r.write_tree("greet.sh", "echo hello\n");
+    assert_eq!(r.hook("post-bash", ev), json!({}));
+}
+
+/// Merging, removing the feature's worktree and committing through `wt` are the human's, and no
+/// flag gets an agent past an approval or a hook.
+#[test]
+fn wt_commands_of_the_human_are_refused_while_a_worktree_feature_is_active() {
+    let bash = |r: &Repo, cmd: &str| {
+        r.hook(
+            "pre-tool",
+            json!({"tool_name": "Bash", "tool_input": {"command": cmd}}),
+        )
+    };
+    let human = [
+        "wt merge",
+        "wt merge main",
+        "cd /tmp && wt merge",
+        "wt step commit",
+        "wt step squash",
+        "wt remove",
+        "wt remove feat/add-greeting",
+        "wt remove other --force",
+        "wt remove -D other",
+        "wt switch --create other --yes",
+        "wt -C /tmp hook pre-merge --no-hooks",
+    ];
+    let r = Repo::with_worktree();
+    for cmd in human {
+        assert_eq!(bash(&r, cmd), json!({}), "no feature: {cmd}");
+    }
+    r.lmc(&["init", "spec.md"]);
+    for cmd in human {
+        let h = bash(&r, cmd);
+        assert_eq!(deny_of(&h), "deny", "{cmd}");
+        assert!(
+            deny_reason(&h).contains(&format!(
+                "Refused while Add greeting is active in the worktree {}",
+                r.tree().display()
+            )),
+            "{h}"
+        );
+    }
+    for cmd in [
+        "wt list",
+        "wt switch other --no-cd",
+        "wt remove other",
+        "wt hook pre-merge",
+        "echo wt merge",
+        "git status",
+    ] {
+        assert_eq!(bash(&r, cmd), json!({}), "{cmd}");
+    }
+    // A feature built in the session's checkout leaves `wt` alone.
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    assert_eq!(bash(&r, "wt merge"), json!({}));
+}
+
+/// A gate that fails is a failed check named `GATE`: it goes to the human, with what it printed.
+/// lmc skips no gate, so the next `lmc verify` runs it again.
+#[test]
+fn a_failing_pre_merge_gate_goes_to_the_human() {
+    let r = Repo::with_worktree();
+    built_to_verify_in_the_worktree(&r);
+    r.mark("gate.sh", "echo 'ruff: 2 errors in greet.sh'; exit 1\n");
+    let v = r.lmc(&["verify"]);
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["reopened"], json!([]), "{v}");
+    assert_eq!(v["final_failures"][0]["check"], "GATE", "{v}");
+    assert_eq!(v["failed"], json!([{"check": "GATE", "exit": 1}]), "{v}");
+    let led = ledger(&r);
+    let row = *rows(&led, "verify").last().unwrap();
+    assert_eq!(row["id"], "GATE", "{row}");
+    assert_eq!(row["result"], "fail", "{row}");
+    assert!(rows(&led, "wt-gate").is_empty());
+    assert_eq!(r.lmc(&["status"])["worktree"]["gate"], "failed");
+
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["ask"], "{v}");
+    let q = question(&v);
+    assert!(
+        q.contains(
+            "The worktree's pre-merge gate (`wt hook pre-merge`) fails while every task check and every final \
+             check passes. Fix what it reports (replan) or the environment: lmc skips no gate and changes none."
+        ),
+        "{q}"
+    );
+    assert!(q.contains("\n- GATE `"), "{q}");
+    assert!(q.contains("\n  ruff: 2 errors in greet.sh"), "{q}");
+
+    // The human fixed the environment: the gate runs again, and nothing was skipped.
+    r.unmark("gate.sh");
+    let v = r.lmc(&["verify"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(r.calls("gate-calls").len(), 2);
+    assert_eq!(r.lmc(&["status"])["worktree"]["gate"], "passed");
+}
+
+/// A repository without a pre-merge hook has no gate: the plan's checks are the proof, and the
+/// ledger and the report say that no gate ran.
+#[test]
+fn a_worktree_without_a_gate_is_verified_by_the_plan_alone() {
+    let r = Repo::with_worktree();
+    r.mark("no-gate", "");
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(v["worktree"]["gate"], json!([]), "{v}");
+    assert!(
+        v["worktree"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with(" It has no pre-merge gate: the plan's checks are the only proof."),
+        "{v}"
+    );
+    r.plan(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    r.write_tree("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    let v = r.lmc(&["verify"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(
+        v["passed"],
+        "1 task check and 1 final check; no pre-merge gate ran (No pre-merge hooks configured)"
+    );
+    let led = ledger(&r);
+    let row = rows(&led, "wt-gate")[0];
+    assert_eq!(row["result"], "skip", "{row}");
+    assert_eq!(row["detail"], "No pre-merge hooks configured", "{row}");
+    assert_eq!(
+        r.lmc(&["status"])["worktree"]["gate"],
+        "none: No pre-merge hooks configured"
+    );
+}
+
+/// A gate that rewrites a file (a formatter) fails its first run. lmc stages what it rewrote, runs
+/// the gate again and then the plan's checks once more; it commits nothing.
+#[test]
+fn files_the_gate_rewrites_are_staged_and_the_gate_runs_again() {
+    let r = Repo::with_worktree();
+    built_to_verify_in_the_worktree(&r);
+    r.mark(
+        "gate.sh",
+        "grep -q formatted greet.sh && exit 0\necho '# formatted' >> greet.sh\necho 'reformatted greet.sh'\nexit 1\n",
+    );
+    let v = r.lmc(&["verify"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(r.calls("gate-calls").len(), 2);
+    let led = ledger(&r);
+    let row = rows(&led, "wt-gate")[0];
+    assert_eq!(row["result"], "pass", "{row}");
+    assert_eq!(row["runs"], 2, "{row}");
+    assert_eq!(row["staged"], json!(["greet.sh"]), "{row}");
+    let in_tree = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(r.tree())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(in_tree(&["diff", "--cached", "--name-only"]), "greet.sh");
+    assert_eq!(in_tree(&["rev-list", "--count", "HEAD"]), "1");
+    let said = r.lmc(&["status"])["worktree"]["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        said.contains(
+            " The gate rewrote 1 file, and lmc staged it (`git add`) and ran the gate again; nothing is committed."
+        ),
+        "{said}"
+    );
+    // The review judges the code as the gate left it.
+    let v = r.lmc(&["next"]);
+    assert!(
+        action(&v, "agent")["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("\"FINAL\""),
+        "{v}"
+    );
+}
+
+/// Abandoning takes the folder out of the settings and leaves the worktree. A worktree that is
+/// gone stops the build, and the feature can still be abandoned.
+#[test]
+fn abandoning_leaves_the_worktree_and_unlists_its_folder() {
+    let r = Repo::with_worktree();
+    r.approved(json!({}));
+    assert_eq!(listed_folders(&r), json!([r.tree().display().to_string()]));
+    let c = r.lmc(&["abandon"]);
+    r.answer(&c, "Abandon");
+    assert!(listed_folders(&r).is_null());
+    assert!(r.tree().is_dir());
+
+    let r = Repo::with_worktree();
+    r.approved(json!({}));
+    r.lmc(&["next"]);
+    git(
+        &r,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            &r.tree().display().to_string(),
+        ],
+    );
+    assert!(!r.tree().exists());
+    for args in [&["task", "check", "T1"][..], &["next"][..]] {
+        let v = r.lmc(args);
+        assert_eq!(v["ok"], false, "{v}");
+        assert!(
+            v["reason"]
+                .as_str()
+                .unwrap()
+                .contains("is gone. Bring it back with `wt switch feat/add-greeting`, or tell Claude to abandon"),
+            "{v}"
+        );
+    }
+    let c = r.lmc(&["abandon"]);
+    r.answer(&c, "Abandon");
+    assert!(listed_folders(&r).is_null());
+    assert_eq!(r.lmc(&["init", "spec.md", "--no-worktree"])["ok"], true);
+}
+
+/// A session that runs in a linked worktree already is where the feature is built: lmc makes no
+/// second worktree, and the gate of that worktree still ends `lmc verify`.
+#[test]
+fn a_session_in_a_linked_worktree_builds_there() {
+    let mut r = Repo::with_worktree();
+    let linked = r._tmp.0.join("linked");
+    git(
+        &r,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wip",
+            &linked.display().to_string(),
+        ],
+    );
+    r.root = linked;
+    r.write("spec.md", "# Add greeting\n\nPrint hello.\n");
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["worktree"]["here"], true, "{v}");
+    assert!(
+        v["worktree"]["message"].as_str().unwrap().starts_with(
+            "This checkout is already a git worktree (branch wip): the feature is built here."
+        ),
+        "{v}"
+    );
+    assert!(listed_folders(&r).is_null());
+    assert!(!r.calls("wt-calls").iter().any(|c| c.starts_with("switch")));
+    r.plan(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    let h = r.hook(
+        "pre-tool",
+        json!({"tool_name": "Write", "tool_input": {"file_path": r.path("greet.sh")}}),
+    );
+    assert_eq!(h, json!({}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    let v = r.lmc(&["verify"]);
+    assert_eq!(
+        v["passed"], "1 task check and 1 final check, and the worktree's pre-merge gate",
         "{v}"
     );
 }

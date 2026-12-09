@@ -48,7 +48,9 @@ fn block(reason: &str) -> i32 {
     emit(json!({"decision": "block", "reason": format!("lmc-sdlc: {reason}")}))
 }
 
-fn rel(ctx: &Ctx, p: &str) -> Option<String> {
+/// The file a tool names, relative to the project, and whether it lies in the feature's own
+/// worktree rather than in the session's checkout. `None` for a file outside both.
+fn locate(ctx: &Ctx, p: &str) -> Option<(String, bool)> {
     let path = Path::new(p);
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -62,9 +64,18 @@ fn rel(ctx: &Ctx, p: &str) -> Option<String> {
             .map(|d| d.join(abs.file_name().unwrap_or_default()))
             .unwrap_or(abs.clone())
     });
-    abs.strip_prefix(&ctx.root)
-        .ok()
-        .map(|r| r.to_string_lossy().replace('\\', "/"))
+    let under = |dir: &Path| {
+        abs.strip_prefix(dir)
+            .ok()
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+    };
+    // The worktree first: its folder may lie inside the session's checkout.
+    if ctx.tree != ctx.root {
+        if let Some(r) = under(&ctx.tree) {
+            return Some((r, true));
+        }
+    }
+    under(&ctx.root).map(|r| (r, false))
 }
 
 /// The role of the agent a hook event names: `worker`, `reviewer` or `planner` for the plugin's
@@ -149,7 +160,9 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
         ));
     }
     if tool == "Bash" {
-        if let Some(r) = bash_refusal(ti["command"].as_str().unwrap_or(""), &root) {
+        let cmd = ti["command"].as_str().unwrap_or("");
+        let refusal = bash_refusal(cmd, &root).or_else(|| crate::worktree::bash_refusal(cmd, &st));
+        if let Some(r) = refusal {
             return Ok(deny(&r));
         }
         note_session(ctx, ev, &root);
@@ -376,20 +389,67 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
 /// project-relative file when the reason is a code edit before approval.
 fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<String>)> {
     let path = ti["file_path"].as_str().or(ti["notebook_path"].as_str())?;
-    let r = rel(ctx, path)?;
+    let found = locate(ctx, path);
+    if found.is_none() {
+        // Outside the project: only Worktrunk's own configuration is lmc's concern there.
+        return crate::worktree::config_refusal(st, Path::new(path), None, false)
+            .map(|why| (why, None));
+    }
+    let (r, in_tree) = found?;
+    let work = format!("{WORK}/{}/", st.slug);
+    let before_approval = PRE_APPROVAL.contains(&st.phase.as_str());
+    let no_code_yet = || {
+        format!(
+            "no code edits before the plan is approved (phase {}); write only under {work}",
+            st.phase
+        )
+    };
+    // The repository's own hooks and gate: changed only when a task of the plan says so.
+    let wt_config = |r: &str| {
+        let planned = r == ".config/wt.toml"
+            && load_plan(ctx, st)
+                .is_ok_and(|p| p.tasks.iter().any(|t| t.files.iter().any(|f| f == r)));
+        crate::worktree::config_refusal(st, Path::new(path), Some(r), planned)
+            .map(|why| (why, None))
+    };
+    if in_tree {
+        if [GATE, WORK]
+            .iter()
+            .any(|d| r == *d || r.starts_with(&format!("{d}/")))
+        {
+            return Some((
+                format!(
+                    "{GATE}/ and {WORK}/ are lmc's, and they are in the session's checkout {}, not in the worktree",
+                    ctx.root.display()
+                ),
+                None,
+            ));
+        }
+        if before_approval {
+            return Some((no_code_yet(), Some(r)));
+        }
+        return wt_config(&r);
+    }
     if r == GATE || r.starts_with(&format!("{GATE}/")) {
         return Some((
             ".checkpoint/ is gate-owned; only lmc writes there".into(),
             None,
         ));
     }
-    let work = format!("{WORK}/{}/", st.slug);
-    if PRE_APPROVAL.contains(&st.phase.as_str()) && !r.starts_with(&format!("{WORK}/")) {
-        let why = format!(
-            "no code edits before the plan is approved (phase {}); write only under {work}",
-            st.phase
-        );
-        return Some((why, Some(r)));
+    if before_approval && !r.starts_with(&format!("{WORK}/")) {
+        return Some((no_code_yet(), Some(r)));
+    }
+    if st.phase == "building" && ctx.tree != ctx.root && !r.starts_with(&format!("{WORK}/")) {
+        return Some((
+            format!(
+                "this feature is built in its git worktree, and the session's checkout stays as it is: edit {}",
+                ctx.tree.join(&r).display()
+            ),
+            None,
+        ));
+    }
+    if let Some(refusal) = wt_config(&r) {
+        return Some(refusal);
     }
     if !PRE_APPROVAL.contains(&st.phase.as_str())
         && st.phase != "done"
@@ -487,10 +547,12 @@ fn post_edit(ctx: &Ctx, ev: &Value) -> Res<i32> {
     let Some(path) = ti["file_path"].as_str().or(ti["notebook_path"].as_str()) else {
         return Ok(0);
     };
-    let Some(r) = rel(ctx, path) else {
+    let Some((r, in_tree)) = locate(ctx, path) else {
         return Ok(0);
     };
-    if r.starts_with(&format!("{WORK}/")) {
+    // A feature in a worktree: its code is there, and PreToolUse let nothing of the session's
+    // checkout through but lmc's own folder.
+    if r.starts_with(&format!("{WORK}/")) || (ctx.tree != ctx.root && !in_tree) {
         return Ok(0);
     }
     let plan = load_plan(ctx, &st)?;
@@ -530,24 +592,49 @@ fn lmc_only(cmd: &str, root: &str) -> bool {
 /// Files an interpreter or a package manager writes by itself. They are not code a task wrote.
 const BYPRODUCTS: [&str; 4] = ["__pycache__", ".pytest_cache", "node_modules", ".DS_Store"];
 
-/// The changed and new files of the project as git sees them, each with its size and time of
-/// change. lmc's own folders and the code graph (`graphify-out/`, which the knowledge layer
-/// rebuilds in the background after a commit) are left out. Empty outside a git repository.
-fn tree(ctx: &Ctx) -> BTreeMap<String, String> {
-    ctx.dirty()
+pub(crate) fn byproduct(p: &str) -> bool {
+    p.split('/').any(|part| BYPRODUCTS.contains(&part))
+}
+
+/// The changed and new files of `dir` (the session's checkout, or the feature's worktree) as git
+/// sees them, each with its size and time of change. Empty outside a git repository.
+pub(crate) fn signatures(ctx: &Ctx, dir: &Path) -> BTreeMap<String, String> {
+    ctx.dirty_in(dir)
         .into_iter()
-        .filter(|p| {
-            ![GATE, WORK, crate::knowledge::GRAPH_DIR]
-                .iter()
-                .any(|d| p.starts_with(&format!("{d}/")))
-        })
         .map(|p| {
-            let sig = fs::metadata(ctx.root.join(&p))
+            let sig = fs::metadata(dir.join(&p))
                 .map(|m| format!("{}:{:?}", m.len(), m.modified().ok()))
                 .unwrap_or_else(|_| "absent".into());
             (p, sig)
         })
         .collect()
+}
+
+/// The changed and new files of the feature's code, each with its size and time of change. lmc's
+/// own folders and the code graph (`graphify-out/`, which the knowledge layer rebuilds in the
+/// background after a commit) are left out.
+///
+/// A feature in a worktree leaves the session's checkout as it is, so that checkout's files are
+/// watched too. They are named by absolute path: no task lists one.
+fn tree(ctx: &Ctx) -> BTreeMap<String, String> {
+    let own = |p: &str| {
+        [GATE, WORK, crate::knowledge::GRAPH_DIR]
+            .iter()
+            .any(|d| p.starts_with(&format!("{d}/")))
+    };
+    let mut out: BTreeMap<String, String> = signatures(ctx, &ctx.tree)
+        .into_iter()
+        .filter(|(p, _)| !own(p))
+        .collect();
+    if ctx.tree != ctx.root {
+        for (p, sig) in signatures(ctx, &ctx.root) {
+            let abs = ctx.root.join(&p);
+            if !own(&p) && !abs.starts_with(&ctx.tree) {
+                out.insert(abs.display().to_string(), sig);
+            }
+        }
+    }
+    out
 }
 
 /// Where the tree of one Bash or connector call is kept between its PreToolUse and PostToolUse
@@ -614,8 +701,17 @@ fn post_run(ctx: &Ctx, ev: &Value) -> Res<i32> {
         .into_iter()
         .filter(|(p, sig)| before.get(p) != Some(sig))
         .map(|(p, _)| p)
-        .filter(|p| !p.split('/').any(|part| BYPRODUCTS.contains(&part)))
+        .filter(|p| !byproduct(p))
         .collect();
+    // A file of the session's checkout, when the feature is built in a worktree.
+    let elsewhere = if changed.iter().any(|p| Path::new(p).is_absolute()) {
+        format!(
+            " This feature is built in the git worktree {}: the session's checkout stays as it is.",
+            ctx.tree.display()
+        )
+    } else {
+        String::new()
+    };
     let list = |files: &[String]| {
         let mut s = files.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
         if files.len() > 8 {
@@ -637,7 +733,7 @@ fn post_run(ctx: &Ctx, ev: &Value) -> Res<i32> {
         return Ok(block(&format!(
             "{} changed while {ran} ran, before the plan is approved (phase {}). No code edits before \
              approval: if {it} wrote it, undo only what it wrote, with a shell command that removes just that \
-             (Edit and Write are blocked before approval). {UNDO} Write only under {WORK}/{}/.",
+             (Edit and Write are blocked before approval). {UNDO} Write only under {WORK}/{}/.{elsewhere}",
             list(&changed),
             st.phase,
             st.slug
@@ -692,13 +788,13 @@ fn post_run(ctx: &Ctx, ev: &Value) -> Res<i32> {
     };
     Ok(block(&format!(
         "{} changed while {ran} ran, and no task lists it in its files. If {it} wrote it, undo \
-         only what it wrote, or end with `BLOCKED: <id> needs <file>` so the human can replan. {UNDO} {after}",
+         only what it wrote, or end with `BLOCKED: <id> needs <file>` so the human can replan. {UNDO} {after}{elsewhere}",
         list(&changed)
     )))
 }
 
 /// Every top-level JSON object in `text` that decodes, in order.
-fn json_objects(text: &str) -> Vec<Value> {
+pub(crate) fn json_objects(text: &str) -> Vec<Value> {
     let mut out = vec![];
     for (i, _) in text.match_indices('{') {
         let mut de = serde_json::Deserializer::from_str(&text[i..]).into_iter::<Value>();
@@ -785,6 +881,7 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
         // A finding names a file relative to the project, whatever path the reviewer wrote.
         let mut msg = msg.to_string();
         for root in [
+            Some(ctx.tree.display().to_string()),
             Some(ctx.root.display().to_string()),
             ev["cwd"].as_str().map(String::from),
         ]

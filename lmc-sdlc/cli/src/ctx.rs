@@ -234,6 +234,9 @@ pub struct State {
     /// The files that were changed or new, and not committed, when the feature began.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<String>,
+    /// The git worktree the feature is built in, when Worktrunk (`wt`) made or found one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<Worktree>,
     /// How often `lmc next` has sent the reviewer of a task (or of FINAL) with no verdict recorded
     /// since. A reviewer that runs in the background, or ends without its JSON object, leaves none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -321,9 +324,33 @@ pub struct Pending {
     pub question: String,
 }
 
+/// The git worktree of a feature (Worktrunk, `wt`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Worktree {
+    /// The worktree's top folder.
+    pub path: String,
+    /// The project in it: `path`, and under it the project's folder inside the repository when
+    /// the project is not the repository's top.
+    pub dir: String,
+    pub branch: String,
+    /// The branch it started from and is compared with.
+    #[serde(default)]
+    pub base: String,
+    /// The session's checkout is this worktree: lmc made none, and nothing is split.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub here: bool,
+    /// lmc listed `path` in `permissions.additionalDirectories` and takes it out again when the
+    /// feature ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub listed: bool,
+}
+
 pub struct Ctx {
+    /// The session's checkout. lmc's own files (`.checkpoint/`, `lmc/`) are here.
     pub root: PathBuf,
     pub gate: PathBuf,
+    /// Where the feature's code is: the worktree of the feature in the state, or `root`.
+    pub tree: PathBuf,
 }
 
 impl Ctx {
@@ -352,7 +379,24 @@ impl Ctx {
     pub fn at(root: PathBuf) -> Ctx {
         let root = root.canonicalize().unwrap_or(root);
         let gate = root.join(GATE);
-        Ctx { root, gate }
+        // A feature that is built in a worktree: its code is there, lmc's own files stay here.
+        let tree = fs::read_to_string(gate.join("state.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v["worktree"]["dir"].as_str().map(PathBuf::from))
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| root.clone());
+        Ctx { root, gate, tree }
+    }
+
+    /// The same project with its code in `tree`: `lmc init` begins a feature whose worktree
+    /// is not in the state yet.
+    pub fn with_tree(&self, tree: PathBuf) -> Ctx {
+        Ctx {
+            root: self.root.clone(),
+            gate: self.gate.clone(),
+            tree,
+        }
     }
 
     fn state_path(&self) -> PathBuf {
@@ -616,10 +660,16 @@ impl Ctx {
             what.join("; ")
         }
     }
+    /// `git` in the session's checkout.
     pub fn git(&self, args: &[&str]) -> Option<String> {
+        self.git_in(&self.root, args)
+    }
+
+    /// `git` in `dir`: the session's checkout, or the feature's worktree.
+    pub fn git_in(&self, dir: &Path, args: &[&str]) -> Option<String> {
         let out = Command::new("git")
             .args(args)
-            .current_dir(&self.root)
+            .current_dir(dir)
             .output()
             .ok()?;
         out.status
@@ -627,18 +677,27 @@ impl Ctx {
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    /// Every path git reports as changed, deleted or new, relative to the project root, with
-    /// untracked files listed one by one. Empty when the project is not a git repository.
+    /// Every path git reports as changed, deleted or new where the feature's code is, relative
+    /// to the project root, with untracked files listed one by one. Empty when the project is
+    /// not a git repository.
     pub fn dirty(&self) -> Vec<String> {
+        self.dirty_in(&self.tree)
+    }
+
+    /// The same for `dir`: the session's checkout, or the feature's worktree.
+    pub fn dirty_in(&self, dir: &Path) -> Vec<String> {
         let (Some(status), Some(prefix)) = (
-            self.git(&[
-                "-c",
-                "core.quotepath=false",
-                "status",
-                "--porcelain",
-                "--untracked-files=all",
-            ]),
-            self.git(&["rev-parse", "--show-prefix"]),
+            self.git_in(
+                dir,
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                ],
+            ),
+            self.git_in(dir, &["rev-parse", "--show-prefix"]),
         ) else {
             return vec![];
         };
@@ -660,8 +719,9 @@ impl Ctx {
             .collect()
     }
 
+    /// The commit the feature's code is at.
     pub fn head(&self) -> Option<String> {
-        self.git(&["rev-parse", "--short", "HEAD"])
+        self.git_in(&self.tree, &["rev-parse", "--short", "HEAD"])
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     }

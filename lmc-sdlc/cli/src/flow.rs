@@ -315,6 +315,7 @@ fn planner_action(
             k["index"].as_str().unwrap_or_default()
         );
     }
+    p += &crate::worktree::note(st, "planner");
     p += &answers_block(st, mode == "write");
     // The task count only: lmc counts the open points itself (it adds a question per undecided
     // irreversible action; an assumption is not a question, the approval covers it).
@@ -672,7 +673,9 @@ fn replan_note(ctx: &Ctx, st: &State, plan: &Plan) -> String {
 
 pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
     let Some(spec_arg) = args.first().filter(|a| !a.starts_with("--")) else {
-        return fail("usage: lmc init <spec-path> [--slug <slug>]");
+        return fail(
+            "usage: lmc init <spec-path> [--slug <slug>] [--branch <name>] [--no-worktree]",
+        );
     };
     let spec = {
         let p = PathBuf::from(spec_arg);
@@ -757,6 +760,15 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
     } else {
         slug
     };
+    // The feature's worktree comes first: a refusal leaves nothing of the feature behind.
+    let prepared = crate::worktree::prepare(ctx, &slug, &spec, args)?;
+    let treed = ctx.with_tree(
+        prepared
+            .worktree
+            .as_ref()
+            .map_or_else(|| ctx.root.clone(), |w| PathBuf::from(&w.dir)),
+    );
+    let ctx = &treed;
     let work = ctx.root.join(WORK).join(&slug);
     io("create work dir", fs::create_dir_all(&work))?;
     io("copy spec", fs::write(work.join("spec.md"), &text))?;
@@ -767,6 +779,7 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
         phase: "planning".into(),
         spec: spec.display().to_string(),
         decision_seq,
+        worktree: prepared.worktree.clone(),
         ..State::default()
     };
     // What was uncommitted before this feature began is not its work: the final report names
@@ -782,13 +795,22 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
         exe
     };
     let shim = ctx.gate.join("lmc");
+    let quoted = |s: String| s.replace('\'', "'\\''");
+    // A feature in a worktree: a call made from there finds the feature in the session's checkout.
+    let home = match crate::worktree::split(&st) {
+        Some(_) => format!(
+            "[ -n \"$LMC_ROOT\" ] || LMC_ROOT='{}'\nexport LMC_ROOT\n",
+            quoted(ctx.root.display().to_string())
+        ),
+        None => String::new(),
+    };
     io(
         "write shim",
         fs::write(
             &shim,
             format!(
-                "#!/bin/sh\nexec '{}' \"$@\"\n",
-                exe.display().to_string().replace('\'', "'\\''")
+                "#!/bin/sh\n{home}exec '{}' \"$@\"\n",
+                quoted(exe.display().to_string())
             ),
         ),
     )?;
@@ -802,6 +824,17 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
     }
     let had_settings = ctx.root.join(".claude").join("settings.json").exists();
     let settings = crate::settings::protect(&ctx.root)?;
+    // The session may read and edit the worktree's folder.
+    let listed = match st.worktree.as_mut() {
+        Some(w) => {
+            crate::worktree::list(ctx, w)?;
+            w.listed
+        }
+        None => false,
+    };
+    if listed {
+        ctx.save(&st)?;
+    }
     let excluded = exclude_own_paths(ctx, !had_settings);
     ctx.record(
         &slug,
@@ -815,6 +848,7 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
     Ok(
         json!({"ok": true, "slug": slug, "title": title, "spec": format!("{WORK}/{slug}/spec.md"),
               "cli": CLI, "settings": settings, "git_excluded": excluded, "knowledge": knowledge,
+              "worktree": prepared.report,
               "after": format!("run `{CLI} next --stage plan`")}),
     )
 }
@@ -873,7 +907,7 @@ pub fn exclude_own_paths(ctx: &Ctx, own_settings: bool) -> Vec<String> {
 fn files_hash(ctx: &Ctx, files: &[String]) -> String {
     let mut all = String::new();
     for f in files {
-        let body = sha_file(&ctx.root.join(f)).unwrap_or_else(|| "absent".into());
+        let body = sha_file(&ctx.tree.join(f)).unwrap_or_else(|| "absent".into());
         all += &format!("{f}\0{body}\0");
     }
     sha_str(&all)[..12].to_string()
@@ -883,6 +917,10 @@ fn files_hash(ctx: &Ctx, files: &[String]) -> String {
 
 pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
     let mut st = ctx.state()?;
+    // A question that waits is answered first: the answer may be to abandon the feature.
+    if st.pending.is_none() {
+        crate::worktree::present(&st)?;
+    }
     // The coordinator takes the result of every agent that has ended.
     let took = std::mem::take(&mut st.ended);
     st.ended_n = 0;
@@ -1417,6 +1455,9 @@ fn task_json(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Value {
            "answers": st.answers, "approved_assumptions": plan.assumptions, "check": check, "report": worker_report(&led, id, start),
            "depends_on_reports": depends_on, "last_failure": failure,
            "spec": format!("{WORK}/{}/spec.md", st.slug), "cli": CLI});
+    if let Some(w) = crate::worktree::split(st) {
+        v["worktree"] = json!(w.dir);
+    }
     if !decision.is_null() {
         v["decision"] = decision;
     }
@@ -1541,7 +1582,7 @@ fn changed_files(ctx: &Ctx, st: &State) -> Vec<String> {
     let spec = ctx.rel(std::path::Path::new(&st.spec));
     ctx.dirty()
         .into_iter()
-        .filter(|f| f != &spec && !own_path(f) && !ctx.root.join(f).is_dir())
+        .filter(|f| f != &spec && !own_path(f) && !ctx.tree.join(f).is_dir())
         .collect()
 }
 
@@ -1549,7 +1590,7 @@ fn changed_files(ctx: &Ctx, st: &State) -> Vec<String> {
 fn deleted_files(ctx: &Ctx, files: &[String]) -> Vec<String> {
     files
         .iter()
-        .filter(|f| !ctx.root.join(f).exists())
+        .filter(|f| !ctx.tree.join(f).exists())
         .cloned()
         .collect()
 }
@@ -1590,10 +1631,14 @@ fn final_json(ctx: &Ctx, st: &State, plan: &Plan, files: &[String]) -> Value {
         .into_iter()
         .filter(|f| f["task"] != "FINAL")
         .collect();
-    json!({"task": "FINAL", "title": st.title, "tier": plan.tier(), "requirements": plan.requirements,
+    let mut v = json!({"task": "FINAL", "title": st.title, "tier": plan.tier(), "requirements": plan.requirements,
            "tasks": tasks, "checks": plan.checks, "files": files, "verify": verify, "answers": st.answers,
            "approved_assumptions": plan.assumptions, "findings": findings,
-           "spec": format!("{WORK}/{}/spec.md", st.slug)})
+           "spec": format!("{WORK}/{}/spec.md", st.slug)});
+    if let Some(w) = crate::worktree::split(st) {
+        v["worktree"] = json!(w.dir);
+    }
+    v
 }
 
 /// The prompt points at the task instead of carrying it: the coordinator reads this prompt and
@@ -1619,6 +1664,7 @@ fn worker_action(
          {WORKER_REPLY_MAX} characters.",
         st.slug
     );
+    p += &crate::worktree::note(st, "worker");
     if let Some((lead, n)) = note {
         p += &format!("\n\n{lead}: {n}");
     }
@@ -1644,23 +1690,23 @@ fn write_patch(ctx: &Ctx, st: &State, name: &str, files: &[String]) -> Res<Strin
     let base = st.approved.as_ref().and_then(|a| a.head.clone());
     let mut out = String::new();
     for f in files {
-        let tracked = ctx.git(&["ls-files", "--error-unmatch", f]).is_some();
+        let git = |args: &[&str]| ctx.git_in(&ctx.tree, args);
+        let tracked = git(&["ls-files", "--error-unmatch", f]).is_some();
         match (&base, tracked) {
             // A file the change deletes is named with its size. Its content is not copied: a
             // deletion must leave no copy of what it removed in lmc's own files.
-            (Some(b), true) if !ctx.root.join(f).exists() => {
-                let lines = ctx
-                    .git(&["show", &format!("{b}:./{f}")])
-                    .map_or(0, |body| body.lines().count());
+            (Some(b), true) if !ctx.tree.join(f).exists() => {
+                let lines =
+                    git(&["show", &format!("{b}:./{f}")]).map_or(0, |body| body.lines().count());
                 out += &format!(
                     "--- deleted file {f} ({} at the approved commit): the change removes it; its content is not copied here\n",
                     n(lines, "line")
                 );
             }
             (Some(b), true) => {
-                out += &ctx.git(&["diff", b.as_str(), "--", f]).unwrap_or_default();
+                out += &git(&["diff", b.as_str(), "--", f]).unwrap_or_default();
             }
-            _ => match fs::read_to_string(ctx.root.join(f)) {
+            _ => match fs::read_to_string(ctx.tree.join(f)) {
                 Ok(body) => {
                     out += &format!(
                         "--- new file {f} ({}): every line is new; read the file\n",
@@ -1741,7 +1787,7 @@ fn reviewer_action(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Res<Value> {
          `criteria`, `findings`. A hook refuses more than {REVIEWER_REPLY_MAX} characters.",
         slug = st.slug,
         task = ctx.rel(&path)
-    );
+    ) + &crate::worktree::note(st, "reviewer");
     Ok(agent("reviewer", &format!("review {id}"), p))
 }
 
@@ -2309,7 +2355,7 @@ fn names_unbuilt_file(ctx: &Ctx, plan: &Plan, cmd: &str) -> bool {
     cmd.split(|c: char| c.is_whitespace() || ";&|()<>".contains(c))
         .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
         .map(|w| w.trim_start_matches("./"))
-        .any(|w| planned.contains(w) && !ctx.root.join(w).exists())
+        .any(|w| planned.contains(w) && !ctx.tree.join(w).exists())
 }
 
 /// The baseline step: after approval, before the first task, lmc runs the plan's `baseline` on
@@ -2322,7 +2368,7 @@ fn run_baseline(ctx: &Ctx, st: &State, plan: &Plan) -> bool {
     let base = plan.baseline.as_ref().map(|b| b.check.trim().to_string());
     if let Some(b) = &plan.baseline {
         let secs = b.timeout.unwrap_or(600).min(BASELINE_MAX_SECS);
-        let (code, out) = run_shell(&ctx.root, &b.check, secs);
+        let (code, out) = run_shell(&ctx.tree, &b.check, secs);
         let result = if code == 0 { "pass" } else { "fail" };
         ok &= code == 0;
         ctx.record(
@@ -2345,7 +2391,7 @@ fn run_baseline(ctx: &Ctx, st: &State, plan: &Plan) -> bool {
         if started.elapsed().as_secs() + PROBE_SECS > BASELINE_BUDGET_SECS {
             break;
         }
-        let (code, out) = run_shell(&ctx.root, c, PROBE_SECS);
+        let (code, out) = run_shell(&ctx.tree, c, PROBE_SECS);
         // Any other exit, pass or fail, is expected before the build: no verdict.
         if (code == 126 || code == 127) && !names_unbuilt_file(ctx, plan, c) {
             ok = false;
@@ -2569,7 +2615,14 @@ fn verify_blocked(ctx: &Ctx, st: &State, plan: &Plan, tail: usize) -> (String, S
     let led = ctx.ledger_of(&st.slug);
     let rows = last_verify_failures(&led);
     let failed: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+    // The worktree's pre-merge gate runs only after every check of the plan passed.
+    let gate_only = failed == ["GATE"];
     let mut why = match failed.len() {
+        _ if gate_only => {
+            "The worktree's pre-merge gate (`wt hook pre-merge`) fails while every task check and \
+                           every final check passes."
+                .to_string()
+        }
         0 => "A final check fails while every task check passes.".to_string(),
         1 => format!(
             "Final check {} fails while every task check passes.",
@@ -2580,7 +2633,11 @@ fn verify_blocked(ctx: &Ctx, st: &State, plan: &Plan, tail: usize) -> (String, S
             id_list(&failed)
         ),
     };
-    why += " Fix the plan's final checks (replan) or the environment.";
+    why += if gate_only {
+        " Fix what it reports (replan) or the environment: lmc skips no gate and changes none."
+    } else {
+        " Fix the plan's final checks (replan) or the environment."
+    };
     if st
         .baseline_run
         .as_ref()
@@ -3253,7 +3310,10 @@ fn report(ctx: &Ctx, st: &State) -> Value {
             Some((last, rest)) if rest.len() > 1 => format!("{} and {last}", rest.join(", ")),
             _ => parts.join(" and "),
         };
-        format!("Nothing is committed: lmc never commits. {list}; review and commit them yourself.")
+        let place = crate::worktree::split(st)
+            .map(|w| format!(" They are in the git worktree {}.", w.path))
+            .unwrap_or_default();
+        format!("Nothing is committed: lmc never commits. {list}; review and commit them yourself.{place}")
     };
     let mut v = json!({
         "title": st.title, "abandoned": st.abandoned,
@@ -3265,6 +3325,9 @@ fn report(ctx: &Ctx, st: &State) -> Value {
         "ledger": ctx.rel(&ctx.ledger_path()),
         "diagram": ctx.rel(&ctx.work(st).join("plan.drawio")),
     });
+    if let Some(w) = crate::worktree::summary(ctx, st, &led) {
+        v["worktree"] = w;
+    }
     if !other.is_empty() {
         v["other_files"] = json!(other);
     }
@@ -4036,6 +4099,7 @@ fn abandon(ctx: &Ctx, st: &mut State) {
     st.phase = "done".into();
     st.abandoned = true;
     release_rules(ctx, st);
+    crate::worktree::release(ctx, st);
     drop_patches(ctx, st, None);
 }
 
@@ -4095,6 +4159,7 @@ fn finish(ctx: &Ctx, st: &mut State) {
         json!({"tier": tier, "signoffs": st.signoffs}),
     );
     release_rules(ctx, st);
+    crate::worktree::release(ctx, st);
     drop_patches(ctx, st, None);
 }
 
@@ -4418,7 +4483,8 @@ pub fn cmd_task(ctx: &Ctx, args: &[String]) -> Res<Value> {
                     st.phase
                 ));
             }
-            let (code, out) = run_shell(&ctx.root, &t.check, t.timeout.unwrap_or(600));
+            crate::worktree::present(&st)?;
+            let (code, out) = run_shell(&ctx.tree, &t.check, t.timeout.unwrap_or(600));
             let result = if code == 0 { "pass" } else { "fail" };
             // A check that prints nothing still leaves a row that says what was seen.
             let mut seen = tail(&out, 20);
@@ -4477,6 +4543,7 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     guard_tamper(ctx, &st)?;
     let plan = load_plan(ctx, &st)?;
     verify_ready(&st)?;
+    crate::worktree::present(&st)?;
     // One verify at a time: the one that runs may be in the background, past the session's time
     // limit for a command, and its end wakes the coordinator.
     if let Some(v) = ctx.verify_running() {
@@ -4486,45 +4553,98 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
         );
     }
     let started = now();
-    let total = plan.tasks.len() + plan.checks.len();
+    // A feature in a worktree ends its verification with the worktree's pre-merge gate.
+    let gated = st.worktree.clone().filter(|_| crate::worktree::enabled());
+    let total = plan.tasks.len() + plan.checks.len() + usize::from(gated.is_some());
     ctx.verify_mark(&started, 0, total);
     let _mark = VerifyMark(ctx);
     let mut results = vec![];
     let mut reopened = vec![];
-    for t in &plan.tasks {
-        let (code, out) = run_shell(&ctx.root, &t.check, t.timeout.unwrap_or(600));
-        results.push(json!({"check": t.id, "exit": code}));
-        ctx.verify_mark(&started, results.len(), total);
-        if code != 0 {
-            reopened.push(t.id.clone());
-            ctx.record(
-                &st.slug,
-                "verify",
-                "fail",
-                &tail(&out, 20),
-                json!({"task": t.id}),
-            );
-        }
-    }
-    // A final check is named by its number (`F1`, as in plan.md). Its command is printed only
-    // when it fails: a passing check's command is text nobody in the session needs again.
     let mut final_fail = vec![];
-    for (i, c) in plan.checks.iter().enumerate() {
-        let fid = format!("F{}", i + 1);
-        let (code, out) = run_shell(&ctx.root, c, 1800);
-        results.push(json!({"check": fid, "exit": code}));
-        ctx.verify_mark(&started, results.len(), total);
-        if code != 0 {
-            // The end of the output only: the coordinator acts on none of it, and the ledger row
-            // below keeps more for the question the human is asked.
-            final_fail.push(json!({"check": fid, "command": c, "tail": tail(&out, 8)}));
-            ctx.record(
-                &st.slug,
-                "verify",
-                "fail",
-                &tail(&out, 20),
-                json!({"check": c, "id": fid}),
-            );
+    // What the gate said, for the row of a verification that passed.
+    let mut gate_said = String::new();
+    // The checks run once. They run a second time only when the gate passed after it rewrote
+    // files (a formatter): what is proven is then the code as the gate left it.
+    for round in 0..2 {
+        results.clear();
+        reopened.clear();
+        final_fail.clear();
+        for t in &plan.tasks {
+            let (code, out) = run_shell(&ctx.tree, &t.check, t.timeout.unwrap_or(600));
+            results.push(json!({"check": t.id, "exit": code}));
+            ctx.verify_mark(&started, results.len(), total);
+            if code != 0 {
+                reopened.push(t.id.clone());
+                ctx.record(
+                    &st.slug,
+                    "verify",
+                    "fail",
+                    &tail(&out, 20),
+                    json!({"task": t.id}),
+                );
+            }
+        }
+        // A final check is named by its number (`F1`, as in plan.md). Its command is printed only
+        // when it fails: a passing check's command is text nobody in the session needs again.
+        for (i, c) in plan.checks.iter().enumerate() {
+            let fid = format!("F{}", i + 1);
+            let (code, out) = run_shell(&ctx.tree, c, 1800);
+            results.push(json!({"check": fid, "exit": code}));
+            ctx.verify_mark(&started, results.len(), total);
+            if code != 0 {
+                // The end of the output only: the coordinator acts on none of it, and the ledger row
+                // below keeps more for the question the human is asked.
+                final_fail.push(json!({"check": fid, "command": c, "tail": tail(&out, 8)}));
+                ctx.record(
+                    &st.slug,
+                    "verify",
+                    "fail",
+                    &tail(&out, 20),
+                    json!({"check": c, "id": fid}),
+                );
+            }
+        }
+        // The gate runs last and only on a change that every check of the plan passes.
+        let passes = reopened.is_empty() && final_fail.is_empty();
+        let Some(w) = gated.as_ref().filter(|_| round == 0 && passes) else {
+            break;
+        };
+        let g = crate::worktree::gate(ctx, w);
+        let facts = json!({"command": g.command, "exit": g.exit, "runs": g.runs, "staged": g.staged,
+                           "base": w.base, "behind": crate::worktree::behind(ctx, w, true), "head": ctx.head()});
+        match &g.verdict {
+            // The gate is a check like a final check: its failure goes to the human, as `GATE`.
+            crate::worktree::Verdict::Fail => {
+                results.push(json!({"check": "GATE", "exit": g.exit}));
+                final_fail
+                    .push(json!({"check": "GATE", "command": g.command, "tail": tail(&g.out, 8)}));
+                ctx.record(
+                    &st.slug,
+                    "verify",
+                    "fail",
+                    &tail(&g.out, 20),
+                    json!({"check": g.command, "id": "GATE"}),
+                );
+                break;
+            }
+            crate::worktree::Verdict::NoGate(why) => {
+                ctx.record(&st.slug, "wt-gate", "skip", why, facts);
+                gate_said = format!("; no pre-merge gate ran ({why})");
+                break;
+            }
+            crate::worktree::Verdict::Pass => {
+                ctx.record(
+                    &st.slug,
+                    "wt-gate",
+                    "pass",
+                    "the worktree's pre-merge gate passed",
+                    facts,
+                );
+                gate_said = ", and the worktree's pre-merge gate".into();
+                if g.staged.is_empty() {
+                    break;
+                }
+            }
         }
     }
     // The checks may have run for minutes, and in the background: the hooks and `lmc next` wrote
@@ -4571,7 +4691,7 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
         .into_iter()
         .collect();
     let passed = format!(
-        "{} and {}",
+        "{} and {}{gate_said}",
         n(plan.tasks.len(), "task check"),
         n(plan.checks.len(), "final check")
     );
@@ -4615,13 +4735,28 @@ pub fn cmd_status(ctx: &Ctx, _args: &[String]) -> Res<Value> {
             tasks[id]["returns"] = json!(total);
         }
     }
-    Ok(
-        json!({"ok": true, "active": st.phase != "done", "message": status_message(&st, done, tampered.as_deref(), draft, baseline_accepted(ctx, &st)),
+    let mut message = status_message(
+        &st,
+        done,
+        tampered.as_deref(),
+        draft,
+        baseline_accepted(ctx, &st),
+    );
+    if let Some(w) = crate::worktree::split(&st).filter(|_| st.phase != "done") {
+        message += &format!(
+            " It is built in the git worktree {} (branch {}).",
+            w.path, w.branch
+        );
+    }
+    let mut v = json!({"ok": true, "active": st.phase != "done", "message": message,
               "slug": st.slug, "title": st.title, "phase": st.phase,
               "tasks": tasks, "done": done, "total": st.tasks.len(), "signoffs": st.signoffs,
               "planned_tasks": draft.map(|d| d.0), "open_questions": draft.map(|d| d.1),
-              "tampered": tampered, "actionable": actionable(ctx, &st)}),
-    )
+              "tampered": tampered, "actionable": actionable(ctx, &st)});
+    if let Some(w) = crate::worktree::summary(ctx, &st, &led) {
+        v["worktree"] = w;
+    }
+    Ok(v)
 }
 
 /// The status in words, for the human: what is active, how far it is, and what happens next.

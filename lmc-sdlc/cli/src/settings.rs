@@ -90,8 +90,11 @@ pub fn remove(root: &Path, rules: &[(&str, String)]) -> Res<usize> {
     if removed > 0 {
         if let Some(perms) = v["permissions"].as_object_mut() {
             let empty = |v: &Value| v.as_array().is_some_and(Vec::is_empty);
-            if perms.get("ask").is_some_and(empty) {
-                perms.remove("ask");
+            // Lists lmc may have made: one it emptied goes, as it came.
+            for mode in ["ask", "additionalDirectories"] {
+                if perms.get(mode).is_some_and(empty) {
+                    perms.remove(mode);
+                }
             }
         }
         write(root, &v)?;
