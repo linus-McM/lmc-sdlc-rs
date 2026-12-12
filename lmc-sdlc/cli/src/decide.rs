@@ -16,11 +16,18 @@ use std::sync::LazyLock;
 
 pub static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[lmc ([a-z]+-\d+)\]").unwrap());
 
-/// Set the pending decision and return the `ask` action for it. The human may also type their own
-/// answer ("Other"); each decision says what free text means.
-///
-/// A decision of the same kind that is still open keeps its id: asking again before the human
-/// answers re-issues the same question, it does not start a new one.
+/// One question of a pop-up. The human may also type their own answer ("Other"); each decision
+/// says what free text means.
+pub struct Ask<'a> {
+    pub kind: &'a str,
+    /// The task it is about, when the pop-up can hold several questions of this kind.
+    pub about: Option<&'a str>,
+    pub header: &'a str,
+    pub prompt: &'a str,
+    pub options: &'a [(&'a str, &'a str)],
+}
+
+/// Set the pending decision and return the `ask` action for it.
 pub fn ask(
     ctx: &Ctx,
     st: &mut State,
@@ -30,41 +37,73 @@ pub fn ask(
     prompt: &str,
     options: &[(&str, &str)],
 ) -> Value {
-    let id = match st.reask.take().or(st.pending.take()) {
-        Some(open) if open.kind == kind => open.id,
-        _ => {
-            // The number is the next one of the repository, taken under the lock of the row: two
-            // features that ask at the same time never share an id. The decision's clock starts
-            // at this row. Asking it again writes none.
-            let (job, mut id) = (st.slug.clone(), String::new());
-            ctx.record_with(&job, "asked", "pass", header, |led| {
-                let last = led
-                    .iter()
-                    .filter(|r| r["gate"] == "asked")
-                    .filter_map(|r| r["decision"].as_str()?.rsplit('-').next()?.parse().ok())
-                    .max()
-                    .unwrap_or(0);
-                st.decision_seq = st.decision_seq.max(last) + 1;
-                id = format!("{kind}-{}", st.decision_seq);
-                json!({"decision": id, "kind": kind})
-            });
-            id
-        }
+    let q = Ask {
+        kind,
+        about: None,
+        header,
+        prompt,
+        options,
     };
-    let question = tagged(prompt, &id);
-    st.pending = Some(Pending {
-        id,
-        kind: kind.into(),
-        question: question.clone(),
-    });
+    let mut popup = popup(ctx, st, &[q]);
+    popup["intro"] = json!(intro);
+    popup
+}
+
+/// Ask every question of `asks` in one pop-up: each is a pending decision with an answer of its own.
+///
+/// A decision of the same kind (about the same task) that is still open keeps its id: asking again
+/// before the human answers re-issues the same question, it does not start a new one.
+pub fn popup(ctx: &Ctx, st: &mut State, asks: &[Ask]) -> Value {
+    let mut open = std::mem::take(&mut st.reask);
+    open.extend(st.close());
+    let mut questions = vec![];
+    for a in asks {
+        let same = |p: &Pending| p.kind == a.kind && p.about.as_deref() == a.about;
+        let id = match open.iter().position(same) {
+            Some(i) => open.swap_remove(i).id,
+            None => next_id(ctx, st, a),
+        };
+        let question = tagged(a.prompt, &id);
+        let options: Vec<Value> = a
+            .options
+            .iter()
+            .map(|(l, d)| json!({"label": l, "description": d}))
+            .collect();
+        questions.push(json!({"header": a.header, "question": question, "multiSelect": false, "options": options}));
+        let asked = Pending {
+            id,
+            kind: a.kind.into(),
+            question,
+            about: a.about.map(String::from),
+            labels: a.options.iter().map(|(l, _)| l.to_string()).collect(),
+        };
+        match st.pending {
+            None => st.pending = Some(asked),
+            Some(_) => st.beside.push(asked),
+        }
+    }
     st.held = false;
     st.hold_reason = None;
-    let options: Vec<Value> = options
-        .iter()
-        .map(|(l, d)| json!({"label": l, "description": d}))
-        .collect();
-    json!({"kind": "ask", "intro": intro, "decision": true,
-           "questions": [{"header": header, "question": question, "multiSelect": false, "options": options}]})
+    json!({"kind": "ask", "intro": "", "decision": true, "questions": questions})
+}
+
+/// The id of a new decision. The number is the next one of the repository, taken under the lock of
+/// the row: two features that ask at the same time never share an id. The decision's clock starts
+/// at this row. Asking it again writes none.
+fn next_id(ctx: &Ctx, st: &mut State, a: &Ask) -> String {
+    let (job, mut id) = (st.slug.clone(), String::new());
+    ctx.record_with(&job, "asked", "pass", a.header, |led| {
+        let last = led
+            .iter()
+            .filter(|r| r["gate"] == "asked")
+            .filter_map(|r| r["decision"].as_str()?.rsplit('-').next()?.parse().ok())
+            .max()
+            .unwrap_or(0);
+        st.decision_seq = st.decision_seq.max(last) + 1;
+        id = format!("{}-{}", a.kind, st.decision_seq);
+        json!({"decision": id, "kind": a.kind, "task": a.about})
+    });
+    id
 }
 
 /// `prompt` with the tag of the decision `id` at its end. The tag is the one place lmc reads the
@@ -74,19 +113,27 @@ pub fn tagged(prompt: &str, id: &str) -> String {
     format!("{} [lmc {id}]", prompt.replace("[lmc ", "[lmc: "))
 }
 
-/// The human's answer to the pending decision, once the hook has recorded it. Clears it.
-pub fn take(ctx: &Ctx, st: &mut State) -> Option<(String, String)> {
-    let p = st.pending.clone()?;
+/// An open decision the hook has recorded the human's answer to, and that answer. Clears it; call
+/// again for the next question of the pop-up.
+pub fn take(ctx: &Ctx, st: &mut State) -> Option<(Pending, String)> {
+    st.pending.as_ref()?;
     let led = ctx.ledger_of(&st.slug);
-    let row = led
-        .iter()
-        .rev()
-        .find(|r| r["gate"] == "human" && r["decision"] == p.id.as_str())?;
-    st.pending = None;
-    Some((
-        p.kind,
-        row["detail"].as_str().unwrap_or("").trim().to_string(),
-    ))
+    let answer = |p: &Pending| {
+        led.iter()
+            .rev()
+            .find(|r| r["gate"] == "human" && r["decision"] == p.id.as_str())
+            .map(|r| r["detail"].as_str().unwrap_or("").trim().to_string())
+    };
+    let (i, said) = st
+        .open()
+        .enumerate()
+        .find_map(|(i, p)| Some((i, answer(p)?)))?;
+    let mut open = st.close();
+    let p = open.remove(i);
+    let mut left = open.into_iter();
+    st.pending = left.next();
+    st.beside = left.collect();
+    Some((p, said))
 }
 
 /// PostToolUse on AskUserQuestion: record the answer to the pending decision.
@@ -101,15 +148,14 @@ pub fn take(ctx: &Ctx, st: &mut State) -> Option<(String, String)> {
 /// An answer to a tagged question that is not the pending decision is never a decision: it is
 /// recorded as a failed `human-stale` row, and the returned text tells Claude it was not used.
 pub fn record_answer(ctx: &Ctx, st: &State, ev: &Value) -> Option<String> {
-    let pending = st.pending.as_ref();
-    let mut found = false;
+    let mut found = vec![];
     let mut stale = None;
     for (q, text) in answers_of(ev) {
         let Some(id) = TAG.captures(&q).map(|m| m[1].to_string()) else {
             continue;
         };
-        if let Some(p) = pending.filter(|p| p.id == id) {
-            found = true;
+        if let Some(p) = st.open().find(|p| p.id == id) {
+            found.push(id);
             // A pause is not an approval: its row must not read as one.
             let result = if text == "Not yet" { "hold" } else { "pass" };
             ctx.record(
@@ -120,13 +166,21 @@ pub fn record_answer(ctx: &Ctx, st: &State, ev: &Value) -> Option<String> {
                 json!({"decision": p.id, "kind": p.kind}),
             );
         } else {
-            let waiting = pending.map_or("no question".to_string(), |p| format!("[lmc {}]", p.id));
+            let ids: Vec<&String> = st.open().map(|p| &p.id).collect();
+            let waiting = match ids.as_slice() {
+                [] => "no question".to_string(),
+                ids => ids
+                    .iter()
+                    .map(|id| format!("[lmc {id}]"))
+                    .collect::<Vec<_>>()
+                    .join(" and "),
+            };
             ctx.record(
                 &st.slug,
                 "human-stale",
                 "fail",
                 &text,
-                json!({"decision": id, "waiting": pending.map(|p| &p.id)}),
+                json!({"decision": id, "waiting": st.pending.as_ref().map(|p| &p.id)}),
             );
             stale = Some(format!(
                 "the human answered [lmc {id}], but lmc is waiting on {waiting}, so that answer was not used and \
@@ -135,8 +189,8 @@ pub fn record_answer(ctx: &Ctx, st: &State, ev: &Value) -> Option<String> {
             ));
         }
     }
-    if let Some(p) = pending {
-        if !found && ev.to_string().contains(&format!("[lmc {}]", p.id)) {
+    for p in st.open() {
+        if !found.contains(&p.id) && ev.to_string().contains(&format!("[lmc {}]", p.id)) {
             ctx.record(
                 &st.slug,
                 "human-unread",
@@ -264,7 +318,7 @@ pub fn stale(st: &State, ev: &Value) -> Option<String> {
     qs.iter()
         .filter_map(|q| q["question"].as_str())
         .filter_map(|t| TAG.captures(t).map(|m| m[1].to_string()))
-        .find(|id| st.pending.as_ref().map_or(true, |p| p.id != *id))
+        .find(|id| !st.open().any(|p| p.id == *id))
 }
 
 /// PreToolUse on AskUserQuestion: a question must reach the human unanswered. That holds for an
