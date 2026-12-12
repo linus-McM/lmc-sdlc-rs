@@ -203,7 +203,7 @@ fn run(command: String, timeout_ms: u64) -> Value {
     json!({"kind": "run", "command": command, "timeout_ms": timeout_ms})
 }
 
-fn wait_human(message: String, commands: Vec<String>) -> Value {
+pub(crate) fn wait_human(message: String, commands: Vec<String>) -> Value {
     json!({"kind": "wait_human", "message": message, "commands": commands})
 }
 
@@ -249,13 +249,18 @@ pub fn next_cmd(st: &State) -> String {
 /// `plan::triage`, and what the ladder asks of a plan: the guards in its final checks, and the
 /// kind the feature began as.
 fn triage(ctx: &Ctx, st: &State, plan: &Plan) -> (Vec<String>, Vec<Question>, Vec<Question>) {
-    let (mut errors, open, pending) = plan::triage(plan, &st.answers);
+    let (mut errors, mut open, pending) = plan::triage(plan, &st.answers);
     errors.extend(crate::ladder::guard_errors(ctx, &plan.checks));
     if plan.is_batch() {
         let spec = fs::read_to_string(ctx.work(st).join("spec.md")).unwrap_or_default();
         let max = crate::ladder::Ladder::load(ctx).limit("batch.max") as usize;
         errors.extend(crate::batch::errors(plan, &spec, max));
     }
+    if plan.is_experiment() {
+        let max = crate::ladder::Ladder::load(ctx).limit("variants.max") as usize;
+        errors.extend(crate::experiment::errors(plan, max));
+    }
+    crate::experiment::testable(ctx, st, plan, &mut errors, &mut open);
     // The rung allowed the kind `lmc init` was given, and no other (SG-13).
     let (planned, begun) = (plan.kind.as_deref(), st.kind.as_deref());
     if planned.unwrap_or("feature") != begun.unwrap_or("feature") {
@@ -367,6 +372,7 @@ fn planner_action(
     if st.kind.as_deref() == Some("batch") {
         p += crate::batch::PLANNER;
     }
+    p += crate::experiment::planner(ctx, st);
     p += &crate::worktree::note(st, "planner");
     p += &answers_block(st, mode == "write");
     // The task count only: lmc counts the open points itself (it adds a question per undecided
@@ -884,6 +890,12 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
     // The feature's worktree comes first: a refusal leaves nothing of the feature behind.
     let prepared = crate::worktree::prepare(ctx, &slug, &spec, args)?;
     let split = prepared.worktree.as_ref().is_some_and(|w| !w.here);
+    if kind == "experiment" && prepared.worktree.is_none() {
+        return fail(
+            "an experiment builds each variant in a git worktree of its own, and lmc can make none here \
+             (LMC_WORKTREE=off, --no-worktree, or no worktree can be made here)",
+        );
+    }
     if !active.is_empty() && !split {
         return fail(
             "a feature that starts while another is active needs a git worktree of its own, and lmc made none \
@@ -1457,14 +1469,26 @@ fn write_diagram(ctx: &Ctx, st: &State, plan: &Plan, shown: &[Question]) -> Res<
     Ok(())
 }
 
-fn ready_batch(plan: &Plan, st: &State) -> Vec<String> {
-    let mut busy: BTreeSet<&str> = st
-        .tasks
+/// The files `t` works on, each with its variant: the variants of an experiment hold the same
+/// paths in worktrees of their own.
+fn seats(t: &plan::Task) -> impl Iterator<Item = (Option<&str>, &str)> {
+    t.files
+        .iter()
+        .map(move |f| (t.variant.as_deref(), f.as_str()))
+}
+
+/// The files of the tasks that run now.
+fn busy<'a>(plan: &'a Plan, st: &State) -> BTreeSet<(Option<&'a str>, &'a str)> {
+    st.tasks
         .iter()
         .filter(|(_, s)| s.status == "in_progress")
         .filter_map(|(id, _)| plan.task(id))
-        .flat_map(|t| t.files.iter().map(String::as_str))
-        .collect();
+        .flat_map(seats)
+        .collect()
+}
+
+fn ready_batch(plan: &Plan, st: &State) -> Vec<String> {
+    let mut busy = busy(plan, st);
     let mut batch = vec![];
     for t in &plan.tasks {
         let Some(s) = st.tasks.get(&t.id) else {
@@ -1478,10 +1502,10 @@ fn ready_batch(plan: &Plan, st: &State) -> Vec<String> {
         {
             continue;
         }
-        if t.files.iter().any(|f| busy.contains(f.as_str())) {
+        if seats(t).any(|f| busy.contains(&f)) {
             continue;
         }
-        busy.extend(t.files.iter().map(String::as_str));
+        busy.extend(seats(t));
         batch.push(t.id.clone());
     }
     batch
@@ -1490,13 +1514,7 @@ fn ready_batch(plan: &Plan, st: &State) -> Vec<String> {
 /// The steps the human does themselves that can be done now: pending, every dependency passed,
 /// and no running task holds one of their files. No worker is sent for them.
 fn ready_human(plan: &Plan, st: &State) -> Vec<String> {
-    let busy: BTreeSet<&str> = st
-        .tasks
-        .iter()
-        .filter(|(_, s)| s.status == "in_progress")
-        .filter_map(|(id, _)| plan.task(id))
-        .flat_map(|t| t.files.iter().map(String::as_str))
-        .collect();
+    let busy = busy(plan, st);
     plan.tasks
         .iter()
         .filter(|t| t.by_human())
@@ -1506,7 +1524,7 @@ fn ready_human(plan: &Plan, st: &State) -> Vec<String> {
                 .iter()
                 .all(|d| st.tasks.get(d).is_some_and(|x| x.status == "passed"))
         })
-        .filter(|t| !t.files.iter().any(|f| busy.contains(f.as_str())))
+        .filter(|t| !seats(t).any(|f| busy.contains(&f)))
         .map(|t| t.id.clone())
         .collect()
 }
@@ -1627,7 +1645,7 @@ pub(crate) fn task_json(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Value {
            "answers": st.answers, "approved_assumptions": plan.assumptions, "check": check, "report": worker_report(&led, id, start),
            "depends_on_reports": depends_on, "last_failure": failure,
            "spec": format!("{WORK}/{}/spec.md", st.slug), "cli": CLI});
-    if let Some(w) = crate::worktree::split(st) {
+    if let Some(w) = crate::worktree::split(&crate::experiment::view(st, plan, id)) {
         v["worktree"] = json!(w.dir);
     }
     if !decision.is_null() {
@@ -1665,7 +1683,7 @@ fn work_in_files(led: &[Value], plan: &Plan, id: &str) -> Vec<Value> {
     }
     plan.tasks
         .iter()
-        .filter(|o| o.id != id && !before.contains(o.id.as_str()))
+        .filter(|o| o.id != id && o.variant == t.variant && !before.contains(o.id.as_str()))
         .filter(|o| {
             led.iter()
                 .any(|r| r["gate"] == "task-start" && r["task"] == o.id.as_str())
@@ -1838,7 +1856,7 @@ fn worker_action(
         show = cli(st, &format!("task show {id}")),
         check = cli(st, &format!("task check {id}")),
     );
-    p += &crate::worktree::note(st, "worker");
+    p += &crate::worktree::note(&crate::experiment::view(st, plan, id), "worker");
     if let Some((lead, n)) = note {
         p += &format!("\n\n{lead}: {n}");
     }
@@ -1917,6 +1935,7 @@ fn drop_patches(ctx: &Ctx, st: &State, id: Option<&str>) {
 }
 
 fn reviewer_action(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Res<Value> {
+    let (ctx, st) = &crate::experiment::seat(ctx, st, plan, id);
     let dir = ctx.work(st).join("review");
     io("create review dir", fs::create_dir_all(&dir))?;
     // What the reviewer must know goes in one file, not in the prompt (the reviewer has no shell
@@ -2196,6 +2215,9 @@ fn next_build(ctx: &Ctx, st: &mut State) -> Res<Value> {
         "the approved plan.json and spec.md are in place again",
     );
     let plan = load_plan(ctx, st)?;
+    if plan.is_experiment() && st.phase == "building" {
+        crate::experiment::trees(ctx, st, &plan)?;
+    }
     if let Some(a) = integration_ask(ctx, st) {
         return Ok(verdict(st, vec![a]));
     }
@@ -2216,6 +2238,10 @@ fn next_build(ctx: &Ctx, st: &mut State) -> Res<Value> {
             Ok(stop_ask(ctx, st, &asked.0, &asked.1, false))
         }
         "verifying" => Ok(verify_step(ctx, st)),
+        "funnel" => match crate::experiment::step(ctx, st, &plan)? {
+            Some(a) => Ok(verdict(st, vec![a])),
+            None => next_build(ctx, st),
+        },
         "final_review" => next_final(ctx, st, &plan),
         "signoff" => signoff_step(ctx, st, &plan),
         _ => {
@@ -2340,7 +2366,7 @@ fn unjudged<'a>(plan: &'a Plan, st: &State) -> Option<&'a plan::Req> {
 fn signoff_step(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
     let Some(r) = unjudged(plan, st) else {
         if st.approved.as_ref().map_or(0, |a| a.tier) == 0 {
-            finish(ctx, st);
+            signed_off(ctx, st);
             return next_build(ctx, st);
         }
         return signoff_ask(ctx, st, plan);
@@ -2984,7 +3010,11 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
                     if let Agent::AtWork = agent_state(ctx, st, &led, &id, mark, "task-wait") {
                         st.awaiting.insert(id.clone());
                         left.push(id.clone());
-                    } else if chk["files_sha"].as_str() == Some(files_hash(ctx, &files).as_str()) {
+                    } else if chk["files_sha"].as_str()
+                        == Some(
+                            files_hash(&crate::experiment::at(ctx, st, plan, &id), &files).as_str(),
+                        )
+                    {
                         ctx.record(
                             &st.slug,
                             "task-report",
@@ -3071,6 +3101,17 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
     }
     st.awaiting.retain(|id| left.contains(id));
     crate::batch::park(ctx, st, plan);
+    // A cut takes tasks out of the state, and the plan read before it still has them.
+    let pruned;
+    let plan = if crate::experiment::cut_stuck(ctx, st, plan)? {
+        for ids in [&mut left, &mut reviews, &mut sent] {
+            ids.retain(|id| st.tasks.contains_key(id));
+        }
+        pruned = load_plan(ctx, st)?;
+        &pruned
+    } else {
+        plan
+    };
     // The rows this call wrote count from here on: a task returned just now is a retry, and the
     // question about a stuck task quotes the review that made it stuck, not the one before.
     let led = ctx.ledger_of(&st.slug);
@@ -3414,6 +3455,9 @@ fn signoff_brief(ctx: &Ctx, st: &State, plan: &Plan, shown: Option<usize>, full:
     if plan.is_batch() {
         s += &crate::batch::signed(ctx, st, plan);
     }
+    if plan.is_experiment() {
+        s += &crate::experiment::signed(st, plan);
+    }
     if let Some(b) = baseline_accepted(ctx, st) {
         s += &format!(" {b}");
     }
@@ -3726,6 +3770,7 @@ fn report(ctx: &Ctx, st: &State) -> Value {
         v["baseline"] = json!(b);
     }
     crate::batch::report(ctx, st, &mut v);
+    crate::experiment::report(ctx, st, &mut v);
     v
 }
 
@@ -3786,6 +3831,10 @@ fn record_plan_answers(ctx: &Ctx, st: &mut State, ev: &Value) -> (bool, Option<S
                 tasks: None,
             },
         );
+        if let Some(change) = crate::experiment::compare(q, &text) {
+            st.kind = Some("experiment".into());
+            add_change(ctx, st, &change);
+        }
         changed = true;
     }
     if changed {
@@ -4359,6 +4408,11 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<Option<Stri
         ("export", "Export") => crate::impossible::export(ctx, st),
         ("export", _) => {}
         (_, "Not yet") => st.held = true,
+        (kind @ ("verdict" | "measure" | "tie" | "cutwhy"), text) => {
+            if let Some(note) = crate::experiment::answer(ctx, st, kind, text)? {
+                return Ok(Some(note));
+            }
+        }
         ("reading", text) if st.watch.is_some() => {
             let plan = load_plan(ctx, st)?;
             match (plan.keep.as_ref(), text, text.trim().parse::<f64>()) {
@@ -4496,7 +4550,7 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<Option<Stri
                     json!({"evidence": evidence}),
                 );
                 if st.signoffs.len() as i64 >= st.approved.as_ref().map_or(0, |a| a.tier) {
-                    finish(ctx, st);
+                    signed_off(ctx, st);
                 }
             }
         }
@@ -4671,9 +4725,21 @@ fn signer_evidence(ctx: &Ctx) -> Value {
     Value::Object(ev)
 }
 
+/// Every sign-off the tier needs is in. An experiment goes back to its funnel (EX-9); any other
+/// feature is complete.
+fn signed_off(ctx: &Ctx, st: &mut State) {
+    match st.exp.as_mut().filter(|e| !e.signed) {
+        Some(e) => {
+            e.signed = true;
+            st.phase = "funnel".into();
+        }
+        None => finish(ctx, st),
+    }
+}
+
 /// The feature is complete: the ledger gets its closing row, the rules of its irreversible
 /// actions come out of force, and the review diffs go.
-fn finish(ctx: &Ctx, st: &mut State) {
+pub(crate) fn finish(ctx: &Ctx, st: &mut State) {
     let tier = st.approved.as_ref().map_or(0, |a| a.tier);
     let what = match &st.watch {
         Some(w) if w.removing => "removed",
@@ -4863,6 +4929,9 @@ fn approve_plan(ctx: &Ctx, st: &mut State) -> Res<()> {
             (t.id.clone(), state)
         })
         .collect();
+    if plan.is_experiment() {
+        crate::experiment::begin(st);
+    }
     start_build(ctx, st, &plan)?;
     ctx.record(
         &st.slug,
@@ -5141,7 +5210,8 @@ pub fn cmd_task(ctx: &Ctx, args: &[String]) -> Res<Value> {
                     st.phase
                 ));
             }
-            crate::worktree::present(&st)?;
+            let (ctx, seen) = &crate::experiment::seat(ctx, &st, &plan, id);
+            crate::worktree::present(seen)?;
             let began = SystemTime::now();
             let (code, out) = run_shell(&ctx.tree, &t.check, t.timeout.unwrap_or(600));
             let unwritten = if code == 0 {
@@ -5166,7 +5236,7 @@ pub fn cmd_task(ctx: &Ctx, args: &[String]) -> Res<Value> {
                 extra["blobs"] = crate::batch::blobs(ctx, &t.files);
             }
             ctx.record(&st.slug, "task-check", result, &seen, extra);
-            if passed {
+            if passed && t.variant.is_none() {
                 crate::streams::integrate(ctx, &st);
             }
             let mut v = json!({"ok": passed, "task": id, "exit": code, "tail": tail(&out, 40)});
@@ -5225,6 +5295,22 @@ impl Drop for VerifyMark<'_> {
     }
 }
 
+/// A final check is named by its number (`F1`, as in plan.md); the exposure's checks, with
+/// the change off and on, are `X1` and `X2` and run after them (KL-2).
+pub(crate) fn finals(plan: &Plan) -> Vec<(String, &String)> {
+    plan.checks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (format!("F{}", i + 1), c))
+        .chain(plan.exposure.iter().flat_map(|x| {
+            [
+                ("X1".to_string(), &x.off_check),
+                ("X2".to_string(), &x.on_check),
+            ]
+        }))
+        .collect()
+}
+
 pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     let st = ctx.state()?;
     guard_tamper(ctx, &st)?;
@@ -5240,22 +5326,14 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
         );
     }
     let started = now();
+    if plan.is_experiment() {
+        ctx.verify_mark(&started, 0, plan.tasks.len());
+        let _mark = VerifyMark(ctx);
+        return crate::experiment::verify(ctx, &plan);
+    }
     // A feature in a worktree ends its verification with the worktree's pre-merge gate.
     let gated = st.worktree.clone().filter(|_| crate::worktree::enabled());
-    // A final check is named by its number (`F1`, as in plan.md); the exposure's checks, with
-    // the change off and on, are `X1` and `X2` and run after them (KL-2).
-    let finals: Vec<(String, &String)> = plan
-        .checks
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (format!("F{}", i + 1), c))
-        .chain(plan.exposure.iter().flat_map(|x| {
-            [
-                ("X1".to_string(), &x.off_check),
-                ("X2".to_string(), &x.on_check),
-            ]
-        }))
-        .collect();
+    let finals = finals(&plan);
     let total = plan.tasks.len() + finals.len() + usize::from(gated.is_some());
     ctx.verify_mark(&started, 0, total);
     let _mark = VerifyMark(ctx);

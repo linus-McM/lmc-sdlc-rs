@@ -184,14 +184,19 @@ pub fn learned_ask(ctx: &Ctx, st: &mut State) -> Option<Value> {
 
 /// The human's line goes to `lmc/<slug>/learning.md`.
 pub fn learned(ctx: &Ctx, st: &mut State, line: &str) -> Res<()> {
+    log(ctx, st, &format!("killed: {line}"))?;
+    st.learn = false;
+    Ok(())
+}
+
+/// One dated entry of `lmc/<slug>/learning.md`, on one line.
+pub fn log(ctx: &Ctx, st: &State, entry: &str) -> Res<()> {
     let file = ctx.work(st).join(LEARNING);
     let mut text =
         fs::read_to_string(&file).unwrap_or_else(|_| format!("# What {} taught\n", st.title));
-    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    text += &format!("\n- {} killed: {line}\n", &now()[..10]);
-    io("write learning.md", fs::write(&file, text))?;
-    st.learn = false;
-    Ok(())
+    let entry = entry.split_whitespace().collect::<Vec<_>>().join(" ");
+    text += &format!("\n- {} {entry}\n", &now()[..10]);
+    io("write learning.md", fs::write(&file, text))
 }
 
 /// Where the keep rule of a finished feature stands, from its rows since `init`.
@@ -243,7 +248,11 @@ pub fn cmd_decide(ctx: &Ctx, args: &[String]) -> Res<Value> {
         return fail("usage: lmc decide <slug>");
     };
     let watched = ctx.watching().into_iter().find(|f| f.1.slug == *slug);
-    let Some((c, mut st)) = watched.filter(|f| f.1.watch.is_some()) else {
+    let funnel = ctx
+        .features()
+        .into_iter()
+        .find(|f| f.1.slug == *slug && f.1.phase == "funnel");
+    let Some((c, mut st)) = funnel.or(watched.filter(|f| f.1.watch.is_some())) else {
         return fail(format!("no feature `{slug}` is watched here"));
     };
     if !ctx.features().iter().any(|f| f.1.prompted) {
@@ -255,10 +264,13 @@ pub fn cmd_decide(ctx: &Ctx, args: &[String]) -> Res<Value> {
     if let Some(w) = st.watch.as_mut() {
         w.early = true;
     }
+    if let Some(e) = st.exp.as_mut().filter(|_| st.phase == "funnel") {
+        e.early = true;
+    }
     st.held = false;
     c.save(&st)?;
     Ok(
-        json!({"ok": true, "message": format!("The keep decision of {} is due now.", st.title),
+        json!({"ok": true, "message": format!("The decision of {} is due now.", st.title),
               "after": format!("run `{CLI} next --feature {slug}`")}),
     )
 }

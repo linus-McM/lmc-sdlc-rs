@@ -77,6 +77,9 @@ pub struct Task {
     /// A batch task builds one item: its line of the spec's list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
+    /// An experiment task builds one variant: its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
 }
 
 impl Task {
@@ -255,6 +258,9 @@ pub struct PlanQuestion {
     pub text: String,
     #[serde(default)]
     pub options: Vec<String>,
+    /// Each option is behaviour the plan could build and a criterion could tell apart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub testable: bool,
 }
 
 /// One obstacle between the spec and a finished build, and the pile it belongs to.
@@ -352,6 +358,51 @@ pub struct Plan {
     /// A batch: the items of the spec that the plan leaves out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triage: Option<Triage>,
+    /// An experiment: the answers it builds, and the stages that decide between them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<Variant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub funnel: Vec<Stage>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Variant {
+    pub id: String,
+    #[serde(default)]
+    pub hypothesis: String,
+}
+
+/// One stage of an experiment's funnel: `advance` variants go on from it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Stage {
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub due: String,
+    #[serde(default)]
+    pub advance: usize,
+    /// People outside the team see the variants in this stage.
+    #[serde(default)]
+    pub users: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank_by: Option<String>,
+    #[serde(default)]
+    pub criteria: Vec<Criterion>,
+}
+
+/// `pass`: the human answers Pass or Fail. `number`: a reading is compared with `threshold`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Criterion {
+    pub id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<String>,
+    /// A command that prints the reading as one number. Without it lmc asks the human.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -412,23 +463,31 @@ pub struct Removal {
 static THRESHOLD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(>=|>|<=|<)\s*(-?\d+(?:\.\d+)?)$").unwrap());
 
+/// True when `value` meets `threshold` (`>= 0.3`). `None`: the threshold is no comparison.
+pub fn meets(threshold: &str, value: f64) -> Option<bool> {
+    let c = THRESHOLD.captures(threshold.trim())?;
+    let limit: f64 = c[2].parse().ok()?;
+    Some(match &c[1] {
+        ">=" => value >= limit,
+        ">" => value > limit,
+        "<=" => value <= limit,
+        _ => value < limit,
+    })
+}
+
+/// The first second of `date`, a calendar date (`2026-12-19`).
+pub fn day(date: &str) -> Option<i64> {
+    let at = secs(date).filter(|_| date.len() == 10)?;
+    (iso(at)[..10] == *date).then_some(at)
+}
+
 impl Keep {
-    /// True when `value` meets the threshold. `None`: the threshold is no comparison.
     pub fn met(&self, value: f64) -> Option<bool> {
-        let c = THRESHOLD.captures(self.threshold.trim())?;
-        let limit: f64 = c[2].parse().ok()?;
-        Some(match &c[1] {
-            ">=" => value >= limit,
-            ">" => value > limit,
-            "<=" => value <= limit,
-            _ => value < limit,
-        })
+        meets(&self.threshold, value)
     }
 
-    /// The first second of `decide_by`, a calendar date.
     pub fn due(&self) -> Option<i64> {
-        let at = secs(&self.decide_by).filter(|_| self.decide_by.len() == 10)?;
-        (iso(at)[..10] == self.decide_by).then_some(at)
+        day(&self.decide_by)
     }
 }
 
@@ -448,6 +507,10 @@ impl Plan {
 
     pub fn is_batch(&self) -> bool {
         self.kind.as_deref() == Some("batch")
+    }
+
+    pub fn is_experiment(&self) -> bool {
+        self.kind.as_deref() == Some("experiment")
     }
 
     /// The plan without the tasks a batch ejected, and without the requirements only they cite.
@@ -988,7 +1051,8 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
                 "{why}: add an `exposure` block whose `cohort` names who gets it first"
             ));
         }
-        if p.keep.is_none() {
+        // An experiment's funnel decides what stays.
+        if p.keep.is_none() && !p.is_experiment() {
             e.push(format!(
                 "{why}: add a `keep` block, the rule that decides whether the change stays"
             ));
@@ -1554,12 +1618,16 @@ pub fn render_md(p: &Plan, title: &str, answers: &BTreeMap<String, Answer>) -> S
                 .into(),
         ]);
     }
+    l.extend(crate::experiment::md(p));
     l.extend(["".into(), "## Tasks".into(), "".into()]);
     for t in &p.tasks {
         l.extend([format!("### {} {}", t.id, t.title), String::new()]);
         l.push(format!("- Requirements: {}", t.req.join(", ")));
         if let Some(item) = &t.item {
             l.push(format!("- Item: {item}"));
+        }
+        if let Some(variant) = &t.variant {
+            l.push(format!("- Variant: {variant}"));
         }
         if t.by_human() {
             l.push(

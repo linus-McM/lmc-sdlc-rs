@@ -11475,3 +11475,456 @@ fn a_batch_parks_an_item_at_the_return_cap_and_ships_without_it() {
     assert_eq!(report["ejected"], "lmc/add-greeting/ejected.md", "{v}");
     assert_eq!(report["tasks"].as_array().unwrap().len(), 3, "{v}");
 }
+
+// ---------------------------------------------------------------- spec 04, increment 8
+
+/// A project on rung 100 with Worktrunk: what `--kind experiment` needs.
+fn rung_100() -> Repo {
+    let r = Repo::with_worktree();
+    let mut led = finished("f0");
+    led.push(row(
+        "11:00:00",
+        "f0",
+        "keep",
+        "pass",
+        json!({"on_time": true}),
+    ));
+    write_ledger(&r, &led);
+    for key in ["ci", "preview", "flags", "criteria", "cohorts", "weekly"] {
+        ladder_set(&r, key, "yes");
+    }
+    ladder_set(&r, "guard.contract", "test -f README.md");
+    assert_eq!(r.lmc(&["ladder", "--json"])["rung"], 100);
+    r
+}
+
+/// The default spec begun as an experiment.
+fn experiment() -> Repo {
+    let r = rung_100();
+    let v = r.lmc(&["init", "spec.md", "--kind", "experiment"]);
+    assert_eq!(v["ok"], true, "{v}");
+    r
+}
+
+/// An experiment plan: variant k is built by task `T<k>` in `greet.sh` of its own worktree.
+fn experiment_plan(variants: &[&str], funnel: Value) -> Value {
+    let tasks: Vec<Value> = variants
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            json!({"id": format!("T{}", i + 1), "title": format!("greet {v}"), "req": ["R1"], "variant": v,
+                   "files": ["greet.sh"], "check": "test -f greet.sh"})
+        })
+        .collect();
+    let variants: Vec<Value> = variants
+        .iter()
+        .map(|v| json!({"id": v, "hypothesis": format!("{v} greets best")}))
+        .collect();
+    json!({"kind": "experiment", "requirements": [{"id": "R1", "text": "greet prints hello"}],
+           "variants": variants, "tasks": tasks, "checks": ["test -f README.md", "sh greet.sh"], "funnel": funnel})
+}
+
+/// One stage that is due: a `pass` criterion, and a number that ranks, read by `read` if given.
+fn funnel(users: bool, read: Option<&str>) -> Value {
+    let mut number =
+        json!({"id": "C2", "text": "signups", "type": "number", "threshold": ">= 0.30"});
+    if let Some(cmd) = read {
+        number["read"] = json!(cmd);
+    }
+    json!([{"stage": "cohort", "due": "2020-01-01", "advance": 1, "users": users, "rank_by": "C2",
+            "criteria": [{"id": "C1", "text": "feels right", "type": "pass"}, number]}])
+}
+
+fn variant_tree(r: &Repo, variant: &str) -> PathBuf {
+    r._tmp.0.join(format!("repo.exp-add-greeting-{variant}"))
+}
+
+/// The plan is approved and each of `variants` is built, checked and reviewed in its worktree, where
+/// `score` holds its reading: `lmc verify` is next.
+fn variants_built(r: &Repo, over: Value, variants: &[(&str, &str)]) {
+    r.plan(over);
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), vec!["agent"; variants.len()], "{v}");
+    for (i, (id, score)) in variants.iter().enumerate() {
+        let tree = variant_tree(r, id);
+        fs::write(tree.join("greet.sh"), "echo hello\n").unwrap();
+        fs::write(tree.join("score"), score).unwrap();
+        let task = format!("T{}", i + 1);
+        assert_eq!(r.lmc(&["task", "check", &task])["ok"], true, "{task}");
+    }
+    r.lmc(&["next"]);
+    for i in 1..=variants.len() {
+        r.review(&format!("T{i}"), "PASS", &[]);
+    }
+    assert_eq!(kinds(&r.lmc(&["next"])), ["run"]);
+}
+
+/// AT-EX1, AT-EX6, EX-2, EX-3, EX-7, EX-9: an experiment plan whose variants or funnel break a rule
+/// is rejected, and the planner is told each rule that broke.
+#[test]
+fn an_experiment_plan_with_a_broken_funnel_is_rejected() {
+    let r = experiment();
+    assert!(prompt(&r.lmc(&["next"])).contains("\nKind: experiment. "));
+    let mut plan = experiment_plan(
+        &["V1", "V2", "V3"],
+        json!([
+            {"stage": "dogfood", "due": "2020-02-01", "advance": 2, "users": true,
+             "criteria": [{"id": "C1", "text": "feels right", "type": "pass"}]},
+            {"stage": "cohort", "due": "2020-01-01", "advance": 3,
+             "criteria": [{"id": "C2", "text": "signups", "type": "number"}]}
+        ]),
+    );
+    plan["tasks"].as_array_mut().unwrap().pop();
+    r.plan(plan);
+    let p = prompt(&r.lmc(&["next"]));
+    for part in [
+        "variant V3 has no task for requirement R1",
+        "funnel stage 1 can leave 3 variants and lets 2 go on: it needs a `rank_by` number criterion",
+        "funnel stage 1 has `users: true`: the plan needs an `exposure` block",
+        "funnel stage 2: `due` must be later than the stage before it",
+        "funnel stage 2: `advance` is at least 1 and never grows from one stage to the next",
+        "funnel stage 2: number criterion C2 needs a `threshold`",
+        "the last funnel stage lets at most 1 variant go on (`advance`)",
+    ] {
+        assert!(p.contains(part), "{part}\n{p}");
+    }
+}
+
+/// AT-EX2, EX-8: the funnel is part of the approved plan, so a threshold edited after approval is
+/// a tamper and the build stops.
+#[test]
+fn a_funnel_threshold_edited_after_approval_is_a_tamper() {
+    let r = experiment();
+    r.plan(experiment_plan(&["V1", "V2"], funnel(false, None)));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    let p = r.root.join("lmc/add-greeting/plan.json");
+    let approved = fs::read_to_string(&p).unwrap();
+    fs::write(&p, approved.replace(">= 0.30", ">= 0.10")).unwrap();
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains("changed: funnel"), "{v}");
+    assert_eq!(kinds(&v), ["ask"], "{v}");
+    assert_eq!(rows(&ledger(&r), "tamper")[0]["result"], "fail");
+}
+
+/// AT-EX3, EX-5, EX-10..14: each variant is built in a worktree of its own; code reads, cuts and
+/// ranks; the winner gets a spec, and learning.md holds every result.
+#[test]
+fn an_experiment_cuts_by_criterion_and_rank_and_names_the_winner() {
+    let r = experiment();
+    r.plan(experiment_plan(
+        &["V1", "V2", "V3"],
+        funnel(false, Some("cat score")),
+    ));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    let v = r.lmc(&["next"]);
+    let v1 = variant_tree(&r, "V1").display().to_string();
+    assert!(
+        prompt(&v).contains(&format!("\nThe code is in the git worktree `{v1}`")),
+        "{v}"
+    );
+    assert_eq!(r.lmc(&["task", "show", "T1"])["worktree"], v1);
+    assert_eq!(
+        git(&r, &["-C", &v1, "rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "exp/add-greeting-V1"
+    );
+    // Code is edited in a variant's worktree, never in the feature's.
+    let write = |path: String| {
+        r.hook(
+            "pre-tool",
+            json!({"tool_name": "Write", "tool_input": {"file_path": path}}),
+        )
+    };
+    assert_eq!(write(format!("{v1}/greet.sh")), json!({}));
+    let h = write(r.in_tree("greet.sh"));
+    assert!(
+        deny_reason(&h)
+            .contains("each variant of this experiment is built in its own git worktree"),
+        "{h}"
+    );
+    for (i, (id, score)) in [("V1", "0.5"), ("V2", "0.4"), ("V3", "0.9")]
+        .iter()
+        .enumerate()
+    {
+        let tree = variant_tree(&r, id);
+        fs::write(tree.join("greet.sh"), "echo hello\n").unwrap();
+        fs::write(tree.join("score"), score).unwrap();
+        assert_eq!(
+            r.lmc(&["task", "check", &format!("T{}", i + 1)])["ok"],
+            true
+        );
+    }
+    assert_eq!(kinds(&r.lmc(&["next"])), ["agent", "agent", "agent"]);
+    for t in ["T1", "T2", "T3"] {
+        r.review(t, "PASS", &[]);
+    }
+    r.lmc(&["next"]);
+    let v = r.lmc(&["verify"]);
+    assert_eq!(v["passed"], "3 variants verified, 0 cut", "{v}");
+
+    // The funnel: a human's verdict on C1, and C2 read by its command in the variant's worktree.
+    for (variant, verdict) in [("V1", "Pass"), ("V2", "Fail"), ("V3", "Pass")] {
+        let v = r.lmc(&["next"]);
+        assert_eq!(kinds(&v), ["ask"], "{v}");
+        let q = question(&v);
+        assert!(
+            q.contains(&format!(
+                "stage cohort, variant {variant} ({variant} greets best): does it meet C1? feels right [lmc verdict-"
+            )),
+            "{q}"
+        );
+        r.answer(&v, verdict);
+    }
+    let v = r.lmc(&["next"]);
+    let led = ledger(&r);
+    let of = |gate: &str| -> Vec<(String, String)> {
+        rows(&led, gate)
+            .iter()
+            .map(|row| {
+                (
+                    row["variant"].as_str().unwrap().to_string(),
+                    row["criterion"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        of("cut"),
+        [("V2".into(), "C1".into()), ("V1".into(), "C2".into())]
+    );
+    assert_eq!(of("advance"), [("V3".into(), "C2".into())]);
+    assert_eq!(rows(&led, "reading").len(), 6, "{led:?}");
+    assert!(
+        rows(&led, "reading")
+            .iter()
+            .any(|row| row["variant"] == "V3" && row["criterion"] == "C2" && row["value"] == 0.9),
+        "{led:?}"
+    );
+
+    // EX-12: one line of why for each cut, stored as typed.
+    assert!(
+        question(&v).contains("variant V2 is cut. Why, in one line?"),
+        "{v}"
+    );
+    r.answer(&v, "nobody found the button");
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains("variant V1 is cut."), "{v}");
+    r.answer(&v, "No line");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["done"], "{v}");
+    let learning = work_file(&r, "learning.md");
+    for line in [
+        " V2 (V2 greets best) cut at cohort: C1 is fail. Readings: C1 fail, C2 0.4.\n",
+        " V1 (V1 greets best) cut at cohort: ranked below by C2: 0.5. Readings: C1 pass, C2 0.5.\n",
+        " V3 (V3 greets best) goes on from cohort by C2. Readings: C1 pass, C2 0.9.\n",
+        " V2 cut, why: nobody found the button\n",
+    ] {
+        assert!(learning.contains(line), "{line}\n{learning}");
+    }
+    assert!(!learning.contains("V1 cut, why"), "{learning}");
+    let spec = work_file(&r, "winner-spec.md");
+    assert!(
+        spec.starts_with(work_file(&r, "spec.md").trim_end()),
+        "{spec}"
+    );
+    assert!(
+        spec.contains("\n## Winner\n\n**V3** V3 greets best\n\n## Learning log\n"),
+        "{spec}"
+    );
+    assert!(
+        spec.contains("V2 cut, why: nobody found the button"),
+        "{spec}"
+    );
+    let x = &action(&v, "done")["report"]["experiment"];
+    assert_eq!(x["winner"], "V3", "{v}");
+    assert_eq!(
+        x["message"],
+        "V3 won. Plan it as a feature with `/lmc-sdlc:plan lmc/add-greeting/winner-spec.md`; lmc starts no plan."
+    );
+    assert_eq!(x["worktrees"].as_array().unwrap().len(), 3, "{v}");
+    assert_eq!(x["learning"], "lmc/add-greeting/learning.md");
+    assert_eq!(rows(&ledger(&r), "done")[0]["result"], "pass");
+    assert!(listed_folders(&r).is_null());
+    let h = write(r.path("lmc/add-greeting/winner-spec.md"));
+    assert_eq!(deny_of(&h), "deny", "{h}");
+}
+
+/// AT-EX4, EX-9, EX-10: the tier's sign-off comes before a stage that users see; a number with no
+/// `read` command is the human's to type; a tie at the boundary is a question that names both.
+#[test]
+fn a_tie_on_the_ranking_criterion_is_a_question_that_names_both_variants() {
+    let r = experiment();
+    let mut plan = experiment_plan(&["V1", "V2"], funnel(true, None));
+    plan["tier"] = json!(1);
+    plan["exposure"] = exposure("sh greet.sh off");
+    variants_built(&r, plan, &[("V1", ""), ("V2", "")]);
+    let v = r.lmc(&["verify"]);
+    assert_eq!(v["passed"], "2 variants verified, 0 cut", "{v}");
+
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    assert!(
+        q.contains(" Experiment: 2 variants (V1, V2) go to stage cohort, where people outside the team see them."),
+        "{q}"
+    );
+    r.answer(&v, "Dana O'Neill");
+    for variant in ["V1", "V2"] {
+        let v = r.lmc(&["next"]);
+        assert!(question(&v).contains(&format!("variant {variant} ")), "{v}");
+        r.answer(&v, "Pass");
+        let v = r.lmc(&["next"]);
+        let q = question(&v);
+        assert!(
+            q.contains("C2 is signups, and the threshold is >= 0.30. Type the reading as a number. [lmc measure-"),
+            "{q}"
+        );
+        r.answer(&v, "0.5");
+    }
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    assert!(
+        q.contains(
+            "stage cohort: V1 and V2 tie on C2 at 0.5 for 1 place. Which one goes on? [lmc tie-"
+        ),
+        "{q}"
+    );
+    assert!(rows(&ledger(&r), "cut").is_empty());
+    r.answer(&v, "V2");
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains("variant V1 is cut."), "{v}");
+    let led = ledger(&r);
+    assert_eq!(
+        rows(&led, "cut")[0]["detail"],
+        "V1 is cut at cohort: lost the tie on C2"
+    );
+    assert_eq!(rows(&led, "advance")[0]["variant"], "V2");
+    r.answer(&v, "No line");
+    let v = r.lmc(&["next"]);
+    assert_eq!(
+        action(&v, "done")["report"]["experiment"]["winner"],
+        "V2",
+        "{v}"
+    );
+}
+
+/// AT-EX5, EX-6, EX-13: a variant whose task reaches the return cap and a variant whose verify
+/// fails are cut with no question; with every variant cut the experiment ends with no winner.
+#[test]
+fn an_experiment_with_every_variant_cut_ends_with_no_winner() {
+    let r = experiment();
+    r.plan(experiment_plan(&["V1", "V2"], funnel(false, None)));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    r.lmc(&["next"]);
+    fs::write(variant_tree(&r, "V1").join("greet.sh"), "echo hello\n").unwrap();
+    fs::write(variant_tree(&r, "V2").join("greet.sh"), "exit 1\n").unwrap();
+    assert_eq!(r.lmc(&["task", "check", "T2"])["ok"], true);
+    let mut v = json!(null);
+    for round in 0..3 {
+        assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+        r.lmc(&["next"]);
+        fail_review(
+            &r,
+            "T1",
+            json!([{"severity": "important", "problem": "greet.sh greets nobody.", "path": "greet.sh", "line": 1}]),
+        );
+        if round == 0 {
+            r.review("T2", "PASS", &[]);
+        }
+        v = r.lmc(&["next"]);
+    }
+    let led = ledger(&r);
+    let cut = rows(&led, "cut");
+    assert_eq!(cut.len(), 1, "{led:?}");
+    assert_eq!(cut[0]["variant"], "V1");
+    assert_eq!(cut[0]["task"], "T1");
+    assert_eq!(
+        cut[0]["detail"],
+        "V1 is cut at build: task T1 reached the return cap"
+    );
+    assert_eq!(rows(&led, "impossible").len(), 1, "{led:?}");
+    assert_eq!(kinds(&v), ["run"], "{v}");
+
+    let v = r.lmc(&["verify"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["passed"], "0 variants verified, 1 cut", "{v}");
+    assert_eq!(v["cut"], json!(["V2"]), "{v}");
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains("[lmc cause-"), "{v}");
+    r.answer(&v, "Model limit");
+    for variant in ["V1", "V2"] {
+        let v = r.lmc(&["next"]);
+        assert!(
+            question(&v).contains(&format!("variant {variant} is cut.")),
+            "{v}"
+        );
+        r.answer(&v, "No line");
+    }
+    let v = r.lmc(&["next"]);
+    let x = &action(&v, "done")["report"]["experiment"];
+    assert_eq!(x["winner"], Value::Null, "{v}");
+    assert_eq!(x["message"], "No winner: every variant was cut.");
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "done")[0]["result"], "pass");
+    assert!(rows(&led, "advance").is_empty());
+    let learning = work_file(&r, "learning.md");
+    assert!(
+        learning.contains(" V1 (V1 greets best) cut at build: task T1 reached the return cap.\n"),
+        "{learning}"
+    );
+    assert!(
+        learning.contains(" V2 (V2 greets best) cut at verify: check F2 failed (exit 1)"),
+        "{learning}"
+    );
+    assert!(!r.root.join("lmc/add-greeting/winner-spec.md").exists());
+}
+
+/// EX-15: at rung 100 a testable plan question offers `Build each and compare`, and choosing it
+/// turns the plan into an experiment with one variant per option.
+#[test]
+fn a_testable_question_offers_to_build_each_option_and_compare() {
+    let r = rung_100();
+    r.lmc(&["init", "spec.md"]);
+    assert!(prompt(&r.lmc(&["next"])).contains("may carry \"testable\": true"));
+    r.plan(json!({"checks": ["test -f README.md"],
+                  "questions": [{"id": "Q1", "text": "Which greeting?", "options": ["hello", "hi"],
+                                 "testable": true}]}));
+    let v = r.to_ready();
+    let labels: Vec<&str> = action(&v, "ask")["questions"][0]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, ["hello", "hi", "Build each and compare"], "{v}");
+    r.answer_all(&v, |_| "Build each and compare".to_string());
+    let p = prompt(&r.to_ready());
+    assert!(p.contains("\nKind: experiment. "), "{p}");
+    assert!(
+        p.contains(
+            "Build each option of Q1 and compare: make the plan an experiment with one variant per option \
+             (hello; hi), and add the funnel."
+        ),
+        "{p}"
+    );
+
+    // Below rung 100 the question is asked as it is.
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(
+        json!({"questions": [{"id": "Q1", "text": "Which greeting?", "options": ["hello", "hi"],
+                                 "testable": true}]}),
+    );
+    let v = r.to_ready();
+    assert_eq!(
+        action(&v, "ask")["questions"][0]["options"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "{v}"
+    );
+}

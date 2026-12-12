@@ -8,6 +8,7 @@ mod batch;
 mod ctx;
 mod decide;
 mod diagram;
+mod experiment;
 mod flow;
 mod hooks;
 mod impossible;
@@ -101,7 +102,7 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
     (
         "decide",
         keep::cmd_decide,
-        "decide <slug>                 ask the keep decision of a watched feature before its date",
+        "decide <slug>                 decide a watched feature or a funnel stage before its date",
     ),
     (
         "impossible",

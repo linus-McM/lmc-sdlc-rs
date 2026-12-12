@@ -92,7 +92,10 @@ fn bind(ctx: Ctx, ev: &Value) -> (Ctx, Option<String>) {
             .find(|f| planned.is_some_and(|s| s == f.1.slug.as_str()));
         let housed = feats
             .iter()
-            .filter(|f| abs.starts_with(f.0.tree.canonicalize().unwrap_or(f.0.tree.clone())))
+            .filter(|f| {
+                abs.starts_with(f.0.tree.canonicalize().unwrap_or(f.0.tree.clone()))
+                    || crate::experiment::houses(&f.1, &abs)
+            })
             .max_by_key(|f| f.0.tree.as_os_str().len());
         planned.or(housed).map(|f| f.1.slug.clone())
     };
@@ -489,6 +492,9 @@ fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<Str
             .map(|why| (why, None));
     }
     let (r, in_tree) = found?;
+    if let Some(why) = crate::experiment::misplaced(ctx, st, &r) {
+        return Some((why, None));
+    }
     let work = format!("{WORK}/{}/", st.slug);
     let before_approval = PRE_APPROVAL.contains(&st.phase.as_str());
     let no_code_yet = || {
@@ -530,6 +536,7 @@ fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<Str
         crate::keep::LEARNING,
         crate::batch::RELEASE,
         crate::batch::EJECTED,
+        crate::experiment::WINNER,
     ];
     if let Some(name) = own.iter().find(|f| r == format!("{work}{f}")) {
         return Some((format!("{name} is lmc's record: only lmc writes it"), None));
@@ -1425,6 +1432,7 @@ pub fn run(name: &str) -> i32 {
     if let Some(why) = foreign.filter(|_| name == "pre-tool") {
         return deny(&why);
     }
+    let ctx = crate::experiment::rebind(ctx, &ev);
     if !ctx.has_state() && name != "session-start" {
         // No feature, and the ladder is still lmc's: `lmc ladder set` changes it, no tool does.
         let ti = &ev["tool_input"];
