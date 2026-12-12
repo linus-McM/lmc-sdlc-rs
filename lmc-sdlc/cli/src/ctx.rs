@@ -304,6 +304,18 @@ pub struct State {
     /// the return cap: each is kept when the new plan drops or changes its task.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capped: Vec<crate::impossible::Entry>,
+    /// What the human chose with `lmc init --kind`, when it is not a plain feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// What a question of the desk is about: the spec of an `lmc init`, or a change of the ladder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memo: Option<String>,
+    /// The `integration` row the human answered `Continue` to: the build goes on past it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrated: Option<u64>,
+    /// More than one feature is active: the commands lmc names carry `--feature <slug>`.
+    #[serde(skip)]
+    pub named: bool,
     /// This `lmc next` is the first since the human wrote, in the turn their message began.
     #[serde(skip)]
     pub human_now: bool,
@@ -370,6 +382,31 @@ pub struct Ctx {
     pub gate: PathBuf,
     /// Where the feature's code is: the worktree of the feature in the state, or `root`.
     pub tree: PathBuf,
+    /// The state of the feature this call is about: `state.json`, or the file of a stream.
+    file: PathBuf,
+}
+
+/// The state file of the first active feature. A feature that begins while it is active is a
+/// stream, with its state in `streams/<slug>.json`.
+const MAIN: &str = "state.json";
+const STREAMS: &str = "streams";
+/// The state of the questions that are about the repository, not about one feature.
+const DESK: &str = "desk.json";
+pub const LADDER: &str = "ladder.json";
+/// The job of the desk's ledger rows. No feature has this slug.
+pub const DESK_JOB: &str = "desk";
+
+fn load(file: &Path) -> Option<State> {
+    serde_json::from_str(&fs::read_to_string(file).ok()?).ok()
+}
+
+/// Where the code of the feature in `file` is: its worktree, or `root`.
+fn tree_of(file: &Path, root: &Path) -> PathBuf {
+    load(file)
+        .and_then(|st| st.worktree)
+        .map(|w| PathBuf::from(w.dir))
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| root.to_path_buf())
 }
 
 impl Ctx {
@@ -398,14 +435,135 @@ impl Ctx {
     pub fn at(root: PathBuf) -> Ctx {
         let root = root.canonicalize().unwrap_or(root);
         let gate = root.join(GATE);
+        let file = gate.join(MAIN);
         // A feature that is built in a worktree: its code is there, lmc's own files stay here.
-        let tree = fs::read_to_string(gate.join("state.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v["worktree"]["dir"].as_str().map(PathBuf::from))
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(|| root.clone());
-        Ctx { root, gate, tree }
+        Ctx {
+            tree: tree_of(&file, &root),
+            root,
+            gate,
+            file,
+        }
+    }
+
+    /// The same project, for the feature whose state is in `file`.
+    fn bound(&self, file: PathBuf) -> Ctx {
+        Ctx {
+            root: self.root.clone(),
+            gate: self.gate.clone(),
+            tree: tree_of(&file, &self.root),
+            file,
+        }
+    }
+
+    fn main_path(&self) -> PathBuf {
+        self.gate.join(MAIN)
+    }
+
+    /// Where a feature that begins now keeps its state: `state.json` when no feature is active
+    /// there, else a file of its own.
+    pub fn slot(&self, slug: &str) -> Ctx {
+        let free = load(&self.main_path()).map_or(true, |st| st.phase == "done");
+        self.bound(if free {
+            self.main_path()
+        } else {
+            self.gate.join(STREAMS).join(format!("{slug}.json"))
+        })
+    }
+
+    /// The desk and its state: the questions about the repository, not about one feature.
+    pub fn desk(&self) -> (Ctx, State) {
+        let desk = self.bound(self.gate.join(DESK));
+        let st = load(&desk.file).unwrap_or_else(|| State {
+            slug: DESK_JOB.into(),
+            ..State::default()
+        });
+        (desk, st)
+    }
+
+    fn streams(&self) -> Vec<PathBuf> {
+        let mut all: Vec<PathBuf> = fs::read_dir(self.gate.join(STREAMS))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        all.sort();
+        all
+    }
+
+    /// lmc keeps something here: a feature, the desk's question, or the ladder.
+    pub fn in_use(&self) -> bool {
+        [MAIN, DESK, LADDER]
+            .iter()
+            .any(|f| self.gate.join(f).exists())
+    }
+
+    /// One feature at most, and no question of the desk: every hook event is about `state.json`.
+    pub fn single(&self) -> bool {
+        self.streams().is_empty() && !self.gate.join(DESK).exists()
+    }
+
+    /// Every feature with a state here: the one in `state.json` first, then the streams by slug.
+    pub fn features(&self) -> Vec<(Ctx, State)> {
+        let mut files = vec![self.main_path()];
+        files.extend(self.streams());
+        files
+            .into_iter()
+            .filter_map(|f| load(&f).map(|st| (self.bound(f), st)))
+            .collect()
+    }
+
+    pub fn active(&self) -> Vec<(Ctx, State)> {
+        let mut all = self.features();
+        all.retain(|(_, st)| st.phase != "done");
+        all
+    }
+
+    /// The feature a command is about: the one `slug` names, or the only active one. Several
+    /// active features and no name is a refusal that lists them.
+    pub fn resolve(&self, slug: Option<&str>) -> Res<Ctx> {
+        let mut active = self.active();
+        let slugs: Vec<String> = active.iter().map(|(_, st)| st.slug.clone()).collect();
+        match slug {
+            // An active feature first: a finished one may have had the same slug.
+            Some(s) => match active
+                .into_iter()
+                .chain(self.features())
+                .find(|(_, st)| st.slug == s)
+            {
+                Some((c, _)) => Ok(c),
+                None => fail_with(
+                    format!("no feature `{s}` here; active: {}", slugs.join(", ")),
+                    json!({"features": slugs}),
+                ),
+            },
+            None if active.len() > 1 => fail_with(
+                format!(
+                    "{} features are active: {}. Name one at the end of the command: `--feature <slug>`",
+                    active.len(),
+                    slugs.join(", ")
+                ),
+                json!({"features": slugs}),
+            ),
+            None => Ok(active
+                .pop()
+                .map_or_else(|| self.bound(self.main_path()), |f| f.0)),
+        }
+    }
+
+    /// Remove the state file of a stream, as lmc's own write. The feature in `state.json` keeps
+    /// its file: the next one takes it over.
+    pub fn forget(&self) {
+        if self.file == self.main_path() {
+            return;
+        }
+        let _lock = self.lock();
+        let intact = self.hold_seal();
+        let _ = fs::remove_file(&self.file);
+        if intact {
+            self.reseal();
+        }
     }
 
     /// The same project with its code in `tree`: `lmc init` begins a feature whose worktree
@@ -415,11 +573,12 @@ impl Ctx {
             root: self.root.clone(),
             gate: self.gate.clone(),
             tree,
+            file: self.file.clone(),
         }
     }
 
     fn state_path(&self) -> PathBuf {
-        self.gate.join("state.json")
+        self.file.clone()
     }
 
     pub fn ledger_path(&self) -> PathBuf {
@@ -438,20 +597,30 @@ impl Ctx {
             "read .checkpoint/state.json",
             fs::read_to_string(self.state_path()),
         )?;
-        io(
+        let mut st: State = io(
             ".checkpoint/state.json is not valid",
             serde_json::from_str(&text),
-        )
+        )?;
+        st.named = !self.streams().is_empty() && self.active().len() > 1;
+        Ok(st)
     }
 
     pub fn save(&self, st: &State) -> Res<()> {
-        io("create .checkpoint", fs::create_dir_all(&self.gate))?;
+        let body = serde_json::to_string_pretty(st).expect("state serialises") + "\n";
+        self.write_own(&self.file, &body)
+    }
+
+    /// Write the gate-owned `file` as lmc's own write: under the lock, with the seal kept.
+    pub fn write_own(&self, file: &Path, body: &str) -> Res<()> {
+        io(
+            "create .checkpoint",
+            fs::create_dir_all(file.parent().unwrap_or(&self.gate)),
+        )?;
         let _lock = self.lock();
         let intact = self.hold_seal();
-        let tmp = self.gate.join("state.json.tmp");
-        let body = serde_json::to_string_pretty(st).expect("state serialises") + "\n";
+        let tmp = PathBuf::from(format!("{}.tmp", file.display()));
         io("write state", fs::write(&tmp, body))?;
-        io("replace state", fs::rename(&tmp, self.state_path()))?;
+        io("replace state", fs::rename(&tmp, file))?;
         if intact {
             self.reseal();
         }
@@ -460,7 +629,11 @@ impl Ctx {
 
     /// Where a running `lmc verify` says that it runs: `{pid, started, done, total}`.
     fn verify_path(&self) -> PathBuf {
-        self.gate.join("verify.run")
+        if self.file == self.main_path() {
+            self.gate.join("verify.run")
+        } else {
+            self.file.with_extension("run")
+        }
     }
 
     /// The `lmc verify` that runs now, if one does. Claude Code moves a command that outlives its
@@ -526,12 +699,26 @@ impl Ctx {
 
     /// Append one row `{ts, job, gate, result, detail, seq, ...extra}` and return its seq.
     pub fn record(&self, job: &str, gate: &str, result: &str, detail: &str, extra: Value) -> u64 {
+        self.record_with(job, gate, result, detail, |_| extra)
+    }
+
+    /// `record`, with the extra keys made from the rows that are there. The rows are read under
+    /// the lock of the append, so no other row comes between.
+    pub fn record_with(
+        &self,
+        job: &str,
+        gate: &str,
+        result: &str,
+        detail: &str,
+        extra: impl FnOnce(&[Value]) -> Value,
+    ) -> u64 {
         let _ = fs::create_dir_all(&self.gate);
         let _lock = self.lock();
         let intact = self.hold_seal();
-        let seq = self.ledger().len() as u64;
+        let led = self.ledger();
+        let seq = led.len() as u64;
         let mut row = json!({"ts": now(), "job": job, "gate": gate, "result": result, "detail": detail, "seq": seq});
-        if let (Value::Object(r), Value::Object(e)) = (&mut row, extra) {
+        if let (Value::Object(r), Value::Object(e)) = (&mut row, extra(&led)) {
             for (k, v) in e {
                 if !v.is_null() {
                     r.insert(k, v);
@@ -564,10 +751,25 @@ impl Ctx {
 
     fn digest(&self) -> String {
         let mut h = Sha256::new();
-        h.update(fs::read(self.state_path()).unwrap_or_default());
+        h.update(fs::read(self.main_path()).unwrap_or_default());
         h.update([0u8]);
         h.update(fs::read(self.ledger_path()).unwrap_or_default());
+        for p in self.sealed() {
+            h.update([0u8]);
+            h.update(self.rel(&p).as_bytes());
+            h.update([0u8]);
+            h.update(fs::read(&p).unwrap_or_default());
+        }
         hex(&h.finalize())
+    }
+
+    /// The files the seal covers besides `state.json` and the ledger, where they exist: the
+    /// streams, the desk and the ladder.
+    fn sealed(&self) -> Vec<PathBuf> {
+        let mut all = self.streams();
+        all.extend([DESK, LADDER].map(|f| self.gate.join(f)));
+        all.retain(|p| p.exists());
+        all
     }
 
     /// Record the current state and ledger as lmc's own writes. The seal holds the digest of
@@ -580,7 +782,7 @@ impl Ctx {
         }
         let mut seal = vec![
             self.digest(),
-            sha_file(&self.state_path()).unwrap_or_default(),
+            sha_file(&self.main_path()).unwrap_or_default(),
         ];
         let ledger = fs::read_to_string(self.ledger_path()).unwrap_or_default();
         seal.extend(ledger.lines().map(sha_str));
@@ -613,7 +815,7 @@ impl Ctx {
     }
 
     fn seal_problem(&self) -> Option<String> {
-        if !self.has_state() {
+        if !self.main_path().exists() && self.sealed().is_empty() {
             return None;
         }
         let seal = match fs::read_to_string(self.seal_path()) {
@@ -642,7 +844,7 @@ impl Ctx {
     /// rows added at the end or rows removed.
     fn seal_diff(&self, state: &str, rows: Vec<&str>) -> String {
         let mut what = vec![];
-        if sha_file(&self.state_path()).as_deref() != Some(state) {
+        if sha_file(&self.main_path()).as_deref() != Some(state) {
             what.push("state.json was edited".to_string());
         }
         let ledger = fs::read_to_string(self.ledger_path()).unwrap_or_default();

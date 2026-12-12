@@ -9,10 +9,6 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
-/// How many finished features the signals are read over.
-const WINDOW: usize = 20;
-/// The rung every project starts on: one feature at a time.
-const RUNG: u64 = 2;
 const DAY: i64 = 86_400;
 
 static REVERTS: LazyLock<Regex> =
@@ -42,6 +38,51 @@ struct Feature {
     kill_verdict: bool,
     killed: bool,
     killed_on_time: bool,
+    /// Built in a worktree of its own.
+    worktree: bool,
+    /// Its last baseline passed.
+    baseline: bool,
+    /// Its pre-merge gate ran.
+    gated: bool,
+    kept_on_time: bool,
+    /// What the human said would have caught its revert.
+    check: Option<String>,
+}
+
+/// The last finished feature, as the prerequisites of rung 5 read it.
+pub struct Last {
+    pub worktree: bool,
+    pub baseline: bool,
+    pub gated: bool,
+}
+
+/// What the ladder reads from the ledger, over the window.
+pub struct Facts {
+    /// The revert rate, with the finished features as its sample.
+    pub revert: Value,
+    /// The spread of the decision latency.
+    pub latency: Value,
+    pub last: Option<Last>,
+    pub kept_on_time: bool,
+    /// What would have caught each revert, as the human said it.
+    pub checks: Vec<String>,
+}
+
+pub fn facts(led: &[Value], size: usize) -> Facts {
+    let feats = features(led);
+    let win = window(&feats, size);
+    let waits = latencies(led, win.first().map_or(0, |&i| feats[i].first));
+    Facts {
+        revert: revert_rate(&feats, &win),
+        latency: spread(waits.into_iter().map(|w| w.1).collect()),
+        last: win.last().map(|&i| Last {
+            worktree: feats[i].worktree,
+            baseline: feats[i].baseline,
+            gated: feats[i].gated,
+        }),
+        kept_on_time: feats.iter().any(|f| f.kept_on_time),
+        checks: win.iter().filter_map(|&i| feats[i].check.clone()).collect(),
+    }
 }
 
 fn features(led: &[Value]) -> Vec<Feature> {
@@ -55,6 +96,7 @@ fn features(led: &[Value]) -> Vec<Feature> {
             all.push(Feature {
                 job: job.into(),
                 first: i,
+                worktree: r["worktree"] == true,
                 ..Default::default()
             });
             continue;
@@ -86,14 +128,25 @@ fn features(led: &[Value]) -> Vec<Feature> {
                 })
                 .filter(|c| !(c.files.is_empty() || c.head.is_empty() || c.base.is_empty()))
             }
-            "verify" => f.verified = ts.filter(|_| pass),
+            "verify" => {
+                f.verified = ts.filter(|_| pass);
+                f.gated |= r["id"] == "GATE";
+            }
+            "wt-gate" => f.gated = pass,
+            "baseline" => f.baseline = pass,
             "replan" => f.verified = None,
             "done" if pass => f.done = ts,
             "abandon" => f.abandoned = true,
-            "revert" => f.reverted = true,
+            "revert" => {
+                f.reverted = true;
+                f.check = r["check"].as_str().map(String::from);
+            }
             "watch" => f.overdue = r["decide_by"].as_str().and_then(secs).map(|d| d + DAY),
             "keep" if !pass => f.kill_verdict = true,
-            "keep" | "override" => f.overdue = None,
+            "keep" | "override" => {
+                f.overdue = None;
+                f.kept_on_time |= gate == "keep" && r["on_time"] == true;
+            }
             "kill" if pass => {
                 f.killed = true;
                 f.killed_on_time = r["on_time"] == true;
@@ -105,12 +158,12 @@ fn features(led: &[Value]) -> Vec<Feature> {
     all
 }
 
-/// The last `WINDOW` finished features, oldest first, as indexes into `feats`.
-fn window(feats: &[Feature]) -> Vec<usize> {
+/// The last `size` finished features, oldest first, as indexes into `feats`.
+fn window(feats: &[Feature], size: usize) -> Vec<usize> {
     let finished: Vec<usize> = (0..feats.len())
         .filter(|&i| feats[i].done.is_some())
         .collect();
-    finished[finished.len().saturating_sub(WINDOW)..].to_vec()
+    finished[finished.len().saturating_sub(size)..].to_vec()
 }
 
 /// Looks on the base branch for the work of every finished feature of the window. A feature whose
@@ -236,7 +289,7 @@ fn rate_text(v: &Value) -> String {
 }
 
 /// A duration in its largest whole unit.
-fn span(s: i64) -> String {
+pub(crate) fn span(s: i64) -> String {
     match s {
         ..60 => format!("{s}s"),
         60..3600 => format!("{}m", s / 60),
@@ -259,6 +312,38 @@ fn stock_text(v: &Value) -> String {
     }
 }
 
+/// The classes of the inventory, in the order `inventory` numbers them.
+const STOCKS: [&str; 3] = [
+    "verified, not signed",
+    "done, not on base",
+    "watching, past decide_by",
+];
+
+/// The inventory: each feature that waits on the human, with its class and since when.
+fn inventory(feats: &[Feature], unlanded: &[usize], now: i64) -> Vec<(usize, String, i64)> {
+    let open = feats.iter().filter(|f| f.done.is_none() && !f.abandoned);
+    let unsigned = open.filter_map(|f| Some((0, f.job.clone(), f.verified?)));
+    let unlanded = unlanded
+        .iter()
+        .filter_map(|&i| Some((1, feats[i].job.clone(), feats[i].done?)));
+    let overdue = feats
+        .iter()
+        .filter_map(|f| Some((2, f.job.clone(), f.overdue.filter(|&d| d <= now)?)));
+    unsigned.chain(unlanded).chain(overdue).collect()
+}
+
+/// The inventory as lines for the human, one for each waiting feature (SG-7).
+pub fn inventory_lines(ctx: &Ctx, size: usize) -> Vec<String> {
+    let mut feats = features(&ctx.ledger());
+    let win = window(&feats, size);
+    let unlanded = detect(ctx, &mut feats, &win);
+    let now = epoch();
+    inventory(&feats, &unlanded, now)
+        .iter()
+        .map(|(class, job, since)| format!("{job}: {} for {}", STOCKS[*class], span(now - since)))
+        .collect()
+}
+
 fn revert_rate(feats: &[Feature], win: &[usize]) -> Value {
     share(
         win.iter().filter(|&&i| feats[i].reverted).count(),
@@ -270,9 +355,10 @@ pub fn cmd_signals(ctx: &Ctx, args: &[String]) -> Res<Value> {
     if args.iter().any(|a| a != "--json") {
         return fail("usage: lmc signals [--json]");
     }
+    let size = crate::ladder::Ladder::load(ctx).limit("signals.window") as usize;
     let led = ctx.ledger();
     let mut feats = features(&led);
-    let win = window(&feats);
+    let win = window(&feats, size);
     let unlanded = detect(ctx, &mut feats, &win);
     let now = epoch();
 
@@ -296,22 +382,13 @@ pub fn cmd_signals(ctx: &Ctx, args: &[String]) -> Res<Value> {
             .count(),
         verdicts.len(),
     );
-    let unsigned = stock(
-        feats
-            .iter()
-            .filter(|f| f.done.is_none() && !f.abandoned)
-            .filter_map(|f| f.verified),
-        now,
-    );
-    let unlanded = stock(unlanded.iter().filter_map(|&i| feats[i].done), now);
-    let overdue = stock(
-        feats.iter().filter_map(|f| f.overdue).filter(|&d| d <= now),
-        now,
-    );
+    let waiting = inventory(&feats, &unlanded, now);
+    let of = |class: usize| stock(waiting.iter().filter(|w| w.0 == class).map(|w| w.2), now);
+    let (unsigned, unlanded, overdue) = (of(0), of(1), of(2));
 
     let mut lines = vec![
         format!(
-            "Signals over the last {} (window {WINDOW})",
+            "Signals over the last {} (window {size})",
             n(win.len(), "finished feature")
         ),
         format!(
@@ -333,13 +410,16 @@ pub fn cmd_signals(ctx: &Ctx, args: &[String]) -> Res<Value> {
             kill["sample"]
         ),
         "Inventory".into(),
-        format!("  verified, not signed     {}", stock_text(&unsigned)),
-        format!("  done, not on base        {}", stock_text(&unlanded)),
-        format!("  watching, past decide_by {}", stock_text(&overdue)),
     ]);
+    lines.extend(
+        [&unsigned, &unlanded, &overdue]
+            .iter()
+            .zip(STOCKS)
+            .map(|(v, what)| format!("  {what:<25}{}", stock_text(v))),
+    );
     latency["kinds"] = json!(kinds);
     Ok(
-        json!({"ok": true, "window": WINDOW, "features": win.len(), "revert": revert,
+        json!({"ok": true, "window": size, "features": win.len(), "revert": revert,
               "latency": latency, "kill": kill,
               "inventory": {"unsigned": unsigned, "unlanded": unlanded, "overdue": overdue},
               "message": lines.join("\n")}),
@@ -348,17 +428,20 @@ pub fn cmd_signals(ctx: &Ctx, args: &[String]) -> Res<Value> {
 
 /// The last line of `lmc status`: the rung, the revert rate and the decisions the human owes.
 pub fn status(ctx: &Ctx, owed: usize, v: &mut Value) {
-    let feats = features(&ctx.ledger());
-    let win = window(&feats);
-    let revert = revert_rate(&feats, &win);
+    let s = crate::ladder::standing(ctx);
+    let revert = s.facts.revert;
     v["message"] = json!(format!(
-        "{}\nRung {RUNG}. Revert rate {} ({}). {} owed.",
+        "{}\nRung {}. Revert rate {} ({}). {} owed.",
         v["message"].as_str().unwrap_or(""),
+        s.rung,
         rate_text(&revert),
-        n(win.len(), "finished feature"),
+        n(
+            revert["sample"].as_u64().unwrap_or(0) as usize,
+            "finished feature"
+        ),
         n(owed, "decision")
     ));
-    v["rung"] = json!(RUNG);
+    v["rung"] = json!(s.rung);
     v["revert"] = revert;
     v["owed"] = json!(owed);
 }

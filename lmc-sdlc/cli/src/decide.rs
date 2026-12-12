@@ -33,16 +33,21 @@ pub fn ask(
     let id = match st.reask.take().or(st.pending.take()) {
         Some(open) if open.kind == kind => open.id,
         _ => {
-            st.decision_seq += 1;
-            let id = format!("{kind}-{}", st.decision_seq);
-            // The decision's clock starts at this row. Asking it again writes none.
-            ctx.record(
-                &st.slug,
-                "asked",
-                "pass",
-                header,
-                json!({"decision": id, "kind": kind}),
-            );
+            // The number is the next one of the repository, taken under the lock of the row: two
+            // features that ask at the same time never share an id. The decision's clock starts
+            // at this row. Asking it again writes none.
+            let (job, mut id) = (st.slug.clone(), String::new());
+            ctx.record_with(&job, "asked", "pass", header, |led| {
+                let last = led
+                    .iter()
+                    .filter(|r| r["gate"] == "asked")
+                    .filter_map(|r| r["decision"].as_str()?.rsplit('-').next()?.parse().ok())
+                    .max()
+                    .unwrap_or(0);
+                st.decision_seq = st.decision_seq.max(last) + 1;
+                id = format!("{kind}-{}", st.decision_seq);
+                json!({"decision": id, "kind": kind})
+            });
             id
         }
     };

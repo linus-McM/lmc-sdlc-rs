@@ -4721,22 +4721,21 @@ fn a_second_feature_waits_for_its_own_approval_and_sign_off() {
     second_feature_waits_for_its_own_answers(&r, "approve-3", "signoff-4");
 }
 
-/// I8-01: where the ids do repeat (the state file of the earlier feature is gone, so the count
-/// starts again), the answers of the earlier feature are still not taken: a decision reads only
-/// the ledger rows of its own feature.
+/// I8-01, PS-10: the ids are counted from the ledger, so they do not repeat when the state file of
+/// the earlier feature is gone, and no answer of an earlier feature is taken.
 #[test]
-fn an_earlier_answer_with_the_same_decision_id_is_never_taken() {
+fn decision_ids_go_on_when_the_state_of_the_earlier_feature_is_gone() {
     let r = Repo::new();
     first_feature_done(&r);
     fs::remove_file(r.root.join(".checkpoint/state.json")).unwrap();
-    second_feature_waits_for_its_own_answers(&r, "approve-1", "signoff-2");
+    second_feature_waits_for_its_own_answers(&r, "approve-3", "signoff-4");
 
-    // The same spec planned a second time has the slug and the ids of the first time.
+    // The same spec planned a second time has the slug of the first time, and an id of its own.
     fs::remove_file(r.root.join(".checkpoint/state.json")).unwrap();
     r.lmc(&["init", "spec.md"]);
     plan_at(&r, SLUG, "greet.sh");
     let v = r.to_ready();
-    assert!(question(&v).contains("[lmc approve-1]"), "{v}");
+    assert!(question(&v).contains("[lmc approve-5]"), "{v}");
     let again = r.lmc(&["next", "--stage", "plan"]);
     assert_eq!(kinds(&again), ["ask"], "{again}");
     assert_eq!(r.lmc(&["status"])["phase"], "ready");
@@ -4748,7 +4747,7 @@ fn an_earlier_answer_with_the_same_decision_id_is_never_taken() {
     let led = ledger(&r);
     let cut = rows(&led, "interrupt");
     assert_eq!(cut.len(), 1, "{cut:?}");
-    assert_eq!(cut[0]["open"], "approve-1", "{cut:?}");
+    assert_eq!(cut[0]["open"], "approve-5", "{cut:?}");
 }
 
 /// I8-05: the report, the status and the sign-off brief of the second feature count its own
@@ -4955,20 +4954,29 @@ fn the_refusal_of_a_second_spec_says_what_the_human_can_do() {
     r.lmc(&["init", "spec.md"]);
     r.write("other.md", "# Other\n");
     let v = r.lmc(&["init", "other.md"]);
+    // AT-PS1, SG-13: it says what the active feature waits on, and what a second stream needs.
     assert_eq!(
         v["reason"],
         "Add greeting is still being planned, and one feature is active at a time. Finish it with /lmc-sdlc:plan, \
-         or tell Claude to abandon it.",
+         or tell Claude to abandon it. Add greeting waits on its session (/lmc-sdlc:plan). More than one feature \
+         at once needs rung 5, and the project is on rung 2. Missing: the last finished feature was built in a \
+         worktree of its own (finish a feature that `lmc init` put in a worktree); the last finished feature had \
+         a passing baseline (finish a feature whose plan has a `baseline` that passes); its pre-merge gate ran \
+         (give the worktrees a pre-merge gate, and finish a feature with it); the human attests: CI runs on every \
+         agent branch (`lmc ladder set ci yes`); the human attests: each change gets a preview environment \
+         (`lmc ladder set preview yes`). `lmc ladder` shows the ladder.",
         "{v}"
     );
     r.plan(json!({}));
     let ready = r.to_ready();
     r.answer(&ready, "Approve");
     let v = r.lmc(&["init", "other.md"]);
-    assert_eq!(
-        v["reason"],
-        "Add greeting is still being built, and one feature is active at a time. Finish it with /lmc-sdlc:run, \
-         or tell Claude to abandon it.",
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with(
+            "Add greeting is still being built, and one feature is active at a time. Finish it with \
+             /lmc-sdlc:run, or tell Claude to abandon it. Add greeting waits on its session (/lmc-sdlc:run). "
+        ),
         "{v}"
     );
     assert_eq!(v["abandon"], ".checkpoint/lmc abandon", "{v}");
@@ -10416,4 +10424,448 @@ fn a_rerun_that_finishes_solves_the_entry() {
         fs::read_to_string(r.root.join("lmc/IMPOSSIBLE.md")).unwrap()
     );
     assert_eq!(kinds(&r.lmc(&["next"])), ["done"]);
+}
+
+// ---------------------------------------------------------------- ladder and streams (spec 04 §9, §13.2)
+
+/// The human sets `key` on the ladder and confirms it.
+fn ladder_set(r: &Repo, key: &str, value: &str) {
+    let v = r.lmc(&["ladder", "set", key, value]);
+    assert!(question(&v).contains("[lmc ladder-"), "{v}");
+    r.answer(&v, "Confirm");
+}
+
+/// The rows of a finished feature that meets the prerequisites of rung 5 lmc checks itself.
+fn finished(job: &str) -> Vec<Value> {
+    vec![
+        row("08:00:00", job, "init", "pass", json!({"worktree": true})),
+        row("08:10:00", job, "baseline", "pass", json!({})),
+        row("09:00:00", job, "wt-gate", "pass", json!({})),
+        row("10:00:00", job, "done", "pass", json!({})),
+    ]
+}
+
+/// A project on rung 5: a finished feature in the ledger, and what the human attests.
+fn on_rung_5(r: &Repo) {
+    write_ledger(r, &finished("f0"));
+    ladder_set(r, "ci", "yes");
+    ladder_set(r, "preview", "yes");
+    assert_eq!(r.lmc(&["ladder", "--json"])["rung"], 5);
+}
+
+/// The plan stage of the stream `slug`, up to its question.
+fn stream_to_ready(r: &Repo, slug: &str) -> Value {
+    for _ in 0..8 {
+        let v = r.lmc(&["next", "--stage", "plan", "--feature", slug]);
+        if kinds(&v).contains(&"skill".to_string()) {
+            r.lmc(&["diagram", "--feature", slug]);
+            continue;
+        }
+        return v;
+    }
+    panic!("plan phase of {slug} did not settle");
+}
+
+/// Rung 5 with two features: `add-greeting` is approved and claims `greet.sh`, and `other` has
+/// begun in a worktree of its own.
+fn two_streams(r: &Repo) {
+    on_rung_5(r);
+    r.approved(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    r.write("other.md", "# Other\n\nGreet too.\n");
+    let v = r.lmc(&["init", "other.md"]);
+    assert_eq!(v["slug"], "other", "{v}");
+    assert!(r._tmp.0.join("repo.feat-other").is_dir(), "{v}");
+}
+
+/// AT-SG3, SG-11, SG-13, SG-14: a revert rate above `revert.max` caps the rung one below what the
+/// prerequisites give, and a kind the rung does not allow is refused with the cap as the reason.
+#[test]
+fn a_high_revert_rate_caps_the_rung_and_a_batch_is_refused() {
+    let r = Repo::new();
+    let mut rows: Vec<Value> = (0..10).flat_map(|i| finished(&format!("f{i}"))).collect();
+    for job in ["f0", "f1"] {
+        rows.push(row(
+            "11:00:00",
+            job,
+            "revert",
+            "pass",
+            json!({"how": "human", "check": "a contract test of the greeting"}),
+        ));
+    }
+    write_ledger(&r, &rows);
+    for key in ["ci", "preview", "flags", "criteria"] {
+        ladder_set(&r, key, "yes");
+    }
+    ladder_set(&r, "guard.contract", "sh contract.sh");
+    let v = r.lmc(&["ladder", "--json"]);
+    assert_eq!(v["earned"], 10, "{v}");
+    assert_eq!(v["rung"], 5, "{v}");
+    let cap = v["caps"][0].as_str().unwrap();
+    assert!(
+        cap.starts_with("the revert rate 0.20 over 10 finished features is above revert.max 0.10"),
+        "{v}"
+    );
+    assert_eq!(v["checks"][0], "a contract test of the greeting", "{v}");
+    let said = v["message"].as_str().unwrap();
+    assert!(said.contains("Checks to build"), "{said}");
+    let v = r.lmc(&["init", "spec.md", "--kind", "batch"]);
+    assert_eq!(v["ok"], false, "{v}");
+    let why = v["reason"].as_str().unwrap();
+    assert!(
+        why.starts_with("`--kind batch` needs rung 10, and the project is on rung 5."),
+        "{why}"
+    );
+    assert!(why.contains("cap: the revert rate 0.20"), "{why}");
+    assert!(!r.root.join(".checkpoint/state.json").exists());
+}
+
+/// AT-SG4, SG-9: the ladder changes only by `lmc ladder set` and the human's `Confirm`.
+#[test]
+fn the_ladder_changes_only_with_the_humans_confirm() {
+    let r = Repo::new();
+    let v = r.lmc(&["ladder", "set", "ci", "yes"]);
+    r.answer(&v, "Cancel");
+    assert!(!r.root.join(".checkpoint/ladder.json").exists());
+    ladder_set(&r, "ci", "yes");
+    let led = ledger(&r);
+    let set = rows(&led, "ladder");
+    assert_eq!(set.len(), 1, "{led:?}");
+    assert_eq!(set[0]["key"], "ci", "{set:?}");
+    let edit = |tool: &str| {
+        r.hook(
+            "pre-tool",
+            json!({"tool_name": tool, "tool_input": {"file_path": r.path(".checkpoint/ladder.json")}}),
+        )
+    };
+    for tool in ["Edit", "Write"] {
+        let h = edit(tool);
+        assert_eq!(
+            deny_reason(&h),
+            "lmc-sdlc: .checkpoint/ is gate-owned; only lmc writes there",
+            "{h}"
+        );
+    }
+    // With a feature it is the same gate.
+    r.lmc(&["init", "spec.md"]);
+    assert!(deny_reason(&edit("Edit")).contains("gate-owned"));
+    // A guard is a check: a command that proves nothing is none.
+    assert_eq!(r.lmc(&["ladder", "set", "guard.eval", "true"])["ok"], false);
+    assert_eq!(
+        r.lmc(&["ladder", "set", "guard.speed", "sh perf.sh"])["ok"],
+        false
+    );
+}
+
+/// AT-SG5, SG-10: a plan whose final checks lack a declared guard is rejected.
+#[test]
+fn a_plan_without_the_declared_guard_is_rejected() {
+    let r = Repo::new();
+    ladder_set(&r, "guard.contract", "sh contract.sh");
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({}));
+    let v = r.to_ready();
+    let said = v.to_string();
+    assert!(
+        said.contains(
+            "checks lacks the contract guard of this project: add `sh contract.sh` to `checks`"
+        ),
+        "{v}"
+    );
+    assert_eq!(r.lmc(&["status"])["phase"], "planning", "{v}");
+    r.plan(json!({"checks": ["sh greet.sh", "sh contract.sh"]}));
+    assert!(question(&r.to_ready()).contains("[lmc approve-"));
+}
+
+/// AT-SG6, SG-7: with the inventory at its limit, `lmc init` asks first, and starts nothing before
+/// the answer.
+#[test]
+fn init_asks_first_when_the_inventory_is_at_its_limit() {
+    let r = Repo::new();
+    write_ledger(
+        &r,
+        &[
+            row("08:00:00", "f0", "init", "pass", json!({})),
+            row("09:00:00", "f0", "verify", "pass", json!({})),
+        ],
+    );
+    let started = || r.root.join("lmc/add-greeting").exists();
+    let v = r.lmc(&["init", "spec.md"]);
+    let q = question(&v);
+    assert!(
+        q.starts_with("Waiting on you: f0: verified, not signed for "),
+        "{q}"
+    );
+    assert!(
+        q.contains("Start another feature anyway? [lmc start-1]"),
+        "{q}"
+    );
+    assert!(!started());
+    r.answer(&v, "Not yet");
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(kinds(&v), ["ask"], "{v}");
+    assert!(!started());
+    r.answer(&v, "Start");
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(v["slug"], "add-greeting", "{v}");
+    assert!(started());
+}
+
+/// PS-1, PS-2: from rung 5 a second feature starts, in a worktree of its own or not at all, and
+/// `streams.max` is the limit.
+#[test]
+fn a_second_feature_starts_from_rung_5_in_its_own_worktree() {
+    let mut r = Repo::with_worktree();
+    two_streams(&r);
+    // Several features and no name: the verdict lists them.
+    let v = r.lmc(&["next"]);
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["features"], json!(["add-greeting", "other"]), "{v}");
+    let v = r.lmc(&["status", "--feature", "other"]);
+    assert_eq!(v["phase"], "planning", "{v}");
+    // Every command it hands out names the feature.
+    let v = r.lmc(&["next", "--stage", "plan", "--feature", "other"]);
+    assert!(v.to_string().contains("--feature other"), "{v}");
+    ladder_set(&r, "streams.max", "2");
+    r.write("third.md", "# Third\n");
+    let v = r.lmc(&["init", "third.md"]);
+    let why = v["reason"].as_str().unwrap();
+    assert!(why.starts_with("2 features are active, and that is the limit of the ladder (`streams.max`). Add greeting waits on "), "{why}");
+    assert!(why.contains("; Other waits on "), "{why}");
+    ladder_set(&r, "streams.max", "3");
+    r.worktree = false;
+    let v = r.lmc(&["init", "third.md"]);
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .contains("needs a git worktree of its own"),
+        "{v}"
+    );
+    assert!(!r.root.join("lmc/third").exists());
+}
+
+/// AT-PS2, PS-4: a plan that changes a file of another approved plan is not put to approval.
+#[test]
+fn a_plan_that_shares_a_file_with_an_approved_plan_is_not_approved() {
+    let r = Repo::with_worktree();
+    two_streams(&r);
+    plan_at(&r, "other", "greet.sh");
+    let v = stream_to_ready(&r, "other");
+    let q = question(&v);
+    assert!(
+        q.starts_with("This plan changes greet.sh, and so does the approved plan of Add greeting. Wait for it, or replan? [lmc claim-"),
+        "{q}"
+    );
+    let labels: Vec<&str> = action(&v, "ask")["questions"][0]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, ["Wait", "Replan"]);
+    let led = ledger(&r);
+    let mine: Vec<&Value> = led.iter().filter(|l| l["job"] == "other").collect();
+    let claim = mine.iter().find(|l| l["gate"] == "claim").unwrap();
+    assert_eq!(claim["result"], "fail", "{claim}");
+    assert_eq!(claim["files"], json!(["greet.sh"]), "{claim}");
+    assert_eq!(claim["with"], "Add greeting", "{claim}");
+    assert!(!mine.iter().any(|l| l["kind"] == "approve"), "{mine:?}");
+    // Asked again, it is the same question and no second row.
+    assert_eq!(question(&stream_to_ready(&r, "other")), q);
+    assert_eq!(rows(&ledger(&r), "claim").len(), 2);
+    r.answer(&v, "Replan");
+    let st = r.lmc(&["status", "--feature", "other"]);
+    assert_eq!(st["phase"], "planning", "{st}");
+    let led = ledger(&r);
+    let change = rows(&led, "change");
+    assert_eq!(
+        change[0]["detail"], "Leave greet.sh alone: the plan of Add greeting changes them.",
+        "{change:?}"
+    );
+}
+
+/// AT-PS3, PS-6: a write is judged by the worktree it lands in, and a session bound to one feature
+/// writes in no other.
+#[test]
+fn a_session_writes_only_in_the_worktree_of_its_feature() {
+    let r = Repo::with_worktree();
+    two_streams(&r);
+    let other = r._tmp.0.join("repo.feat-other").join("cut.sh");
+    let edit = |session: &str, file: String| {
+        r.hook(
+            "pre-tool",
+            json!({"session_id": session, "tool_name": "Edit", "tool_input": {"file_path": file}}),
+        )
+    };
+    // No session drives a feature yet: the write meets the gates of the feature it lands in.
+    let h = edit("s1", other.display().to_string());
+    assert!(
+        deny_reason(&h).contains("no code edits before the plan is approved"),
+        "{h}"
+    );
+    assert_eq!(edit("s1", r.in_tree("greet.sh")), json!({}));
+    r.hook(
+        "pre-tool",
+        json!({"session_id": "s1", "tool_name": "Bash",
+               "tool_input": {"command": ".checkpoint/lmc next --stage build --feature add-greeting"}}),
+    );
+    let h = edit("s1", other.display().to_string());
+    assert_eq!(
+        deny_reason(&h),
+        format!(
+            "lmc-sdlc: {} belongs to the feature `other`, and this session works on `add-greeting`: a session \
+             writes only in its own feature",
+            other.display()
+        ),
+        "{h}"
+    );
+    let h = edit("s1", r.path("lmc/other/plan.json"));
+    assert!(
+        deny_reason(&h).contains("belongs to the feature `other`"),
+        "{h}"
+    );
+    assert_eq!(edit("s1", r.in_tree("greet.sh")), json!({}));
+}
+
+/// AT-PS4, PS-7: a passing task check tests the feature against the tip of the base branch. A
+/// conflict stops the build at a question, and nothing is committed and no ref moves.
+#[test]
+fn a_conflict_with_the_base_branch_stops_the_build_at_a_question() {
+    let r = Repo::with_worktree();
+    r.approved(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    r.write("greet.sh", "echo hi\n");
+    git(&r, &["add", "greet.sh"]);
+    git_as_test(&r, &["commit", "-qm", "greet on the base branch"]);
+    r.write_tree("greet.sh", "echo hello\n");
+    let refs = || git(&r, &["for-each-ref"]);
+    let before = refs();
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    let led = ledger(&r);
+    let found = rows(&led, "integration");
+    assert_eq!(found.len(), 1, "{led:?}");
+    assert_eq!(found[0]["result"], "fail", "{found:?}");
+    assert_eq!(found[0]["files"], json!(["greet.sh"]), "{found:?}");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["ask"], "{v}");
+    let q = question(&v);
+    assert!(
+        q.starts_with("1 file of this feature conflict with the tip of "),
+        "{q}"
+    );
+    assert!(
+        q.contains(": greet.sh. Continue the build? [lmc integration-"),
+        "{q}"
+    );
+    assert_eq!(refs(), before);
+    assert_eq!(
+        fs::read_to_string(r.tree().join("greet.sh")).unwrap(),
+        "echo hello\n"
+    );
+    assert_eq!(question(&r.lmc(&["next"])), q);
+    r.answer(&v, "Continue");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["agent"], "{v}");
+    assert_eq!(rows(&ledger(&r), "integration").len(), 1);
+}
+
+/// AT-PS5, PS-10: two sessions that write at once lose no row, share no decision id and leave the
+/// seal valid.
+#[test]
+fn rows_of_two_sessions_at_once_are_all_in_the_ledger() {
+    let r = Repo::with_worktree();
+    on_rung_5(&r);
+    r.lmc(&["init", "spec.md"]);
+    r.write("other.md", "# Other\n\nCut text.\n");
+    r.lmc(&["init", "other.md"]);
+    plan_at(&r, SLUG, "greet.sh");
+    plan_at(&r, "other", "cut.sh");
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| stream_to_ready(&r, SLUG));
+        let b = s.spawn(|| stream_to_ready(&r, "other"));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let id = |v: &Value| {
+        question(v)
+            .rsplit("[lmc approve-")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    assert_ne!(id(&a), id(&b), "{a} {b}");
+    let led = ledger(&r);
+    let seqs: Vec<u64> = led.iter().map(|l| l["seq"].as_u64().unwrap()).collect();
+    // The four rows of `on_rung_5` were written by hand; lmc numbers its own from there.
+    assert_eq!(seqs[4..], (4..led.len() as u64).collect::<Vec<_>>());
+    for slug in [SLUG, "other"] {
+        let asked = led
+            .iter()
+            .filter(|l| l["job"] == slug && l["kind"] == "approve");
+        assert_eq!(asked.count(), 1, "{slug}: {led:?}");
+    }
+    assert_eq!(r.lmc(&["signals", "--json"])["ok"], true);
+    for slug in [SLUG, "other"] {
+        let v = r.lmc(&["next", "--stage", "plan", "--feature", slug]);
+        assert!(question(&v).contains("[lmc approve-"), "{v}");
+    }
+}
+
+/// AT-PS6, PS-8, PS-9: `lmc waiting` lists what each feature waits on, the decisions the human
+/// owes first, and a session that starts is told of them.
+#[test]
+fn waiting_lists_the_decisions_the_human_owes_first() {
+    let r = Repo::with_worktree();
+    on_rung_5(&r);
+    r.lmc(&["init", "spec.md"]);
+    r.write("other.md", "# Other\n\nCut text.\n");
+    r.lmc(&["init", "other.md"]);
+    // The first feature in the list waits on an agent, the second on the human.
+    let v = r.lmc(&["next", "--stage", "plan", "--feature", SLUG]);
+    assert_eq!(kinds(&v), ["agent"], "{v}");
+    plan_at(&r, "other", "cut.sh");
+    let q = question(&stream_to_ready(&r, "other"));
+    let id = q.rsplit("[lmc ").next().unwrap().trim_end_matches(']');
+    let v = r.lmc(&["waiting", "--json"]);
+    let list = v["waiting"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "{v}");
+    assert_eq!(list[0]["feature"], "other", "{v}");
+    assert_eq!(
+        list[0]["waits_on"],
+        format!("the decision [lmc {id}]"),
+        "{v}"
+    );
+    assert_eq!(list[0]["owner"], "human", "{v}");
+    assert!(list[0]["since_s"].as_i64().unwrap() >= 0, "{v}");
+    assert_eq!(list[1]["feature"], SLUG, "{v}");
+    assert_eq!(list[1]["waits_on"], "an agent at work", "{v}");
+    assert_eq!(list[1]["owner"], "lmc", "{v}");
+    let said = v["message"].as_str().unwrap();
+    assert!(
+        said.starts_with(&format!("other: the decision [lmc {id}], for ")),
+        "{said}"
+    );
+    // `lmc status` with several features and no name is the same list.
+    assert_eq!(r.lmc(&["status"])["waiting"], v["waiting"]);
+
+    let mut child = r
+        .cmd()
+        .args(["hook", "session-start"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let event = json!({"source": "startup"}).to_string();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(event.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let line = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        line.starts_with("lmc: 1 decision waits for you, the oldest for "),
+        "{line}"
+    );
 }

@@ -11,9 +11,11 @@ mod flow;
 mod hooks;
 mod impossible;
 mod knowledge;
+mod ladder;
 mod plan;
 mod settings;
 mod signals;
+mod streams;
 mod worktree;
 
 use ctx::{Ctx, Res};
@@ -27,7 +29,7 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
     (
         "init",
         flow::cmd_init,
-        "init <spec> [--slug s] [--branch b] [--no-worktree]\n                              start a feature in its git worktree; protects .checkpoint/",
+        "init <spec> [--slug s] [--branch b] [--no-worktree] [--kind feature|batch|experiment]\n                              start a feature in its git worktree; protects .checkpoint/",
     ),
     (
         "next",
@@ -100,14 +102,45 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
         "impossible [show <id> | rerun <id> [input] | export]   the tasks no run finished",
     ),
     (
+        "ladder",
+        ladder::cmd_ladder,
+        "ladder [--json | set <key> <value>]   the rung, its prerequisites and the limits",
+    ),
+    (
+        "waiting",
+        streams::cmd_waiting,
+        "waiting                       every active feature and what it waits on",
+    ),
+    (
         "knowledge",
         knowledge::cmd_knowledge,
         "knowledge bootstrap|status|refresh|check|unhook   the code graph and the OKF bundle",
     ),
 ];
 
+/// The commands about the repository, not about one feature.
+const REPO: &[&str] = &[
+    "init",
+    "signals",
+    "revert",
+    "impossible",
+    "knowledge",
+    "ladder",
+    "waiting",
+];
+
+/// The feature a command is about (PS-3).
+fn bound(ctx: Ctx, name: &str, feature: Option<&str>) -> Res<Ctx> {
+    match feature {
+        None if REPO.contains(&name) => Ok(ctx),
+        // `lmc status` lists the features when several are active.
+        None if name == "status" => Ok(ctx.resolve(None).unwrap_or(ctx)),
+        _ => ctx.resolve(feature),
+    }
+}
+
 /// The commands that print a report.
-const REPORTS: &[&str] = &["signals", "impossible"];
+const REPORTS: &[&str] = &["signals", "impossible", "ladder", "waiting"];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -136,6 +169,13 @@ fn main() {
                 2
             }
             Some((_, f, _)) => {
+                let mut rest = args[1..].to_vec();
+                // `--feature <slug>` at the end names the feature the command is about.
+                let feature = (rest.len() >= 2 && rest[rest.len() - 2] == "--feature").then(|| {
+                    let slug = rest.pop().unwrap_or_default();
+                    rest.pop();
+                    slug
+                });
                 let ctx = Ctx::discover();
                 // `knowledge` reads and writes nothing under `.checkpoint/`.
                 let free = ["init", "status", "next", "knowledge"].contains(&name);
@@ -143,7 +183,13 @@ fn main() {
                     Some(why) => {
                         json!({"ok": false, "reason": format!("{why}; run `lmc next` so the human can decide")})
                     }
-                    None => f(&ctx, &args[1..]).unwrap_or_else(|b| {
+                    None => {
+                        // Several features and no name: `lmc status` says what each waits on.
+                        let all = name == "status" && feature.is_none() && ctx.active().len() > 1;
+                        let f = if all { streams::cmd_waiting } else { *f };
+                        bound(ctx, name, feature.as_deref()).and_then(|ctx| f(&ctx, &rest))
+                    }
+                    .unwrap_or_else(|b| {
                         let mut v = json!({"ok": false, "reason": b.reason});
                         v.as_object_mut().unwrap().extend(b.extra);
                         v

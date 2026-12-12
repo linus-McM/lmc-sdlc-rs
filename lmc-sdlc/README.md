@@ -201,6 +201,14 @@ With [Worktrunk](https://worktrunk.dev/) (`wt`) installed, `lmc init` gives the 
 - Approval writes a `claim` row (files, approved commit, base branch). A decision writes an `asked` row when it is first asked.
 - `lmc status` ends with the rung, the revert rate and the decisions you owe.
 
+## Ladder and parallel features
+
+- `lmc ladder [--json]` prints the rung (2, 5, 10 or 100), each prerequisite as met or missing, the caps and the limits. `lmc ladder set <key> <value>` changes an attestation (`ci`, `preview`, `flags`, `criteria`, `cohorts`, `weekly`: `yes` or `no`), a guard (`guard.<eval|visual|perf|contract> <command>`, or `none`) or a limit, after you confirm. A plan whose final checks lack a guard is rejected.
+- Below rung 5 one feature is active. From rung 5, `streams.max` features (3; up to 5) run at once, each after the first in a worktree of its own, and its commands end with `--feature <slug>`. `lmc init --kind batch` needs rung 10 and `--kind experiment` rung 100. A refused `lmc init` names what is missing.
+- A plan that changes a file of another approved plan is not put to approval: you choose `Wait` or `Replan`. A session bound to one feature writes in no other feature's worktree.
+- After each passing task check, and before `lmc verify`, `lmc` tests the feature's files against the tip of the base branch, with no commit and no merge. A conflict writes a failed `integration` row and asks `Continue`, `Replan` or `Not yet`.
+- `lmc waiting` lists every active feature with what it waits on, your decisions first. A session that starts prints one line when you owe a decision. When as many features wait on you as `inventory.max`, `lmc init` asks before it starts another.
+
 ## Ambition pass and verify modes
 
 - Every plan states `ambition`: what the spec asks, and each obstacle in one pile. A `real` obstacle is a lead step of yours, asked with the first workers. An `inherited` process step is a Keep or Drop question, and never a gate. A `verification` obstacle is a task that builds the missing check. The approval question lists the three piles.

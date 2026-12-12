@@ -553,6 +553,11 @@ static PLACEHOLDER: LazyLock<Regex> =
 static SEGMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||[;&|\n]").unwrap());
 static NULL_CHECK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(true|:|exit 0|echo\b.*)\s*$").unwrap());
+/// True for a command that is a placeholder or proves nothing.
+pub fn no_check(cmd: &str) -> bool {
+    PLACEHOLDER.is_match(cmd) || NULL_CHECK.is_match(cmd)
+}
+
 /// `R1`, or `P1` when the spec numbers its own rules with `R`.
 static RID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[RP]\d+$").unwrap());
 static TID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^T\d+$").unwrap());
@@ -980,7 +985,7 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
                  or leave `baseline` out when the project has none"
                     .into(),
             );
-        } else if PLACEHOLDER.is_match(cmd) || NULL_CHECK.is_match(cmd) {
+        } else if no_check(cmd) {
             e.push(format!(
                 "baseline: `{cmd}` is no real check. Set the command the project documents for its suite or build, \
                  or leave `baseline` out"
@@ -1080,7 +1085,7 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
 
     let mut d = Vec::new();
     for t in &p.tasks {
-        if PLACEHOLDER.is_match(&t.check) || NULL_CHECK.is_match(&t.check) {
+        if no_check(&t.check) {
             d.push(derived(
                 "check",
                 &t.id,
