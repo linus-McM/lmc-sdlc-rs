@@ -217,7 +217,7 @@ fn handoff(st: &State) -> Value {
 }
 
 /// `1 task`, `2 tasks`.
-fn n(count: usize, noun: &str) -> String {
+pub(crate) fn n(count: usize, noun: &str) -> String {
     if count == 1 {
         format!("1 {noun}")
     } else {
@@ -233,7 +233,7 @@ pub fn next_cmd(st: &State) -> String {
     }
 }
 
-fn verdict(st: &State, actions: Vec<Value>) -> Value {
+pub(crate) fn verdict(st: &State, actions: Vec<Value>) -> Value {
     let terminal = actions
         .iter()
         .any(|a| a["kind"] == "wait_human" || a["kind"] == "done" || a["kind"] == "handoff");
@@ -948,6 +948,7 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
         raise_alarm(ctx, &mut st, "seal", &why);
         // The question names the edited file or row: the human must see what they accept.
         let a = decide::ask(
+            ctx,
             &mut st,
             "seal",
             "Tampering",
@@ -1022,7 +1023,11 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
         .map(|p| p.kind.clone())
         .filter(|k| CONFIRM.iter().any(|c| c.0 == k))
     {
-        let a = confirm_ask(&mut st, &kind);
+        let a = confirm_ask(ctx, &mut st, &kind);
+        ctx.save(&st)?;
+        return Ok(verdict(&st, vec![a]));
+    }
+    if let Some(a) = crate::signals::revert_ask(ctx, &mut st) {
         ctx.save(&st)?;
         return Ok(verdict(&st, vec![a]));
     }
@@ -1190,6 +1195,7 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
         brief(ctx, st, &plan, QUESTION_MAX - TAG_ROOM - ASK.len() - 1)
     );
     actions.push(decide::ask(
+        ctx,
         st,
         "approve",
         "Approve",
@@ -1988,7 +1994,7 @@ fn next_build(ctx: &Ctx, st: &mut State) -> Res<Value> {
         } else {
             "Restore it by hand, or replan."
         };
-        return Ok(stop_ask(st, &format!("{r}. {what}"), "", restore));
+        return Ok(stop_ask(ctx, st, &format!("{r}. {what}"), "", restore));
     }
     clear_alarm(
         ctx,
@@ -2011,7 +2017,7 @@ fn next_build(ctx: &Ctx, st: &mut State) -> Res<Value> {
                     break;
                 }
             }
-            Ok(stop_ask(st, &asked.0, &asked.1, false))
+            Ok(stop_ask(ctx, st, &asked.0, &asked.1, false))
         }
         "verifying" => Ok(verify_step(ctx, st)),
         "final_review" => next_final(ctx, st, &plan),
@@ -2194,6 +2200,7 @@ fn signoff_ask(ctx: &Ctx, st: &mut State) -> Res<Value> {
         )
     };
     let a = decide::ask(
+        ctx,
         st,
         "signoff",
         "Sign off",
@@ -2294,6 +2301,7 @@ fn manual_ask(ctx: &Ctx, st: &mut State, plan: &Plan, led: &[Value], ids: &[Stri
         ctx.rel(&ctx.work(st).join("plan.md"))
     );
     decide::ask(
+        ctx,
         st,
         "manual",
         "Your step",
@@ -2560,6 +2568,7 @@ fn baseline_step(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Option<Value>> {
         }
     }
     let a = decide::ask(
+        ctx,
         st,
         "baseline",
         "Baseline",
@@ -2908,6 +2917,7 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
             sentences(&text, TYPED_MAX)
         );
         let a = decide::ask(
+            ctx,
             st,
             "typed",
             "Your answer",
@@ -2939,6 +2949,7 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
         stuck.join("\n")
     );
     let a = decide::ask(
+        ctx,
         st,
         "stuck",
         "Stuck tasks",
@@ -3058,6 +3069,7 @@ fn next_final(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
     }
     if reopen.is_empty() {
         return Ok(stop_ask(
+            ctx,
             st,
             &format!(
                 "The final review failed without naming a task to reopen: {}",
@@ -3824,7 +3836,7 @@ fn stop_question(why: &str, printed: &str, restore: bool) -> String {
 
 /// A blocking problem: the human picks replan or abandon, or restores the approved plan when
 /// `restore` is set.
-fn stop_ask(st: &mut State, why: &str, printed: &str, restore: bool) -> Value {
+fn stop_ask(ctx: &Ctx, st: &mut State, why: &str, printed: &str, restore: bool) -> Value {
     let question = stop_question(why, printed, restore);
     let mut options = vec![];
     if restore {
@@ -3838,7 +3850,15 @@ fn stop_ask(st: &mut State, why: &str, printed: &str, restore: bool) -> Value {
         ("Abandon", "End the feature"),
         ("Not yet", "Pause; fix it outside, then say continue"),
     ]);
-    let a = decide::ask(st, "stop", "Blocked", String::new(), &question, &options);
+    let a = decide::ask(
+        ctx,
+        st,
+        "stop",
+        "Blocked",
+        String::new(),
+        &question,
+        &options,
+    );
     verdict(st, vec![a])
 }
 
@@ -3877,6 +3897,13 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<Option<Stri
         None
     };
     match (kind, answer) {
+        ("revert", "Reverted") => {
+            if let Some(r) = st.revert.as_mut() {
+                r.confirmed = true;
+            }
+        }
+        ("revert", _) => st.revert = None,
+        ("caught", check) => crate::signals::reverted(ctx, st, check),
         (_, "Not yet") => st.held = true,
         ("approve", "Approve") => approve_plan(ctx, st)?,
         ("approve", text) => {
@@ -4306,6 +4333,23 @@ fn approve_plan(ctx: &Ctx, st: &mut State) -> Res<()> {
         json!({"hash": st.approved.as_ref().map(|a| &a.plan), "kept": kept,
                "assumptions": plan.assumptions.len()}),
     );
+    let base = st
+        .worktree
+        .as_ref()
+        .map(|w| w.base.clone())
+        .filter(|b| !b.is_empty())
+        .or_else(|| {
+            ctx.git_in(&ctx.tree, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .map(|b| b.trim().to_string())
+        });
+    let files = plan.files();
+    ctx.record(
+        &st.slug,
+        "claim",
+        "pass",
+        &n(files.len(), "file"),
+        json!({"files": files, "head": st.approved.as_ref().and_then(|a| a.head.clone()), "base": base}),
+    );
     install_rules(ctx, st, &plan);
     Ok(())
 }
@@ -4402,7 +4446,7 @@ const CONFIRM: [(&str, &str, &str, &str); 2] = [
     ),
 ];
 
-fn confirm_ask(st: &mut State, kind: &str) -> Value {
+fn confirm_ask(ctx: &Ctx, st: &mut State, kind: &str) -> Value {
     let (_, prompt, yes, does) = CONFIRM
         .iter()
         .find(|c| c.0 == kind)
@@ -4414,6 +4458,7 @@ fn confirm_ask(st: &mut State, kind: &str) -> Value {
         _ => prompt.to_string(),
     };
     decide::ask(
+        ctx,
         st,
         kind,
         "Confirm",
@@ -4435,7 +4480,7 @@ fn confirm_cmd(ctx: &Ctx, kind: &str, words: &[String]) -> Res<Value> {
     if kind == "replan" {
         st.replan_with = Some(words.join(" ").trim().to_string()).filter(|w| !w.is_empty());
     }
-    let a = confirm_ask(&mut st, kind);
+    let a = confirm_ask(ctx, &mut st, kind);
     ctx.save(&st)?;
     Ok(verdict(&st, vec![a]))
 }
@@ -4683,13 +4728,6 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     }
     st.verify_escalated = false;
     st.phase = "final_review".into();
-    let all_files: Vec<String> = plan
-        .tasks
-        .iter()
-        .flat_map(|t| t.files.iter().cloned())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
     let passed = format!(
         "{} and {}{gate_said}",
         n(plan.tasks.len(), "task check"),
@@ -4700,7 +4738,7 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
         "verify",
         "pass",
         &passed,
-        json!({"head": ctx.head(), "files_sha": files_hash(ctx, &all_files)}),
+        json!({"head": ctx.head(), "files_sha": files_hash(ctx, &plan.files())}),
     ));
     ctx.save(&st)?;
     Ok(
@@ -4710,8 +4748,10 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
 
 pub fn cmd_status(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     if !ctx.has_state() {
-        return Ok(json!({"ok": true, "active": false,
-            "message": "No feature is active. Plan one with /lmc-sdlc:plan <spec-path>."}));
+        let mut v = json!({"ok": true, "active": false,
+            "message": "No feature is active. Plan one with /lmc-sdlc:plan <spec-path>."});
+        crate::signals::status(ctx, 0, &mut v);
+        return Ok(v);
     }
     let st = ctx.state()?;
     let done = st.tasks.values().filter(|s| s.status == "passed").count();
@@ -4756,6 +4796,7 @@ pub fn cmd_status(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     if let Some(w) = crate::worktree::summary(ctx, &st, &led) {
         v["worktree"] = w;
     }
+    crate::signals::status(ctx, usize::from(st.pending.is_some()), &mut v);
     Ok(v)
 }
 

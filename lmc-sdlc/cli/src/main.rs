@@ -12,6 +12,7 @@ mod hooks;
 mod knowledge;
 mod plan;
 mod settings;
+mod signals;
 mod worktree;
 
 use ctx::{Ctx, Res};
@@ -83,11 +84,24 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
         "abandon                       ask the human to end the feature",
     ),
     (
+        "signals",
+        signals::cmd_signals,
+        "signals [--json]              revert rate, decision latency, kill discipline, inventory",
+    ),
+    (
+        "revert",
+        signals::cmd_revert,
+        "revert <slug>                 ask the human to record a finished feature as reverted",
+    ),
+    (
         "knowledge",
         knowledge::cmd_knowledge,
         "knowledge bootstrap|status|refresh|check|unhook   the code graph and the OKF bundle",
     ),
 ];
+
+/// The commands that print a report.
+const REPORTS: &[&str] = &["signals"];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -129,7 +143,12 @@ fn main() {
                         v
                     }),
                 };
-                println!("{verdict}");
+                // A report is for the human to read: text, unless `--json` asks for the verdict.
+                let report = REPORTS.contains(&name) && !args.iter().any(|a| a == "--json");
+                match verdict["message"].as_str().filter(|_| report) {
+                    Some(text) => println!("{text}"),
+                    None => println!("{verdict}"),
+                }
                 if verdict["ok"] == true {
                     0
                 } else {

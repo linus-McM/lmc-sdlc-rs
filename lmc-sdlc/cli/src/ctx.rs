@@ -294,6 +294,9 @@ pub struct State {
     /// restart of Claude Code after that row cut the reviewer off.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub review_mark: BTreeMap<String, u64>,
+    /// A revert the human reported with `lmc revert`, until its `revert` row is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revert: Option<Reverting>,
     /// This `lmc next` is the first since the human wrote, in the turn their message began.
     #[serde(skip)]
     pub human_now: bool,
@@ -315,6 +318,15 @@ pub struct ActiveRule {
     /// lmc added the rule to `.claude/settings.json` and removes it when the feature ends.
     #[serde(default)]
     pub installed: bool,
+}
+
+/// A finished feature the human says was reverted. `confirmed` once they answered the question
+/// that asks whether to record it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Reverting {
+    pub slug: String,
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -909,6 +921,23 @@ pub fn iso(secs: i64) -> String {
     )
 }
 
+/// The seconds since the Unix epoch of a timestamp `now` wrote, or of a date `YYYY-MM-DD`.
+pub fn secs(ts: &str) -> Option<i64> {
+    let n = |at: usize, len: usize| ts.get(at..at + len)?.parse::<i64>().ok();
+    let (y, m, d) = (n(0, 4)?, n(5, 2)?, n(8, 2)?);
+    let clock = if ts.len() > 10 {
+        n(11, 2)? * 3600 + n(14, 2)? * 60 + n(17, 2)?
+    } else {
+        0
+    };
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some((era * 146_097 + doe - 719_468) * 86_400 + clock)
+}
+
 /// Kill every process of the group `pgid`: the shell and whatever it started.
 #[cfg(unix)]
 fn kill_group(pgid: u32) {
@@ -1013,4 +1042,18 @@ pub fn run_shell(root: &Path, command: &str, timeout_s: u64) -> (i32, String) {
         text.push_str(&format!("\ntimed out after {timeout_s}s"));
     }
     (code, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secs_reads_what_iso_writes() {
+        for at in [0, 951_782_400, 1_709_251_199, 1_797_033_600, 4_102_444_799] {
+            assert_eq!(secs(&iso(at)), Some(at), "{}", iso(at));
+        }
+        assert_eq!(secs("2026-03-02"), secs("2026-03-02T00:00:00Z"));
+        assert_eq!(secs("soon"), None);
+    }
 }

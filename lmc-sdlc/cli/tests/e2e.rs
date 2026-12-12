@@ -1487,7 +1487,7 @@ fn status_has_a_readable_message() {
     r.lmc(&["next"]);
     let m = r.lmc(&["status"])["message"].as_str().unwrap().to_string();
     assert_eq!(
-        m,
+        m.lines().next().unwrap(),
         "Add greeting (add-greeting): phase building. 0 of 2 tasks passed (T1 in progress). Continue with /lmc-sdlc:run, or say what to change in the plan."
     );
 }
@@ -1775,14 +1775,14 @@ fn status_before_approval_names_open_questions_and_planned_tasks() {
     r.lmc(&["init", "spec.md"]);
     let s = r.lmc(&["status"]);
     assert_eq!(
-        s["message"],
+        s["message"].as_str().unwrap().lines().next().unwrap(),
         "Add greeting (add-greeting): phase planning. The planner has not finished the plan. Continue with /lmc-sdlc:plan."
     );
     let r = Repo::new();
     plan_with_questions(&r);
     let s = r.lmc(&["status"]);
     assert_eq!(
-        s["message"],
+        s["message"].as_str().unwrap().lines().next().unwrap(),
         "Add greeting (add-greeting): phase questions. The plan has 2 tasks and 5 open questions waiting for your answer. Continue with /lmc-sdlc:plan."
     );
     assert_eq!(s["planned_tasks"], 2);
@@ -1792,7 +1792,7 @@ fn status_before_approval_names_open_questions_and_planned_tasks() {
     ready_question(&r);
     let m = r.lmc(&["status"])["message"].as_str().unwrap().to_string();
     assert_eq!(
-        m,
+        m.lines().next().unwrap(),
         "Add greeting (add-greeting): phase ready. The plan has 2 tasks. Waiting for your answer to a question. Continue with /lmc-sdlc:plan."
     );
 }
@@ -9497,5 +9497,281 @@ fn a_session_in_a_linked_worktree_builds_there() {
     assert_eq!(
         v["passed"], "1 task check and 1 final check, and the worktree's pre-merge gate",
         "{v}"
+    );
+}
+
+// ---------------------------------------------------------------- signals (spec 04 §13.1)
+
+/// A ledger row at `at` (a time of 2026-03-01) with the keys of `extra` added.
+fn row(at: &str, job: &str, gate: &str, result: &str, extra: Value) -> Value {
+    let mut row = json!({"ts": format!("2026-03-01T{at}Z"), "job": job, "gate": gate, "result": result, "detail": ""});
+    row.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    row
+}
+
+/// A ledger of `rows` in a project that has no state file.
+fn write_ledger(r: &Repo, rows: &[Value]) {
+    let text: String = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let mut row = row.clone();
+            row["seq"] = json!(i + 1);
+            format!("{row}\n")
+        })
+        .collect();
+    fs::create_dir_all(r.root.join(".checkpoint")).unwrap();
+    fs::write(r.root.join(".checkpoint/log.jsonl"), text).unwrap();
+}
+
+fn git_as_test(r: &Repo, args: &[&str]) {
+    let config = [
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+    ];
+    git(r, &[&config[..], args].concat());
+}
+
+/// AT-SG1, SG-4, SG-5, SG-6, SG-15: the signals are counted from the ledger, each with its sample.
+#[test]
+fn signals_count_reverts_latency_kills_and_inventory_from_the_ledger() {
+    let r = Repo::new();
+    let mut rows = vec![];
+    for i in 0..10 {
+        let job = format!("f{i}");
+        rows.push(row("08:00:00", &job, "init", "pass", json!({})));
+        if i == 0 {
+            // "Not yet" does not stop the clock: 08:00:00 to 08:10:00 is one wait of 600 s.
+            rows.extend([
+                row(
+                    "08:00:00",
+                    &job,
+                    "asked",
+                    "pass",
+                    json!({"decision": "approve-1", "kind": "approve"}),
+                ),
+                row(
+                    "08:01:00",
+                    &job,
+                    "human",
+                    "hold",
+                    json!({"decision": "approve-1", "kind": "approve"}),
+                ),
+                row(
+                    "08:02:00",
+                    &job,
+                    "asked",
+                    "pass",
+                    json!({"decision": "approve-2", "kind": "approve"}),
+                ),
+                row(
+                    "08:10:00",
+                    &job,
+                    "human",
+                    "pass",
+                    json!({"decision": "approve-2", "kind": "approve"}),
+                ),
+                row(
+                    "09:00:00",
+                    &job,
+                    "asked",
+                    "pass",
+                    json!({"decision": "signoff-3", "kind": "signoff"}),
+                ),
+                row(
+                    "09:01:40",
+                    &job,
+                    "human",
+                    "pass",
+                    json!({"decision": "signoff-3", "kind": "signoff"}),
+                ),
+            ]);
+        }
+        rows.push(row("10:00:00", &job, "done", "pass", json!({})));
+    }
+    rows.extend([
+        row(
+            "11:00:00",
+            "f0",
+            "revert",
+            "pass",
+            json!({"how": "content"}),
+        ),
+        row("11:00:00", "f1", "revert", "pass", json!({"how": "human"})),
+        row("11:00:00", "f2", "keep", "fail", json!({})),
+        row("11:30:00", "f2", "kill", "pass", json!({"on_time": true})),
+        row("11:00:00", "f3", "keep", "fail", json!({})),
+        row("11:30:00", "f3", "override", "pass", json!({})),
+        row(
+            "11:00:00",
+            "f4",
+            "watch",
+            "pass",
+            json!({"decide_by": "2026-03-02"}),
+        ),
+        row("12:00:00", "open", "init", "pass", json!({})),
+        row("12:30:00", "open", "verify", "pass", json!({})),
+        row("12:00:00", "gone", "init", "pass", json!({})),
+        row("12:30:00", "gone", "verify", "pass", json!({})),
+        row("12:40:00", "gone", "abandon", "pass", json!({})),
+    ]);
+    write_ledger(&r, &rows);
+
+    let v = r.lmc(&["signals", "--json"]);
+    assert_eq!(v["revert"], json!({"rate": 0.2, "sample": 10}), "{v}");
+    assert_eq!(v["latency"]["median_s"], 350, "{v}");
+    assert_eq!(v["latency"]["p90_s"], 600, "{v}");
+    assert_eq!(v["latency"]["sample"], 2, "{v}");
+    assert_eq!(
+        v["latency"]["kinds"]["approve"],
+        json!({"median_s": 600, "p90_s": 600, "sample": 1}),
+        "{v}"
+    );
+    assert_eq!(v["kill"], json!({"rate": 0.5, "sample": 2}), "{v}");
+    for stock in ["unsigned", "overdue"] {
+        assert_eq!(v["inventory"][stock]["count"], 1, "{stock}: {v}");
+        assert!(
+            v["inventory"][stock]["oldest_s"].as_i64().unwrap() > 0,
+            "{v}"
+        );
+    }
+    assert_eq!(v["inventory"]["unlanded"]["count"], 0, "{v}");
+    assert_eq!(
+        rows.len(),
+        ledger(&r).len(),
+        "reading the signals writes no row"
+    );
+
+    let out = r.cmd().args(["signals"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.starts_with("Signals over the last 10 finished features (window 20)\n"),
+        "{text}"
+    );
+    assert!(text.contains("Revert rate       0.20 (10)\n"), "{text}");
+    assert!(
+        text.contains("Decision latency  median 5m, p90 10m (2)\n"),
+        "{text}"
+    );
+    assert!(text.contains("Kill discipline   0.50 (2)\n"), "{text}");
+    assert!(!text.contains('{'), "{text}");
+
+    let m = r.lmc(&["status"])["message"].as_str().unwrap().to_string();
+    assert!(
+        m.ends_with("\nRung 2. Revert rate 0.20 (10 finished features). 0 decisions owed."),
+        "{m}"
+    );
+}
+
+/// SG-2: a decision gets one `asked` row, when it is first put to the human.
+#[test]
+fn a_decision_is_recorded_as_asked_once() {
+    let r = Repo::new();
+    ready_question(&r);
+    r.lmc(&["next"]);
+    r.lmc(&["next"]);
+    let led = ledger(&r);
+    let asked = rows(&led, "asked");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0]["decision"], "approve-1");
+    assert_eq!(asked[0]["kind"], "approve");
+    let s = r.lmc(&["status"]);
+    assert_eq!(s["owed"], 1, "{s}");
+}
+
+/// AT-SG2, SG-3 (a), SG-6: work that left the base branch is one `revert` row; work that never
+/// reached it is inventory.
+#[test]
+fn files_back_at_their_approved_content_are_a_revert() {
+    let r = Repo::new();
+    commit_all(&r);
+    first_feature_done(&r);
+    let claim = &rows(&ledger(&r), "claim")[0].clone();
+    assert_eq!(claim["files"], json!(["greet.sh"]), "{claim}");
+    assert_eq!(claim["result"], "pass", "{claim}");
+
+    let v = r.lmc(&["signals", "--json"]);
+    assert_eq!(v["inventory"]["unlanded"]["count"], 1, "{v}");
+    commit_all(&r);
+    let v = r.lmc(&["signals", "--json"]);
+    assert_eq!(v["inventory"]["unlanded"]["count"], 0, "{v}");
+    assert_eq!(v["revert"], json!({"rate": 0.0, "sample": 1}), "{v}");
+
+    git(&r, &["rm", "-q", "greet.sh"]);
+    commit_all(&r);
+    for _ in 0..2 {
+        let v = r.lmc(&["signals", "--json"]);
+        assert_eq!(v["revert"], json!({"rate": 1.0, "sample": 1}), "{v}");
+        let led = ledger(&r);
+        let reverts = rows(&led, "revert");
+        assert_eq!(reverts.len(), 1, "{reverts:?}");
+        assert_eq!(reverts[0]["job"], SLUG);
+        assert_eq!(reverts[0]["how"], "content");
+    }
+}
+
+/// SG-3 (b): a commit git records as the revert of the feature's commit is a revert, even when
+/// the files were written again after it.
+#[test]
+fn a_revert_commit_of_the_feature_is_a_revert() {
+    let r = Repo::new();
+    commit_all(&r);
+    first_feature_done(&r);
+    commit_all(&r);
+    git_as_test(&r, &["revert", "--no-edit", "HEAD"]);
+    r.write("greet.sh", "echo other\n");
+    commit_all(&r);
+    let v = r.lmc(&["signals", "--json"]);
+    assert_eq!(v["revert"]["rate"], 1.0, "{v}");
+    let led = ledger(&r);
+    let reverts = rows(&led, "revert");
+    assert_eq!(reverts.len(), 1, "{reverts:?}");
+    assert_eq!(reverts[0]["how"], "commit");
+}
+
+/// SG-3 (c), SG-14: the human reports a revert with `lmc revert`, and says what check would
+/// have caught it.
+#[test]
+fn the_human_reports_a_revert_and_the_check_that_missed_it() {
+    let r = Repo::new();
+    first_feature_done(&r);
+    assert_eq!(r.lmc(&["revert", "no-such"])["ok"], false);
+
+    let v = r.lmc(&["revert", SLUG]);
+    assert!(question(&v).contains("[lmc revert-3]"), "{v}");
+    assert_eq!(question(&r.lmc(&["next"])), question(&v));
+    r.answer(&v, "Not reverted");
+    assert_eq!(kinds(&r.lmc(&["next"])), ["done"]);
+    assert!(rows(&ledger(&r), "revert").is_empty());
+
+    let v = r.lmc(&["revert", SLUG]);
+    assert!(question(&v).contains("[lmc revert-4]"), "{v}");
+    r.answer(&v, "Reverted");
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains("[lmc caught-5]"), "{v}");
+    r.answer(&v, "a test that runs greet.sh on a clean checkout");
+    let led = ledger(&r);
+    let reverts = rows(&led, "revert");
+    assert_eq!(reverts.len(), 1, "{reverts:?}");
+    assert_eq!(reverts[0]["job"], SLUG);
+    assert_eq!(reverts[0]["how"], "human");
+    assert_eq!(
+        reverts[0]["check"],
+        "a test that runs greet.sh on a clean checkout"
+    );
+    assert_eq!(kinds(&r.lmc(&["next"])), ["done"]);
+
+    let again = r.lmc(&["revert", SLUG]);
+    assert_eq!(again["ok"], false, "{again}");
+    let m = r.lmc(&["status"])["message"].as_str().unwrap().to_string();
+    assert!(
+        m.ends_with("\nRung 2. Revert rate 1.00 (1 finished feature). 0 decisions owed."),
+        "{m}"
     );
 }

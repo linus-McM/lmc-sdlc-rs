@@ -3,7 +3,7 @@
 use crate::ctx::{sha_str, Answer, GATE};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path};
 use std::sync::LazyLock;
 
@@ -267,6 +267,12 @@ impl Plan {
 
     pub fn tier(&self) -> i64 {
         self.tier.unwrap_or(1)
+    }
+
+    /// The plan's claim: every file a task may touch, once.
+    pub fn files(&self) -> Vec<String> {
+        let all: BTreeSet<&String> = self.tasks.iter().flat_map(|t| &t.files).collect();
+        all.into_iter().cloned().collect()
     }
 }
 

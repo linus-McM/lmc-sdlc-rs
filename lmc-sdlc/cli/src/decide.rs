@@ -22,6 +22,7 @@ pub static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[lmc ([a-z]+-\d
 /// A decision of the same kind that is still open keeps its id: asking again before the human
 /// answers re-issues the same question, it does not start a new one.
 pub fn ask(
+    ctx: &Ctx,
     st: &mut State,
     kind: &str,
     header: &str,
@@ -33,7 +34,16 @@ pub fn ask(
         Some(open) if open.kind == kind => open.id,
         _ => {
             st.decision_seq += 1;
-            format!("{kind}-{}", st.decision_seq)
+            let id = format!("{kind}-{}", st.decision_seq);
+            // The decision's clock starts at this row. Asking it again writes none.
+            ctx.record(
+                &st.slug,
+                "asked",
+                "pass",
+                header,
+                json!({"decision": id, "kind": kind}),
+            );
+            id
         }
     };
     // The tag is the one place lmc reads the answer from. Plan text in the question that

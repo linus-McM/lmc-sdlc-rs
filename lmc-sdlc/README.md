@@ -194,6 +194,13 @@ With [Worktrunk](https://worktrunk.dev/) (`wt`) installed, `lmc init` gives the 
 - **Switches.** `lmc init <spec> --no-worktree`, or `LMC_WORKTREE=off` in the session's environment, builds in the session's checkout as before; with `off`, `lmc` runs no `wt` command at all. By default `lmc` also builds in the session's checkout when it cannot make a worktree (`wt` is not installed, the repository has no commit yet, or the folder is no git repository), and the verdict says why (`worktree.why`). `LMC_WORKTREE=on` refuses the init instead. `LMC_WT` names another binary than the `wt` on `PATH`.
 - **The knowledge base** stays with the primary checkout: a commit in the feature's worktree re-indexes nothing.
 
+## Signals
+
+- `lmc signals [--json]` prints the revert rate, the decision latency (median and 90th percentile, in all and per kind), the kill discipline and the inventory, each with its sample, over the last 20 finished features. It reads the ledger and git only.
+- A finished feature is reverted when its claimed files are back at their approved content on the base branch, when git records a revert of its commit there, or when you confirm `lmc revert <slug>`. Each writes one `revert` row. `lmc revert` also asks what check would have caught it.
+- Approval writes a `claim` row (files, approved commit, base branch). A decision writes an `asked` row when it is first asked.
+- `lmc status` ends with the rung, the revert rate and the decisions you owe.
+
 ## Files
 
 | Path | Written by | Holds |
