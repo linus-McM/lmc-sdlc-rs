@@ -7,7 +7,6 @@ use crate::signals::{self, Facts};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 
 const RUNGS: [u64; 4] = [2, 5, 10, 100];
 const UNLOCKS: [&str; 4] = [
@@ -44,7 +43,6 @@ const LIMITS: [(&str, f64, f64); 8] = [
 ];
 /// `revert.min_sample`: the finished features the revert rate needs before it caps the rung.
 const REVERT_MIN_SAMPLE: u64 = 5;
-const DAY: f64 = 86_400.0;
 
 /// A command of one of `CLASSES` that every plan's final checks must run.
 #[derive(Serialize, Deserialize, Clone)]
@@ -65,10 +63,7 @@ pub struct Ladder {
 
 impl Ladder {
     pub fn load(ctx: &Ctx) -> Ladder {
-        fs::read_to_string(ctx.gate.join(LADDER))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        ctx.load_own(LADDER).unwrap_or_default()
     }
 
     pub fn limit(&self, key: &str) -> f64 {
@@ -209,7 +204,7 @@ pub fn standing(ctx: &Ctx) -> Standing {
         ));
     }
     let (days, max) = (
-        facts.latency["median_s"].as_f64().unwrap_or(0.0) / DAY,
+        facts.latency["median_s"].as_f64().unwrap_or(0.0) / signals::DAY as f64,
         ladder.limit("latency.max_days"),
     );
     if days > max {
@@ -365,8 +360,7 @@ pub fn confirm(ctx: &Ctx, st: &mut State) -> Res<()> {
     let (key, value) = memo.split_once(' ').unwrap_or_default();
     let mut ladder = Ladder::load(ctx);
     ladder.change(key, value)?;
-    let body = serde_json::to_string_pretty(&ladder).expect("the ladder serialises") + "\n";
-    ctx.write_own(&ctx.gate.join(LADDER), &body)?;
+    ctx.save_own(LADDER, &ladder)?;
     ctx.record(
         DESK_JOB,
         "ladder",

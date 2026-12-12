@@ -86,9 +86,8 @@ pub fn errors(plan: &Plan, spec: &str, max: usize) -> Vec<String> {
                 .into(),
         );
     }
-    let soft = |m: &str| m != "check";
     for r in &plan.requirements {
-        if r.verify.as_deref().is_some_and(soft) {
+        if r.hard() {
             e.push(format!(
                 "{}: a check proves every requirement of a batch: triage the item out with the reason \
                  `hard-to-verify`",

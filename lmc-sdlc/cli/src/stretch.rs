@@ -222,22 +222,19 @@ fn check(ctx: &Ctx, brief: &str) -> Res<Value> {
     let (errors, easy) = judge(&text, &b.items);
     if !errors.is_empty() {
         let list = errors.join("\n- ");
-        let mut extra = json!({"errors": errors});
+        let mut extra = json!({});
         if b.sent < SENDS {
             b.sent += 1;
-            let again = stretcher(
+            extra = stretcher(
                 brief,
                 format!(
                     "The stretch brief {brief} fails its check. Fix every error below and change nothing \
                      else.\n\nErrors:\n- {list}\n\n{FORMAT}"
                 ),
             );
-            extra
-                .as_object_mut()
-                .unwrap()
-                .extend(again.as_object().unwrap().clone());
             save(ctx, &all)?;
         }
+        extra["errors"] = json!(errors);
         return fail_with(format!("{brief} fails its check:\n- {list}"), extra);
     }
     // ST-5: the low-risk, easy-to-verify items as a batch spec.

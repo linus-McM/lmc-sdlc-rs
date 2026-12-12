@@ -194,8 +194,9 @@ fn detect(ctx: &Ctx, feats: &mut [Feature], win: &[usize]) -> Vec<usize> {
             continue;
         };
         let same = diff.trim().is_empty();
-        let touched = on(&["rev-list", "-n1", &range]).is_some_and(|o| !o.trim().is_empty());
-        let how = if same && touched {
+        let touched =
+            same && on(&["rev-list", "-n1", &range]).is_some_and(|o| !o.trim().is_empty());
+        let how = if touched {
             Some(json!({"how": "content"}))
         } else if same {
             unlanded.push(i);

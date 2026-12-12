@@ -915,7 +915,7 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
         );
     }
     // A finished stream gives up its place, unless lmc still asks about it.
-    let over = |st: &State| st.phase == "done" && st.watch.is_none() && !st.learn;
+    let over = |st: &State| st.phase == "done" && !st.lingers();
     for (c, _) in ctx.features().iter().filter(|f| over(&f.1)) {
         c.forget();
     }

@@ -86,6 +86,11 @@ fn absolute(ctx: &Ctx, p: &str) -> PathBuf {
     })
 }
 
+/// The file an Edit, Write or NotebookEdit names.
+fn edited(ti: &Value) -> Option<&str> {
+    ti["file_path"].as_str().or(ti["notebook_path"].as_str())
+}
+
 /// The feature a hook event is about when several are active (PS-3): the one a question, a file
 /// or a command names, then the one of the session. With it, why the edit the event carries is
 /// not this session's to make (PS-6).
@@ -99,11 +104,7 @@ fn bind(ctx: Ctx, ev: &Value) -> (Ctx, Option<String>) {
     // The feature whose folder under `lmc/` or whose worktree the path is in.
     let owner = |p: &str| {
         let abs = absolute(&ctx, p);
-        let work = ctx
-            .root
-            .canonicalize()
-            .unwrap_or(ctx.root.clone())
-            .join(WORK);
+        let work = ctx.root.join(WORK);
         let planned = abs.strip_prefix(work).ok().and_then(|r| r.iter().next());
         let planned = feats
             .iter()
@@ -142,7 +143,7 @@ fn bind(ctx: Ctx, ev: &Value) -> (Ctx, Option<String>) {
             all.find(|f| asks(&f.1)).map(|f| f.1.slug.clone())
         }
         "Edit" | "Write" | "NotebookEdit" => {
-            let path = ti["file_path"].as_str().or(ti["notebook_path"].as_str());
+            let path = edited(ti);
             let theirs = path.and_then(owner);
             if let (Some(p), Some(o), Some(m)) = (path, &theirs, &mine) {
                 foreign = (o != m).then(|| {
@@ -522,7 +523,7 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
 /// Why Edit, Write or NotebookEdit may not write the file it names, if it may not, and the
 /// project-relative file when the reason is a code edit before approval.
 fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<String>)> {
-    let path = ti["file_path"].as_str().or(ti["notebook_path"].as_str())?;
+    let path = edited(ti)?;
     let found = locate(ctx, path);
     if found.is_none() {
         // Outside the project: only Worktrunk's own configuration is lmc's concern there.
@@ -687,7 +688,7 @@ fn post_edit(ctx: &Ctx, ev: &Value) -> Res<i32> {
         return Ok(0);
     }
     let ti = &ev["tool_input"];
-    let Some(path) = ti["file_path"].as_str().or(ti["notebook_path"].as_str()) else {
+    let Some(path) = edited(ti) else {
         return Ok(0);
     };
     let Some((r, in_tree)) = locate(ctx, path) else {
@@ -1510,9 +1511,7 @@ pub fn run(name: &str) -> i32 {
     let ctx = crate::experiment::rebind(ctx, &ev);
     if !ctx.has_state() && name != "session-start" {
         // No feature, and the ladder is still lmc's: `lmc ladder set` changes it, no tool does.
-        let ti = &ev["tool_input"];
-        let path = ti["file_path"].as_str().or(ti["notebook_path"].as_str());
-        let why = path
+        let why = edited(&ev["tool_input"])
             .filter(|_| name == "pre-tool")
             .and_then(|p| locate(&ctx, p))
             .and_then(|(r, _)| gate_owned(&r));

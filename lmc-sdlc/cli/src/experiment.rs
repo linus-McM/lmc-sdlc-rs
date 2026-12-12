@@ -2,7 +2,7 @@
 //! worktree of its own, and a funnel of stages cuts them down to one winner or none. Code reads,
 //! ranks and cuts; no agent judges a variant.
 
-use crate::ctx::{epoch, fail, io, run_shell, tail, Ctx, Res, State, Worktree};
+use crate::ctx::{epoch, fail, io, read_number, run_shell, tail, Ctx, Res, State, Worktree};
 use crate::decide;
 use crate::flow::{n, next_cmd, CLI};
 use crate::plan::{self, Choice, Criterion, Plan, Question, Stage, Variant};
@@ -649,18 +649,12 @@ pub fn step(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Option<Value>> {
                     (c.read.as_ref().filter(|_| c.kind == "number"), tree)
                 {
                     let command = read.replace("{variant}", &v.id);
-                    let (code, out) = run_shell(Path::new(&dir), &command, 600);
-                    match out.trim().parse::<f64>() {
-                        Ok(value) if code == 0 => {
+                    match read_number(Path::new(&dir), &command) {
+                        Ok(value) => {
                             read_in(ctx, st, &stage.stage, &v.id, &c.id, Some(value));
                             continue;
                         }
-                        _ => {
-                            intro = format!(
-                                "`{command}` printed no number (exit {code}): {}",
-                                tail(&out, 3)
-                            )
-                        }
+                        Err(why) => intro = why,
                     }
                 }
                 exp(st).asking = Some((v.id.clone(), c.id.clone(), stage.stage.clone()));

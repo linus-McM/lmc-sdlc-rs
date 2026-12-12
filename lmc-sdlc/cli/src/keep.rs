@@ -1,7 +1,7 @@
 //! Keep or kill (spec 04 §12). A finished feature with a `keep` rule is watched until its
 //! decide-by date; then code compares a reading with the threshold. No agent takes part.
 
-use crate::ctx::{epoch, fail, io, now, run_shell, secs, tail, Ctx, Res, State, Watch};
+use crate::ctx::{epoch, fail, io, now, read_number, secs, Ctx, Res, State, Watch};
 use crate::decide;
 use crate::flow::{n, CLI};
 use crate::plan::{Keep, Plan};
@@ -48,18 +48,10 @@ pub fn step(ctx: &Ctx, st: &mut State, plan: &Plan) -> Option<Value> {
         return None;
     }
     if w.verdict.is_none() {
-        let read = keep
-            .read
-            .as_ref()
-            .map(|c| (c, run_shell(&ctx.tree, c, 600)));
-        let value = read
-            .as_ref()
-            .filter(|(_, (code, _))| *code == 0)
-            .and_then(|(_, (_, out))| out.trim().parse::<f64>().ok());
+        let read = keep.read.as_ref().map(|c| read_number(&ctx.tree, c));
+        let value = read.as_ref().and_then(|r| r.as_ref().ok().copied());
         if value.is_none() && on_time(ctx, &w) {
-            let intro = read.map_or(String::new(), |(c, (code, out))| {
-                format!("`{c}` printed no number (exit {code}): {}", tail(&out, 3))
-            });
+            let intro = read.and_then(Result::err).unwrap_or_default();
             return Some(decide::ask(
                 ctx,
                 st,
@@ -202,15 +194,11 @@ pub fn log(ctx: &Ctx, st: &State, entry: &str) -> Res<()> {
 /// Where the keep rule of a finished feature stands, from its rows since `init`.
 pub fn line(ctx: &Ctx, st: &State) -> Option<String> {
     let led = ctx.ledger_of(&st.slug);
-    let row = led
-        .iter()
-        .rev()
-        .take_while(|r| r["gate"] != "init")
-        .find(|r| {
-            ["watch", "keep", "override", "kill"]
-                .iter()
-                .any(|g| r["gate"] == *g)
-        })?;
+    let row = led.iter().rev().find(|r| {
+        ["watch", "keep", "override", "kill"]
+            .iter()
+            .any(|g| r["gate"] == *g)
+    })?;
     let detail = row["detail"].as_str().unwrap_or("");
     Some(match (row["gate"].as_str()?, row["result"] == "pass") {
         ("watch", _) => format!(

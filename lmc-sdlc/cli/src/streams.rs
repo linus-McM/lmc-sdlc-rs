@@ -194,9 +194,15 @@ pub fn integrate(ctx: &Ctx, st: &State) {
         .filter(|f| {
             let at = |rev: &str| git(&["show", &format!("{rev}:./{f}")]);
             let mine = ctx.tree.join(f);
+            if !ours.contains(*f) {
+                // A file this feature did not change conflicts only when both sides added it.
+                return fs::read_to_string(&mine).is_ok_and(|mine| {
+                    at(&fork).is_none() && at(base).is_some_and(|new| new != mine)
+                });
+            }
             match (at(&fork), at(base), fs::read_to_string(&mine).ok()) {
                 // Both sides changed it: git merges the three versions.
-                (Some(old), Some(new), Some(_)) if ours.contains(*f) => {
+                (Some(old), Some(new), Some(_)) => {
                     let written = fs::write(&old_file, old).and(fs::write(&their_file, new));
                     let (mine, old, new) = (
                         mine.to_string_lossy(),
@@ -208,7 +214,7 @@ pub fn integrate(ctx: &Ctx, st: &State) {
                 // Both sides added it.
                 (None, Some(new), Some(mine)) => new != mine,
                 // One side deleted what the other changed.
-                (Some(_), None, Some(_)) | (Some(_), Some(_), None) => ours.contains(*f),
+                (Some(_), None, Some(_)) | (Some(_), Some(_), None) => true,
                 _ => false,
             }
         })

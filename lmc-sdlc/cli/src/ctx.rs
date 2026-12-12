@@ -343,6 +343,13 @@ pub struct State {
     pub reask: Option<Pending>,
 }
 
+impl State {
+    /// Finished, and lmc still asks about it: the keep rule is open, or the lesson of the kill is.
+    pub fn lingers(&self) -> bool {
+        self.phase == "done" && (self.watch.is_some() || self.learn)
+    }
+}
+
 /// A finished feature under its keep rule (spec 04, section 12).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Watch {
@@ -436,11 +443,10 @@ fn load(file: &Path) -> Option<State> {
     serde_json::from_str(&fs::read_to_string(file).ok()?).ok()
 }
 
-/// Where the code of the feature in `file` is: its worktree, or `root`.
-fn tree_of(file: &Path, root: &Path) -> PathBuf {
-    load(file)
-        .and_then(|st| st.worktree)
-        .map(|w| PathBuf::from(w.dir))
+/// Where the code of a feature is: its worktree, or `root`.
+fn tree_of(st: Option<&State>, root: &Path) -> PathBuf {
+    st.and_then(|st| st.worktree.as_ref())
+        .map(|w| PathBuf::from(&w.dir))
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or_else(|| root.to_path_buf())
 }
@@ -474,7 +480,7 @@ impl Ctx {
         let file = gate.join(MAIN);
         // A feature that is built in a worktree: its code is there, lmc's own files stay here.
         Ctx {
-            tree: tree_of(&file, &root),
+            tree: tree_of(load(&file).as_ref(), &root),
             root,
             gate,
             file,
@@ -483,10 +489,16 @@ impl Ctx {
 
     /// The same project, for the feature whose state is in `file`.
     fn bound(&self, file: PathBuf) -> Ctx {
+        let st = load(&file);
+        self.bound_to(file, st.as_ref())
+    }
+
+    /// `bound`, with the state of `file` already read.
+    fn bound_to(&self, file: PathBuf, st: Option<&State>) -> Ctx {
         Ctx {
             root: self.root.clone(),
             gate: self.gate.clone(),
-            tree: tree_of(&file, &self.root),
+            tree: tree_of(st, &self.root),
             file,
         }
     }
@@ -553,7 +565,7 @@ impl Ctx {
         files.extend(self.streams());
         files
             .into_iter()
-            .filter_map(|f| load(&f).map(|st| (self.bound(f), st)))
+            .filter_map(|f| load(&f).map(|st| (self.bound_to(f, Some(&st)), st)))
             .collect()
     }
 
@@ -567,7 +579,7 @@ impl Ctx {
     /// is. They hold no stream slot and no claim.
     pub fn watching(&self) -> Vec<(Ctx, State)> {
         let mut all = self.features();
-        all.retain(|(_, st)| st.phase == "done" && (st.watch.is_some() || st.learn));
+        all.retain(|(_, st)| st.lingers());
         all
     }
 
@@ -575,8 +587,11 @@ impl Ctx {
     /// keeps a state file of its own.
     pub fn park(&self) -> Res<()> {
         match load(&self.main_path()) {
-            Some(st) if st.phase == "done" && (st.watch.is_some() || st.learn) => self
-                .bound(self.gate.join(STREAMS).join(format!("{}.json", st.slug)))
+            Some(st) if st.lingers() => self
+                .bound_to(
+                    self.gate.join(STREAMS).join(format!("{}.json", st.slug)),
+                    Some(&st),
+                )
                 .save(&st),
             _ => Ok(()),
         }
@@ -663,7 +678,8 @@ impl Ctx {
             ".checkpoint/state.json is not valid",
             serde_json::from_str(&text),
         )?;
-        st.named = self.resolve(None).map_or(true, |c| c.file != self.file);
+        // One feature at most is the one in `state.json`: no command needs its name.
+        st.named = !self.single() && self.resolve(None).map_or(true, |c| c.file != self.file);
         Ok(st)
     }
 
@@ -1244,6 +1260,18 @@ fn kill_group(pgid: u32) {
 
 #[cfg(not(unix))]
 fn kill_group(_pgid: u32) {}
+
+/// The number `command` prints, or why there is none.
+pub fn read_number(dir: &Path, command: &str) -> Result<f64, String> {
+    let (code, out) = run_shell(dir, command, 600);
+    let value = out.trim().parse().ok().filter(|_| code == 0);
+    value.ok_or_else(|| {
+        format!(
+            "`{command}` printed no number (exit {code}): {}",
+            tail(&out, 3)
+        )
+    })
+}
 
 /// Run a shell command in the project root with a timeout; returns (exit code, combined output).
 ///
