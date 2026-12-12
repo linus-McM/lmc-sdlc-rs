@@ -2340,7 +2340,12 @@ fn the_signoff_question_shows_a_long_finding_whole() {
     assert!(len > 200 && len <= 300, "{len}");
     let r = Repo::new();
     let q = question(&to_signoff_with(&r, long));
-    assert!(q.contains(&format!("{long}.\nLedger:")), "{q}");
+    assert!(
+        q.contains(&format!(
+            "{long}.\nChecks prove 2 of 2 requirements.\nLedger:"
+        )),
+        "{q}"
+    );
     assert!(!q.contains('…'), "{q}");
 
     let longer = format!(
@@ -2348,7 +2353,7 @@ fn the_signoff_question_shows_a_long_finding_whole() {
     );
     let r = Repo::new();
     let q = question(&to_signoff_with(&r, &longer));
-    assert!(q.contains("…\nLedger:"), "{q}");
+    assert!(q.contains("…\nChecks prove"), "{q}");
     assert!(!q.contains("…."), "{q}");
     let led = ledger(&r);
     let row = led
@@ -3292,12 +3297,19 @@ fn the_signoff_brief_lists_each_finding_once_with_relative_paths() {
             "2 review findings not fixed:",
             "- [T1 nit README.md:17] The README example omits the --week flag.",
             "- [FINAL nit greet.sh:1] greet.sh has no shebang line.",
-            lines[5],
+            "Checks prove 2 of 2 requirements.",
+            lines[6],
+            lines[7],
+            lines[8],
         ],
         "{q}"
     );
     assert!(
-        lines[5].starts_with("Ledger: .checkpoint/log.jsonl. [lmc signoff-"),
+        lines[6].starts_with("- R1: T1 `test -f greet.sh` pass, files "),
+        "{q}"
+    );
+    assert!(
+        lines[8].starts_with("Ledger: .checkpoint/log.jsonl. [lmc signoff-"),
         "{q}"
     );
     assert!(!q.contains(&r.path("")), "no absolute path: {q}");
@@ -9833,7 +9845,7 @@ fn a_plan_without_ambition_verify_or_collateral_is_rejected() {
         p.contains("R1: a human requirement needs `judged_by`"),
         "{p}"
     );
-    assert!(p.contains("so the plan needs a `exposure` block"), "{p}");
+    assert!(p.contains("R1, R2 are hard to verify at tier 0, so the change ships small: add an `exposure` block whose"), "{p}");
 
     let p = rejected(json!({"user_facing": null}));
     assert!(p.contains("user_facing is missing"), "{p}");
@@ -9988,7 +10000,10 @@ fn a_built_check_is_used_and_one_stretch_is_asked() {
         "{q}"
     );
     assert!(q.contains(" From the stretch: R2."), "{q}");
-    assert!(q.contains(" Verify: 2 check (easy to verify)."), "{q}");
+    assert!(
+        q.contains(" Verify: 2 check. Route: batch (low risk, easy to verify)."),
+        "{q}"
+    );
 }
 
 /// AT-VF2: the human judges a `human` requirement at sign-off; Fail returns its tasks with their words.
@@ -9997,10 +10012,11 @@ fn the_human_judges_a_human_requirement_at_signoff() {
     let r = Repo::new();
     r.approved(json!({"tasks": one_task(), "requirements": [
         {"id": "R1", "text": "greet reads well", "verify": "human", "judged_by": "Run greet.sh: the greeting is one friendly line."},
-        {"id": "R2", "text": "greet exits 0"}]}));
+        {"id": "R2", "text": "greet exits 0"}],
+        "exposure": {"cohort": "the team"}, "keep": {"metric": "greetings read"}}));
     let m = r.lmc(&["status"])["message"].as_str().unwrap().to_string();
     assert!(
-        m.contains("\nVerify: 1 check, 1 human (hard to verify)."),
+        m.contains("\nVerify: 1 check, 1 human. Route: ship small (low risk, hard to verify)."),
         "{m}"
     );
     let to_judge = || {
@@ -10106,4 +10122,86 @@ fn a_check_that_writes_no_evidence_fails() {
         json!({"tool_name": "Write", "tool_input": {"file_path": r.path("shot.png")}}),
     );
     assert!(rows(&ledger(&r), "plan-sync").is_empty(), "{h}");
+}
+
+/// AT-RT1, AT-RT2: what a plan that is hard to verify carries is set by its risk.
+#[test]
+fn the_routing_grid_rejects_a_plan_that_lacks_what_its_quadrant_needs() {
+    let signal = json!([{"id": "R1", "text": "greet prints hello"}, {"id": "R2", "text": "people greet more", "verify": "signal"}]);
+    let p = rejected(json!({"tier": 1, "requirements": signal, "keep": {"metric": "greetings"}}));
+    assert!(
+        p.contains("R2 is hard to verify at tier 1, so the change ships small: add an `exposure` block whose `cohort`"),
+        "{p}"
+    );
+    assert!(!p.contains("add a `keep` block"), "{p}");
+    let p = rejected(json!({"tier": 2, "requirements": signal, "kind": "batch"}));
+    assert!(
+        p.contains("R2: verify \"signal\" is not for a tier 2 plan"),
+        "{p}"
+    );
+    assert!(
+        p.contains("a tier 2 plan is never a batch or an experiment"),
+        "{p}"
+    );
+
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({"tier": 1, "requirements": signal, "keep": {"metric": "greetings"}, "exposure": {"cohort": "staff"}}));
+    let q = question(&r.to_ready());
+    assert!(
+        q.contains(" Verify: 1 check, 1 signal. Route: ship small (low risk, hard to verify)."),
+        "{q}"
+    );
+    let md = fs::read_to_string(r.root.join("lmc/add-greeting/plan.md")).unwrap();
+    assert!(
+        md.contains("\nVerify: 1 check, 1 signal. Route: ship small (low risk, hard to verify).\n"),
+        "{md}"
+    );
+}
+
+/// AT-RT3: high risk and easy to verify: the brief shows the evidence of each requirement, and
+/// the tier's two sign-offs are asked.
+#[test]
+fn a_tier_2_brief_has_one_evidence_line_per_requirement() {
+    let r = Repo::new();
+    r.approved(json!({"tier": 2}));
+    r.write("greet.sh", "echo hello\n");
+    for id in ["T1", "T2"] {
+        r.lmc(&["next"]);
+        r.lmc(&["task", "check", id]);
+        r.lmc(&["next"]);
+        r.review(id, "PASS", &[]);
+    }
+    r.lmc(&["next"]);
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    assert!(
+        q.contains("Tier 2 needs 2 sign-offs from different people."),
+        "{q}"
+    );
+    let led = ledger(&r);
+    let sha = |task: &str| {
+        let row = rows(&led, "task-check")
+            .into_iter()
+            .rfind(|l| l["task"] == task)
+            .unwrap();
+        row["files_sha"].as_str().unwrap()[..12].to_string()
+    };
+    let lines = format!(
+        "\nChecks prove 2 of 2 requirements.\n- R1: T1 `test -f greet.sh` pass, files {}\n- R2: T2 `sh greet.sh | grep -q hello` pass, files {}\nLedger: ",
+        sha("T1"),
+        sha("T2")
+    );
+    assert!(q.contains(&lines), "{q}");
+    r.answer(&v, "Ada");
+    let v = r.lmc(&["next"]);
+    assert!(
+        question(&v).contains("Tier 2 needs 1 more sign-off, from someone other than Ada."),
+        "{v}"
+    );
+    r.answer(&v, "Grace");
+    assert_eq!(kinds(&r.lmc(&["next"])), ["done"]);
 }

@@ -37,6 +37,11 @@ impl Req {
         self.verify.as_deref() == Some("human")
     }
 
+    /// True when something other than a check proves the requirement.
+    pub fn hard(&self) -> bool {
+        self.verify.as_deref().is_some_and(|m| m != "check")
+    }
+
     /// The stretch question's requirement: its `spec` names the stretch (`Stretch S1`).
     pub fn stretch(&self) -> bool {
         STRETCH_REQ.is_match(&self.spec)
@@ -284,6 +289,7 @@ pub struct Ambition {
     pub piles: Vec<Pile>,
 }
 
+const KINDS: [&str; 3] = ["feature", "batch", "experiment"];
 /// The verify modes: how one requirement is proven.
 pub const MODES: [&str; 4] = ["check", "exposure", "signal", "human"];
 /// The piles, and the heading the human reads each under.
@@ -304,6 +310,9 @@ static STRETCH_REQ: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bStretch S\
 pub struct Plan {
     #[serde(default)]
     pub title: String,
+    /// One of `KINDS`. The human chooses it; without it the plan is a feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     #[serde(default)]
     pub tier: Option<i64>,
     #[serde(default)]
@@ -357,9 +366,15 @@ impl Plan {
         self.tier.unwrap_or(1)
     }
 
-    /// How many requirements each verify mode proves, and whether one is hard to verify:
-    /// `2 check, 1 human (hard to verify)`. `None` for a plan of 0.6, which states no mode.
-    pub fn verify_text(&self) -> Option<String> {
+    /// True when something other than a check proves one of the requirements.
+    pub fn hard(&self) -> bool {
+        self.requirements.iter().any(Req::hard)
+    }
+
+    /// How many requirements each verify mode proves, and the quadrant of the routing grid that
+    /// the tier and the modes give: `Verify: 2 check, 1 human. Route: human time (high risk, hard
+    /// to verify).` `None` for a plan of 0.6, which states no mode.
+    pub fn routing(&self) -> Option<String> {
         let count = |m: &str| {
             let of = |r: &&Req| r.verify.as_deref() == Some(m);
             self.requirements.iter().filter(of).count()
@@ -370,14 +385,13 @@ impl Plan {
             .filter(|(_, c)| *c > 0)
             .map(|(m, c)| format!("{c} {m}"))
             .collect();
-        let hard = modes.len() > usize::from(count("check") > 0);
-        (!modes.is_empty()).then(|| {
-            format!(
-                "{} ({} to verify)",
-                modes.join(", "),
-                if hard { "hard" } else { "easy" }
-            )
-        })
+        let route = match (self.tier() >= 2, self.hard()) {
+            (false, false) => "batch (low risk, easy to verify)",
+            (false, true) => "ship small (low risk, hard to verify)",
+            (true, false) => "review evidence (high risk, easy to verify)",
+            (true, true) => "human time (high risk, hard to verify)",
+        };
+        (!modes.is_empty()).then(|| format!("Verify: {}. Route: {route}.", modes.join(", ")))
     }
 
     /// The piles as the human reads them: each heading that has entries, and its lines. An
@@ -785,16 +799,51 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
             ));
         }
     }
-    for (mode, block, present) in [
-        ("exposure", "exposure", p.exposure.is_some()),
-        ("signal", "keep", p.keep.is_some()),
-    ] {
-        let needs = |r: &Req| r.verify.as_deref() == Some(mode);
-        if !present && p.requirements.iter().any(needs) {
+    // The routing grid: what a plan that is hard to verify must carry, by its risk.
+    let hard: Vec<&str> = p
+        .requirements
+        .iter()
+        .filter(|r| r.hard())
+        .map(|r| r.id.as_str())
+        .collect();
+    if p.tier() >= 2 {
+        for r in p.requirements.iter().filter(|r| r.hard() && !r.by_human()) {
             e.push(format!(
-                "a requirement has verify {mode:?}, so the plan needs a `{block}` block"
+                "{}: verify {:?} is not for a tier 2 plan, where the human judges what no check proves: use \
+                 `human` with `judged_by`",
+                r.id,
+                r.verify.as_deref().unwrap_or_default()
             ));
         }
+        if matches!(p.kind.as_deref(), Some("batch" | "experiment")) {
+            e.push(
+                "a tier 2 plan is never a batch or an experiment: the human starts it as a feature"
+                    .into(),
+            );
+        }
+    } else if !hard.is_empty() {
+        let why = format!(
+            "{} hard to verify at tier {}, so the change ships small",
+            match hard.as_slice() {
+                [one] => format!("{one} is"),
+                many => format!("{} are", many.join(", ")),
+            },
+            p.tier()
+        );
+        let cohort = p.exposure.as_ref().and_then(|x| x["cohort"].as_str());
+        if !cohort.is_some_and(|c| !c.trim().is_empty()) {
+            e.push(format!(
+                "{why}: add an `exposure` block whose `cohort` names who gets it first"
+            ));
+        }
+        if p.keep.is_none() {
+            e.push(format!(
+                "{why}: add a `keep` block, the rule that decides whether the change stays"
+            ));
+        }
+    }
+    if p.kind.as_deref().is_some_and(|k| !KINDS.contains(&k)) {
+        e.push(format!("kind is one of {}", KINDS.join(", ")));
     }
     let mut tids = HashSet::new();
     for t in &p.tasks {
@@ -1264,6 +1313,8 @@ pub fn render_md(p: &Plan, title: &str, answers: &BTreeMap<String, Answer>) -> S
             "Tier {} · generated by lmc from plan.json — do not edit",
             p.tier()
         ),
+        String::new(),
+        p.routing().unwrap_or_default(),
         String::new(),
         "## Requirements".into(),
         String::new(),

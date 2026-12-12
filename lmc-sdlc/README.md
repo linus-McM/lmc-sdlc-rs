@@ -207,6 +207,7 @@ With [Worktrunk](https://worktrunk.dev/) (`wt`) installed, `lmc init` gives the 
 - Every requirement states `verify`: `check`, `exposure`, `signal` or `human`. You judge each `human` requirement at sign-off, Pass or Fail; Fail returns its tasks with your words. `lmc status` and the approval question count the modes.
 - A task's `evidence` files must be written by its check on every run.
 - Every plan states `user_facing`. A user-facing plan has a `collateral` requirement or a `No collateral:` assumption.
+- **Routing.** `lmc` names the route from the tier and the verify modes: batch, ship small, review evidence or human time. A tier 0 or 1 plan that is hard to verify needs `exposure.cohort` and `keep`; at tier 2 a hard requirement is `human`, and the sign-off brief shows each requirement's check, result, file hash and evidence.
 
 ## Files
 

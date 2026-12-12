@@ -3257,9 +3257,37 @@ fn signoff_brief(ctx: &Ctx, st: &State, plan: &Plan, shown: Option<usize>, full:
     if !ran.is_empty() {
         s += &format!("\nIrreversible actions done: {}.", ran.join(", "));
     }
+    // What no check proves comes first: it is what the human's name stands for.
+    let hard: Vec<String> = plan
+        .requirements
+        .iter()
+        .filter(|r| r.hard())
+        .map(|r| {
+            let by = if r.by_human() {
+                "you judged it met".to_string()
+            } else {
+                format!(
+                    "{} proves it after the build",
+                    r.verify.as_deref().unwrap_or_default()
+                )
+            };
+            format!("\n- {} ({by}): {}", r.id, plain(&r.text, 160))
+        })
+        .collect();
+    if !hard.is_empty() {
+        s += &format!(
+            "\nNo check proves {}:{}",
+            n(hard.len(), "requirement"),
+            hard.concat()
+        );
+    }
     let findings = open_findings(&led, st);
     if findings.is_empty() {
-        s += " No open findings.";
+        s += if hard.is_empty() {
+            " No open findings."
+        } else {
+            "\nNo open findings."
+        };
     } else {
         s += &format!("\n{} not fixed:", n(findings.len(), "review finding"));
         let shown = shown.unwrap_or(findings.len());
@@ -3298,15 +3326,82 @@ fn signoff_brief(ctx: &Ctx, st: &State, plan: &Plan, shown: Option<usize>, full:
             );
         }
     }
-    let evidence: Vec<&str> = plan
-        .tasks
-        .iter()
-        .flat_map(|t| t.evidence.iter().map(String::as_str))
-        .collect();
-    if !evidence.is_empty() {
-        s += &format!("\nEvidence the checks wrote: {}.", evidence.join(", "));
+    s += &format!(
+        "\nChecks prove {} of {}.",
+        plan.requirements.iter().filter(|r| !r.hard()).count(),
+        n(plan.requirements.len(), "requirement")
+    );
+    // High risk and easy to verify: the human reviews the evidence, one line per requirement.
+    if plan.tier() >= 2 && hard.is_empty() {
+        let lines = evidence_lines(st, plan, &led);
+        let shown = shown.unwrap_or(lines.len()).min(lines.len());
+        s += &lines[..shown].concat();
+        if lines.len() > shown {
+            s += &format!("\nAnd {} more in {full}.", lines.len() - shown);
+        }
+    } else {
+        let evidence: Vec<&str> = plan
+            .tasks
+            .iter()
+            .flat_map(|t| t.evidence.iter().map(String::as_str))
+            .collect();
+        if !evidence.is_empty() {
+            s += &format!("\nEvidence the checks wrote: {}.", evidence.join(", "));
+        }
     }
     s + &format!("\nLedger: {}.", ctx.rel(&ctx.ledger_path()))
+}
+
+/// One line per requirement: the check that proves it, the check's result, the hash of the
+/// files it ran on, and the evidence it wrote. A global requirement is proven by the final checks.
+fn evidence_lines(st: &State, plan: &Plan, led: &[Value]) -> Vec<String> {
+    let sha = |r: &Value| {
+        r["files_sha"]
+            .as_str()
+            .unwrap_or("?")
+            .chars()
+            .take(12)
+            .collect::<String>()
+    };
+    let proof = |row: Option<&Value>| match row {
+        Some(r) => format!("{}, files {}", r["result"].as_str().unwrap_or("?"), sha(r)),
+        None => "not run".to_string(),
+    };
+    let verify = st
+        .verify_seq
+        .and_then(|seq| led.iter().find(|r| r["seq"].as_u64() == Some(seq)));
+    let of_task = |t: &plan::Task| {
+        let check = if t.check.chars().count() <= BRIEF_CHECK_MAX && !t.check.contains('\n') {
+            format!("`{}`", t.check)
+        } else {
+            "check in plan.md".to_string()
+        };
+        let mut s = format!(
+            "{} {check} {}",
+            t.id,
+            proof(last(led, "task-check", &t.id, None))
+        );
+        if !t.evidence.is_empty() {
+            s += &format!(", evidence {}", t.evidence.join(", "));
+        }
+        s
+    };
+    plan.requirements
+        .iter()
+        .map(|r| {
+            let by: Vec<String> = plan
+                .tasks
+                .iter()
+                .filter(|t| t.req.contains(&r.id))
+                .map(of_task)
+                .collect();
+            if by.is_empty() {
+                format!("\n- {}: the final checks {}", r.id, proof(verify))
+            } else {
+                format!("\n- {}: {}", r.id, by.join("; "))
+            }
+        })
+        .collect()
 }
 
 /// How often the human withdrew an approval, and the changes they asked for after the first time.
@@ -3684,8 +3779,8 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
             )
         });
     }
-    if let Some(modes) = plan.verify_text() {
-        s += &format!(" Verify: {modes}.");
+    if let Some(routing) = plan.routing() {
+        s += &format!(" {routing}");
     }
     let head = std::mem::take(&mut s);
     // After a replan the question says what the new plan removes, adds and builds again: the
@@ -4912,7 +5007,7 @@ pub fn cmd_status(ctx: &Ctx, _args: &[String]) -> Res<Value> {
         let (errors, open, _) = plan::triage(p, &st.answers);
         errors.is_empty().then_some((p.tasks.len(), open.len()))
     });
-    let verify = plan.and_then(|p| p.verify_text());
+    let routing = plan.and_then(|p| p.routing());
     // `returns` is what the ledger counts over the whole feature, as in the sign-off brief and
     // the final report.
     let led = ctx.ledger_of(&st.slug);
@@ -4936,10 +5031,10 @@ pub fn cmd_status(ctx: &Ctx, _args: &[String]) -> Res<Value> {
             w.path, w.branch
         );
     }
-    if let Some(modes) = &verify {
-        message += &format!("\nVerify: {modes}.");
+    if let Some(routing) = &routing {
+        message += &format!("\n{routing}");
     }
-    let mut v = json!({"ok": true, "active": st.phase != "done", "message": message, "verify": verify,
+    let mut v = json!({"ok": true, "active": st.phase != "done", "message": message, "routing": routing,
               "slug": st.slug, "title": st.title, "phase": st.phase,
               "tasks": tasks, "done": done, "total": st.tasks.len(), "signoffs": st.signoffs,
               "planned_tasks": draft.map(|d| d.0), "open_questions": draft.map(|d| d.1),
