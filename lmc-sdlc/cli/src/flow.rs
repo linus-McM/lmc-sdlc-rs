@@ -194,7 +194,7 @@ fn guard_tamper(ctx: &Ctx, st: &State) -> Res<()> {
 
 /// An agent runs in the foreground: the loop goes on only when its result is back. An agent in
 /// the background is still at work when `lmc next` runs again, which would start it a second time.
-fn agent(agent: &str, description: &str, prompt: String) -> Value {
+pub(crate) fn agent(agent: &str, description: &str, prompt: String) -> Value {
     json!({"kind": "agent", "agent": format!("lmc-sdlc:{agent}"), "description": description, "prompt": prompt,
            "run_in_background": false})
 }

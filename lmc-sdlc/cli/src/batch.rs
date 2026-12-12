@@ -23,7 +23,7 @@ const REASONS: [&str; 6] = [
     "conflict",
     "collision",
 ];
-const QUADRANTS: [&str; 4] = ["batch", "ship-small", "review-evidence", "human-time"];
+pub(crate) const QUADRANTS: [&str; 4] = ["batch", "ship-small", "review-evidence", "human-time"];
 /// What the planner is told about the plan of a batch.
 pub const PLANNER: &str = "\nKind: batch. Set `\"kind\": \"batch\"`. Each top-level list item of spec.md is built or left \
     out, once. A built item is one requirement (`verify`: `check`) and one task that cites it alone, with `item` \
@@ -34,19 +34,23 @@ pub const PLANNER: &str = "\nKind: batch. Set `\"kind\": \"batch\"`. Each top-le
 static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:[-*+]|\d+[.)])\s+").unwrap());
 
 /// An item as the plan and the spec name it: the line without its list marker.
-fn bare(line: &str) -> &str {
+pub(crate) fn bare(line: &str) -> &str {
     MARKER.find(line).map_or(line, |m| &line[m.end()..]).trim()
+}
+
+/// The item a line lists, when the line is a top-level list item.
+pub(crate) fn listed(line: &str) -> Option<&str> {
+    MARKER.is_match(line).then(|| bare(line))
 }
 
 /// The items of a batch spec: its top-level list items, outside code fences (BT-2).
 pub fn items(spec: &str) -> Vec<String> {
     let mut fenced = false;
     spec.lines()
-        .filter(|l| {
+        .filter_map(|l| {
             fenced ^= l.starts_with("```");
-            !fenced && MARKER.is_match(l)
+            listed(l).filter(|_| !fenced).map(String::from)
         })
-        .map(|l| bare(l).to_string())
         .collect()
 }
 

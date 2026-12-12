@@ -11928,3 +11928,160 @@ fn a_testable_question_offers_to_build_each_option_and_compare() {
         "{v}"
     );
 }
+
+// ---------------------------------------------------------------- spec 04, increment 9
+
+const ROADMAP: &str = "# Roadmap\n\n- Faster search\n- Dark mode\n- Export to CSV\n";
+const GRID: &str =
+    "### batch\n- Dark mode\n- Export to CSV\n### ship-small\n- Faster search\n### review-evidence\n### human-time\n";
+
+/// A stretch brief for ROADMAP that passes its check when `grid` does.
+fn stretch_brief(grid: &str) -> String {
+    format!(
+        "## Rewritten roadmap\nAll three ship.\n\n## What would have to be true\n- Faster search: an index \
+         (verification).\n\n## Test instead of debate\n- Which index?\n  - Test: build both on the sample\n  \
+         - Criterion: p95 under 50 ms\n  - By: 2027-01-15\n\n## Checks to build\n- A latency check.\n\n\
+         ## Stop doing\n- Manual exports.\n\n## The new team\nSearch first.\n\n## Grid\n{grid}"
+    )
+}
+
+/// `lmc stretch roadmap.md`: the stretcher is sent, and the brief's path comes back.
+fn stretch(r: &Repo) -> String {
+    r.write("roadmap.md", ROADMAP);
+    let v = r.lmc(&["stretch", "roadmap.md"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:stretcher");
+    let brief = v["brief"].as_str().unwrap().to_string();
+    assert!(
+        brief.starts_with("lmc/stretch/2") && brief.ends_with("-roadmap.md"),
+        "{brief}"
+    );
+    let p = prompt(&v);
+    assert!(
+        p.contains(&format!("roadmap.md. Write the stretch brief {brief}.\n")),
+        "{p}"
+    );
+    assert!(p.contains("Give no estimate of time or effort"), "{p}");
+    assert_eq!(
+        v["after"],
+        format!("run `lmc stretch check {brief}` with the same lmc")
+    );
+    brief
+}
+
+/// AT-ST1, ST-4, ST-5: `lmc stretch check` names what a brief lacks and sends it back at most
+/// three times; a brief that passes gives the batch spec of its Grid.
+#[test]
+fn a_stretch_brief_that_leaves_an_item_out_of_the_grid_fails_its_check() {
+    let r = Repo::new();
+    let brief = stretch(&r);
+    let check = ["stretch", "check", brief.as_str()];
+    r.write(
+        &brief,
+        &stretch_brief(
+            "### batch\n- Export to CSV\n- Faster search\n### ship-small\n- Faster search\n",
+        ),
+    );
+    let v = r.lmc(&check);
+    assert_eq!(v["ok"], false, "{v}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("\n- item `Dark mode` is in no quadrant of the Grid"),
+        "{reason}"
+    );
+    assert!(
+        reason
+            .contains("\n- item `Faster search` is in 2 quadrants of the Grid: batch, ship-small"),
+        "{reason}"
+    );
+    assert_eq!(v["errors"].as_array().unwrap().len(), 2, "{v}");
+    assert!(
+        prompt(&v).contains("\n- item `Dark mode` is in no quadrant of the Grid\n"),
+        "{v}"
+    );
+
+    r.write(
+        &brief,
+        "## Rewritten roadmap\n\n## Grid\n### later\n- Dark mode\n## Test instead of debate\n- Which index?\n  \
+         - Test: build both\n  - By: soon\n",
+    );
+    let v = r.lmc(&check);
+    let reason = v["reason"].as_str().unwrap();
+    for part in [
+        "section `## Rewritten roadmap` is empty",
+        "section `## Stop doing` is missing",
+        "section `## Grid` is out of order",
+        "Grid heading `### later` is no quadrant: use batch, ship-small, review-evidence, human-time",
+        "Test instead of debate, entry 1 (Which index?) lacks a criterion (`Criterion:`), a decide-by date \
+         (`By: YYYY-MM-DD`)",
+    ] {
+        assert!(reason.contains(part), "{part}\n{reason}");
+    }
+    assert_eq!(kinds(&r.lmc(&check)), ["agent"]);
+    let v = r.lmc(&check);
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["actions"].is_null(), "{v}");
+
+    r.write(&brief, &stretch_brief(GRID));
+    let v = r.lmc(&check);
+    assert_eq!(v["ok"], true, "{v}");
+    let batch = brief.replace(".md", "-batch.md");
+    assert_eq!(
+        v["message"],
+        format!(
+            "Stretch brief: {brief}. Batch spec: {batch}. `/lmc-sdlc:plan {batch}` plans the batch; lmc starts \
+             no plan."
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(r.path(&batch)).unwrap(),
+        format!("# Batch from {brief}\n\n- Dark mode\n- Export to CSV\n")
+    );
+    assert!(!r.root.join(".checkpoint/state.json").exists());
+}
+
+/// AT-ST2, ST-1, ST-2: a stretcher writes under `lmc/stretch/` and nowhere else, with a feature
+/// active or with none, and the feature's state is as it was.
+#[test]
+fn a_stretcher_writes_only_under_lmc_stretch() {
+    let gated = |r: &Repo| {
+        let brief = stretch(r);
+        let tool = |agent: &str, tool: &str, input: Value| {
+            r.hook(
+                "pre-tool",
+                json!({"agent_type": agent, "agent_id": "s1", "tool_name": tool, "tool_input": input}),
+            )
+        };
+        let stretcher = "lmc-sdlc:stretcher";
+        assert_eq!(
+            tool(stretcher, "Write", json!({"file_path": r.path(&brief)})),
+            json!({})
+        );
+        for (name, input) in [
+            ("Write", json!({"file_path": r.path("greet.sh")})),
+            (
+                "Edit",
+                json!({"file_path": r.path("lmc/add-greeting/plan.json")}),
+            ),
+            ("Bash", json!({"command": "ls"})),
+        ] {
+            let h = tool(stretcher, name, input);
+            assert!(
+                deny_reason(&h)
+                    .contains("a stretcher writes its brief under lmc/stretch/ and nothing else"),
+                "{h}"
+            );
+        }
+    };
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let state = fs::read_to_string(r.root.join(".checkpoint/state.json")).unwrap();
+    gated(&r);
+    assert_eq!(
+        fs::read_to_string(r.root.join(".checkpoint/state.json")).unwrap(),
+        state
+    );
+    assert_eq!(kinds(&r.lmc(&["next"])), ["agent"]);
+
+    gated(&Repo::new());
+}

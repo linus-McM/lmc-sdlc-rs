@@ -174,7 +174,7 @@ fn locate(ctx: &Ctx, p: &str) -> Option<(String, bool)> {
     under(&ctx.root).map(|r| (r, false))
 }
 
-/// The role of the agent a hook event names: `worker`, `reviewer` or `planner` for the plugin's
+/// The role of the agent a hook event names: `worker`, `reviewer`, `planner` or `stretcher` for the plugin's
 /// agents (`lmc-sdlc:reviewer`), and empty for the coordinator, whose events name no agent.
 fn role(ev: &Value) -> &str {
     ev["agent_type"]
@@ -183,6 +183,26 @@ fn role(ev: &Value) -> &str {
         .rsplit(':')
         .next()
         .unwrap_or("")
+}
+
+/// A stretcher writes its brief under `lmc/stretch/` and nothing else (ST-2). Its events are about
+/// no feature (ST-1), so no other gate judges them. A connector's call is not judged: the agent
+/// reads with it where the project's hooks say so.
+fn stretcher(ctx: &Ctx, ev: &Value) -> i32 {
+    let brief = ev["tool_input"]["file_path"]
+        .as_str()
+        .and_then(|p| locate(ctx, p))
+        .is_some_and(|(r, in_tree)| {
+            !in_tree && r.starts_with(&format!("{}/", crate::stretch::DIR))
+        });
+    if brief
+        || ev["tool_name"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("mcp__"))
+    {
+        return 0;
+    }
+    deny("a stretcher writes its brief under lmc/stretch/ and nothing else")
 }
 
 /// The tools a reviewer never gets. Its agent file withholds them (`disallowedTools`); this gate
@@ -1427,6 +1447,13 @@ pub fn run(name: &str) -> i32 {
     let ctx = Ctx::discover();
     if !ctx.in_use() {
         return 0;
+    }
+    if role(&ev) == "stretcher" {
+        return if name == "pre-tool" {
+            stretcher(&ctx, &ev)
+        } else {
+            0
+        };
     }
     let (ctx, foreign) = bind(ctx, &ev);
     if let Some(why) = foreign.filter(|_| name == "pre-tool") {

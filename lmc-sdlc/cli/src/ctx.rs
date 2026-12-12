@@ -524,9 +524,9 @@ impl Ctx {
         all
     }
 
-    /// lmc keeps something here: a feature, the desk's question, or the ladder.
+    /// lmc keeps something here: a feature, the desk's question, the ladder, or a stretch brief.
     pub fn in_use(&self) -> bool {
-        [MAIN, DESK, LADDER]
+        [MAIN, DESK, LADDER, crate::stretch::STATE]
             .iter()
             .any(|f| self.gate.join(f).exists())
     }

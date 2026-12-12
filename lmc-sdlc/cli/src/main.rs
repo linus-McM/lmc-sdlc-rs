@@ -19,6 +19,7 @@ mod plan;
 mod settings;
 mod signals;
 mod streams;
+mod stretch;
 mod worktree;
 
 use ctx::{Ctx, Res};
@@ -120,6 +121,11 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
         "waiting                       every active feature and what it waits on",
     ),
     (
+        "stretch",
+        stretch::cmd_stretch,
+        "stretch <file> | stretch check <brief>   a stretch brief from a roadmap or a backlog",
+    ),
+    (
         "knowledge",
         knowledge::cmd_knowledge,
         "knowledge bootstrap|status|refresh|check|unhook   the code graph and the OKF bundle",
@@ -136,6 +142,7 @@ const REPO: &[&str] = &[
     "knowledge",
     "ladder",
     "waiting",
+    "stretch",
 ];
 
 /// The feature a command is about (PS-3).
