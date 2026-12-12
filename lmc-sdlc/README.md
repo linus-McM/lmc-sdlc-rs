@@ -209,6 +209,12 @@ With [Worktrunk](https://worktrunk.dev/) (`wt`) installed, `lmc init` gives the 
 - Every plan states `user_facing`. A user-facing plan has a `collateral` requirement or a `No collateral:` assumption.
 - **Routing.** `lmc` names the route from the tier and the verify modes: batch, ship small, review evidence or human time. A tier 0 or 1 plan that is hard to verify needs `exposure.cohort` and `keep`; at tier 2 a hard requirement is `human`, and the sign-off brief shows each requirement's check, result, file hash and evidence.
 
+## Impossible list
+
+- A task that reached the return cap and then left the plan unfinished (the feature was abandoned, or a replan dropped or changed the task) becomes an entry in `lmc/impossible/<id>.json`: the task as its worker read it, the spec, the check with its last result, the review findings and the returns. `lmc` asks you the cause and writes `lmc/IMPOSSIBLE.md`.
+- `lmc impossible` lists the entries, `show <id>` prints one, and `rerun <id> [better input]` starts the entry as a new feature. When that feature is done the entry is `solved`. `export` copies the list to `IMPOSSIBLE.md` at the project root after you confirm, and never while a feature is active.
+- A new session prints one line when open entries last ran on another model or an older `lmc`.
+
 ## Files
 
 | Path | Written by | Holds |
@@ -223,6 +229,7 @@ With [Worktrunk](https://worktrunk.dev/) (`wt`) installed, `lmc init` gives the 
 | `.checkpoint/log.jsonl` | `lmc` | The ledger. A `task-check` or `verify` row carries `files_sha`, a hash of the files it ran on: nothing is committed during a build, so the commit alone does not identify the code. |
 | `.checkpoint/lmc` | `lmc init` | A shim, so agents call the CLI by a fixed path |
 | `.claude/jobs/<slug>.yaml` | `lmc` at approval | The CHECKPOINT job manifest |
+| `lmc/impossible/<id>.json`, `lmc/IMPOSSIBLE.md` | `lmc` | The impossible list: one entry per task no run finished, and the list of them |
 | `lmc/knowledge/` | `lmc init`, then the post-commit job | The knowledge base (OKF v0.2): `index.md`, `log.md`, `modules/`, `hubs/`, `features/`, and `.state.json` (the commit it was built at, and which module concepts describe which file) |
 | `graphify-out/` | Graphify, run by `lmc` | The code graph. The edit gates ignore it, as they ignore `lmc/` |
 | `.git/hooks/post-commit` | `lmc init` | One marked block that re-indexes the knowledge base after a commit |

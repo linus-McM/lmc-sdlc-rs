@@ -10205,3 +10205,215 @@ fn a_tier_2_brief_has_one_evidence_line_per_requirement() {
     r.answer(&v, "Grace");
     assert_eq!(kinds(&r.lmc(&["next"])), ["done"]);
 }
+
+const ENTRY: &str = "add-greeting-t1";
+
+/// Three reviews return T1 of the default plan: the question about the stuck task.
+fn to_return_cap(r: &Repo, over: Value) -> Value {
+    r.approved(over);
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    let mut v = json!(null);
+    for _ in 0..3 {
+        r.lmc(&["task", "check", "T1"]);
+        r.lmc(&["next"]);
+        fail_review(
+            r,
+            "T1",
+            json!([{"severity": "important", "problem": "greet.sh prints no greeting.", "path": "greet.sh", "line": 1}]),
+        );
+        v = r.lmc(&["next"]);
+    }
+    assert!(question(&v).starts_with("1 task is stuck:"), "{v}");
+    v
+}
+
+fn entry(r: &Repo) -> Value {
+    r.lmc(&["impossible", "show", ENTRY])["entry"].clone()
+}
+
+/// AT-IM1, IM-2, IM-3, IM-4, IM-8: a feature abandoned with a task at the return cap leaves one
+/// entry with the task, the check and the returns; lmc asks the cause and writes the list; a new
+/// session says that the entry ran on another model.
+#[test]
+fn a_stuck_task_of_an_abandoned_feature_goes_on_the_impossible_list() {
+    let r = Repo::new();
+    let v = to_return_cap(&r, json!({"model": "claude-opus-4"}));
+    r.answer(&v, "Abandon");
+    let e = entry(&r);
+    assert_eq!(e["state"], "open", "{e}");
+    assert_eq!(e["feature"], SLUG);
+    assert_eq!(e["task"]["task"]["id"], "T1");
+    assert_eq!(e["task"]["status"]["status"], "escalated");
+    assert_eq!(e["requirements"], json!(["greet prints hello"]));
+    assert_eq!(e["spec"], work_file(&r, "spec.md"));
+    assert_eq!(e["check"]["command"], "test -f greet.sh");
+    assert_eq!(e["check"]["last"]["result"], "pass", "{e}");
+    assert_eq!(e["findings"].as_array().unwrap().len(), 3, "{e}");
+    assert_eq!(e["returns"], 3);
+    assert_eq!(e["model"], "claude-opus-4");
+    assert_eq!(e["effort"], "medium");
+    assert_eq!(e["cause"], Value::Null);
+
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    assert!(
+        q.starts_with("T1 of add-greeting (write greet) was returned 3 times and left the plan unfinished. What stopped it? [lmc cause-"),
+        "{q}"
+    );
+    r.answer(&v, "Missing check");
+    assert_eq!(kinds(&r.lmc(&["next"])), ["done"]);
+    assert_eq!(entry(&r)["cause"], "Missing check");
+    let list = fs::read_to_string(r.root.join("lmc/IMPOSSIBLE.md")).unwrap();
+    assert!(
+        list.contains(
+            "\n## add-greeting-t1 — open\n\n- Task: T1 write greet of add-greeting\n- Cause: Missing check\n\
+             - Returned 3 times. Check: `test -f greet.sh`\n- Runs:\n  - "
+        ),
+        "{list}"
+    );
+    assert!(list.contains(" claude-opus-4 lmc "), "{list}");
+    let led = ledger(&r);
+    let results: Vec<&Value> = rows(&led, "impossible")
+        .iter()
+        .map(|l| &l["result"])
+        .collect();
+    assert_eq!(results, ["fail", "pass"], "{led:?}");
+    let all = r.lmc(&["impossible", "--json"]);
+    assert_eq!(all["entries"].as_array().unwrap().len(), 1, "{all}");
+
+    let mut child = r
+        .cmd()
+        .args(["hook", "session-start"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let event = json!({"source": "startup"}).to_string();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(event.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "lmc: 1 open task on the impossible list last ran on another model or an older lmc. List them: \
+         `.checkpoint/lmc impossible`."
+    );
+}
+
+/// AT-IM2: a stuck task that passes after the human's Retry adds no entry.
+#[test]
+fn a_stuck_task_that_a_retry_finishes_adds_no_entry() {
+    let r = Repo::new();
+    let v = to_return_cap(&r, json!({}));
+    r.answer(&v, "Retry");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    assert!(prompt(&v).starts_with("Task T2 "), "{v}");
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["status"], "passed");
+    assert_eq!(r.lmc(&["impossible", "--json"])["entries"], json!([]));
+    assert!(rows(&ledger(&r), "impossible").is_empty());
+    assert!(!r.root.join("lmc/impossible").exists());
+}
+
+/// IM-1: a replan that changes the stuck task adds the entry at the new approval; one that
+/// leaves the task as it was adds none.
+#[test]
+fn a_replan_that_changes_a_stuck_task_adds_an_entry() {
+    for (check, entries) in [("test -f greet.sh", 0), ("test -s greet.sh", 1)] {
+        let r = Repo::new();
+        let v = to_return_cap(&r, json!({}));
+        r.answer(&v, "Replan");
+        assert_eq!(r.lmc(&["impossible", "--json"])["entries"], json!([]));
+        r.lmc(&["change", "give T1 another check"]);
+        r.lmc(&["next", "--stage", "plan"]);
+        r.plan(json!({
+            "requirements": [{"id": "R1", "text": "greet prints hello"},
+                             {"id": "R2", "text": "greet exits 0", "spec": "Change request C1"}],
+            "tasks": [
+            {"id": "T1", "title": "write greet", "req": ["R1"], "files": ["greet.sh"], "check": check},
+            {"id": "T2", "title": "check output", "req": ["R2"], "files": ["greet.sh"], "depends_on": ["T1"],
+             "check": "sh greet.sh | grep -q hello"}
+        ]}));
+        let v = r.to_ready();
+        assert!(is_decision(&v), "{v}");
+        r.answer(&v, "Approve");
+        let all = r.lmc(&["impossible", "--json"]);
+        assert_eq!(
+            all["entries"].as_array().unwrap().len(),
+            entries,
+            "{check}: {all}"
+        );
+    }
+}
+
+/// AT-IM3, AT-IM4, IM-5, IM-6, IM-7, IM-9: `lmc impossible rerun` starts a feature from the entry;
+/// the planner is shown the list; the export is refused while that feature runs; when it is done
+/// the entry is solved, and the human can export the list.
+#[test]
+fn a_rerun_that_finishes_solves_the_entry() {
+    let r = Repo::new();
+    let v = to_return_cap(&r, json!({}));
+    r.answer(&v, "Abandon");
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "Vague goal");
+
+    let v = r.lmc(&["impossible", "rerun", ENTRY, "Print hello with echo."]);
+    assert_eq!(v["slug"], ENTRY, "{v}");
+    let spec = fs::read_to_string(r.root.join("lmc").join(ENTRY).join("spec.md")).unwrap();
+    assert!(
+        spec.starts_with(
+            "# write greet\n\n- greet prints hello\n\nCheck: `test -f greet.sh`\n\nPrint hello with echo.\n"
+        ),
+        "{spec}"
+    );
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert!(
+        prompt(&v).contains("\nlmc/IMPOSSIBLE.md lists the tasks no run finished."),
+        "{v}"
+    );
+    let refused = r.lmc(&["impossible", "export"]);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(
+        refused["reason"].as_str().unwrap().contains("is active"),
+        "{refused}"
+    );
+
+    plan_at(&r, ENTRY, "greet.sh");
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    let v = build_to_signoff(&r, "greet.sh", false);
+    r.answer(&v, "Dana O'Neill");
+    let e = entry(&r);
+    assert_eq!(e["state"], "solved", "{e}");
+    assert_eq!(e["cause"], "Vague goal");
+    let runs = e["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2, "{e}");
+    assert_eq!(runs[1]["result"], "solved");
+    assert_eq!(runs[1]["changed"], "input");
+    assert_eq!(runs[1]["model"], "claude-opus-5-5");
+    assert_eq!(runs[1]["date"].as_str().unwrap().len(), 10);
+    let last = ledger(&r)
+        .into_iter()
+        .rfind(|l| l["gate"] == "impossible")
+        .unwrap();
+    assert_eq!(last["result"], "pass", "{last}");
+    assert_eq!(last["state"], "solved", "{last}");
+    assert_eq!(r.lmc(&["impossible", "rerun", ENTRY])["ok"], false);
+
+    assert!(!r.root.join("IMPOSSIBLE.md").exists());
+    let v = r.lmc(&["impossible", "export"]);
+    assert!(question(&v).contains("[lmc export-"), "{v}");
+    r.answer(&v, "Export");
+    assert_eq!(
+        fs::read_to_string(r.root.join("IMPOSSIBLE.md")).unwrap(),
+        fs::read_to_string(r.root.join("lmc/IMPOSSIBLE.md")).unwrap()
+    );
+    assert_eq!(kinds(&r.lmc(&["next"])), ["done"]);
+}

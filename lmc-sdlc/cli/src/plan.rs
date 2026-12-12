@@ -289,6 +289,9 @@ pub struct Ambition {
     pub piles: Vec<Pile>,
 }
 
+/// The model and effort of a plan that names none.
+pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
+pub const DEFAULT_EFFORT: &str = "medium";
 const KINDS: [&str; 3] = ["feature", "batch", "experiment"];
 /// The verify modes: how one requirement is proven.
 pub const MODES: [&str; 4] = ["check", "exposure", "signal", "human"];

@@ -300,6 +300,10 @@ pub struct State {
     /// A revert the human reported with `lmc revert`, until its `revert` row is written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revert: Option<Reverting>,
+    /// Entries for the impossible list, taken when the human withdrew the approval with tasks at
+    /// the return cap: each is kept when the new plan drops or changes its task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capped: Vec<crate::impossible::Entry>,
     /// This `lmc next` is the first since the human wrote, in the turn their message began.
     #[serde(skip)]
     pub human_now: bool,

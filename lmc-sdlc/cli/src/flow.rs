@@ -316,6 +316,12 @@ fn planner_action(
             k["index"].as_str().unwrap_or_default()
         );
     }
+    if let Some(list) = crate::impossible::list(ctx) {
+        p += &format!(
+            "\n{list} lists the tasks no run finished. Read the open entries that touch the spec's files, and \
+             give such a task a check and notes that answer the recorded cause.\n"
+        );
+    }
     p += &crate::worktree::note(st, "planner");
     p += &answers_block(st, mode == "write");
     // The task count only: lmc counts the open points itself (it adds a question per undecided
@@ -755,8 +761,9 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
                 stem
             }
         });
-    // `lmc/knowledge/` is the knowledge bundle, not a feature.
-    let slug = if slug == crate::knowledge::BUNDLE {
+    // `lmc/knowledge/` is the knowledge bundle and `lmc/impossible/` the impossible list: neither
+    // is a feature.
+    let slug = if slug == crate::knowledge::BUNDLE || slug == crate::impossible::DIR {
         format!("{slug}-feature")
     } else {
         slug
@@ -1028,7 +1035,9 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
         ctx.save(&st)?;
         return Ok(verdict(&st, vec![a]));
     }
-    if let Some(a) = crate::signals::revert_ask(ctx, &mut st) {
+    if let Some(a) = crate::signals::revert_ask(ctx, &mut st)
+        .or_else(|| crate::impossible::cause_ask(ctx, &mut st))
+    {
         ctx.save(&st)?;
         return Ok(verdict(&st, vec![a]));
     }
@@ -1429,7 +1438,7 @@ const NO_REPORT: &str =
     "No report: the worker stopped after its check passed and before it reported. The task's \
                          files are unchanged since that check.";
 
-fn task_json(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Value {
+pub(crate) fn task_json(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Value {
     let t = plan.task(id).cloned().unwrap_or_default();
     let reqs: Vec<&plan::Req> = plan
         .requirements
@@ -1539,7 +1548,7 @@ fn failures<'a>(led: &'a [Value], id: &str) -> Vec<&'a Value> {
 
 /// How often `id` came back over the whole feature, as the ledger has it. The state's counter is
 /// the one the return cap reads: a human Retry and a new approval start it again.
-fn returns_total(led: &[Value], id: &str) -> usize {
+pub(crate) fn returns_total(led: &[Value], id: &str) -> usize {
     led.iter()
         .filter(|r| r["gate"] == "task-done" && r["result"] == "fail" && r["task"] == id)
         .count()
@@ -1547,7 +1556,7 @@ fn returns_total(led: &[Value], id: &str) -> usize {
 
 /// What the earlier reviews of this run of attempts returned, for the next reviewer: it judges
 /// first whether each was fixed, and does not start from nothing in every round.
-fn earlier_findings(led: &[Value], id: &str) -> Vec<Value> {
+pub(crate) fn earlier_findings(led: &[Value], id: &str) -> Vec<Value> {
     let mut out = vec![];
     for (i, row) in failures(led, id).iter().enumerate() {
         let Ok(v) = serde_json::from_str::<Value>(row["detail"].as_str().unwrap_or("")) else {
@@ -1611,7 +1620,7 @@ pub fn own_path(f: &str) -> bool {
 }
 
 /// A ledger row for a reviewer: what ran, when, on which code, and the end of its output.
-fn row_brief(r: &Value) -> Value {
+pub(crate) fn row_brief(r: &Value) -> Value {
     json!({"seq": r["seq"], "ts": r["ts"], "gate": r["gate"], "result": r["result"], "exit": r["exit"],
            "head": r["head"], "files_sha": r["files_sha"], "tail": tail(r["detail"].as_str().unwrap_or(""), 5)})
 }
@@ -4099,6 +4108,9 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<Option<Stri
         }
         ("revert", _) => st.revert = None,
         ("caught", check) => crate::signals::reverted(ctx, st, check),
+        ("cause", cause) if !cause.is_empty() => crate::impossible::caused(ctx, st, cause),
+        ("export", "Export") => crate::impossible::export(ctx, st),
+        ("export", _) => {}
         (_, "Not yet") => st.held = true,
         ("approve", "Approve") => approve_plan(ctx, st)?,
         ("approve", text) => {
@@ -4259,6 +4271,10 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<Option<Stri
 /// The human withdraws the approval: the plan can change, and nothing runs until it is approved
 /// again.
 fn withdraw(ctx: &Ctx, st: &mut State) {
+    // A task at the return cap goes on the impossible list when the new plan drops or changes it.
+    if let Ok(plan) = load_plan(ctx, st) {
+        st.capped = crate::impossible::stuck(ctx, st, &plan);
+    }
     st.phase = "planning".into();
     st.approved = None;
     st.revise = true;
@@ -4339,6 +4355,11 @@ fn abandon(ctx: &Ctx, st: &mut State) {
         &detail,
         json!({"phase": st.phase, "tasks": tasks}),
     );
+    let stuck = match is_pre(st) {
+        true => std::mem::take(&mut st.capped),
+        false => load_plan(ctx, st).map_or(vec![], |p| crate::impossible::stuck(ctx, st, &p)),
+    };
+    crate::impossible::keep(ctx, st, stuck);
     st.phase = "done".into();
     st.abandoned = true;
     release_rules(ctx, st);
@@ -4401,6 +4422,9 @@ fn finish(ctx: &Ctx, st: &mut State) {
         &detail,
         json!({"tier": tier, "signoffs": st.signoffs}),
     );
+    if let Ok(plan) = load_plan(ctx, st) {
+        crate::impossible::solved(ctx, st, &plan);
+    }
     release_rules(ctx, st);
     crate::worktree::release(ctx, st);
     drop_patches(ctx, st, None);
@@ -4496,6 +4520,19 @@ fn approve_plan(ctx: &Ctx, st: &mut State) -> Res<()> {
     // After a replan: a passed task the new plan leaves as it was stays passed. Every other pass
     // is discarded, and the ledger says so.
     let kept = kept_tasks(st, &plan);
+    // A task that stuck before the replan, and that the new plan drops or changes, was never
+    // finished.
+    let unfinished = std::mem::take(&mut st.capped)
+        .into_iter()
+        .filter(|e| {
+            st.baseline.as_ref().and_then(|b| b.tasks.get(e.task_id()))
+                != plan
+                    .task(e.task_id())
+                    .map(|t| task_print(&plan, t))
+                    .as_ref()
+        })
+        .collect();
+    crate::impossible::keep(ctx, st, unfinished);
     let old = std::mem::take(&mut st.tasks);
     for (id, was) in &old {
         if was.status == "passed" && !kept.contains(id) {
@@ -4646,8 +4683,9 @@ pub fn cmd_pause(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     Ok(verdict(&st, vec![wait_human(message, vec![next_cmd(&st)])]))
 }
 
-/// The confirmations `lmc replan` and `lmc abandon` ask: kind, question, the yes option, what it does.
-const CONFIRM: [(&str, &str, &str, &str); 2] = [
+/// The confirmations `lmc replan`, `lmc abandon` and `lmc impossible export` ask: kind, question,
+/// the yes option, what it does.
+const CONFIRM: [(&str, &str, &str, &str); 3] = [
     (
         "replan",
         "Withdraw the approval and change the plan? A passed task that the new plan leaves as it is stays passed; a task the plan changes is built again, and so is a task in progress now, which stops.",
@@ -4660,9 +4698,15 @@ const CONFIRM: [(&str, &str, &str, &str); 2] = [
         "Abandon",
         "End the feature now",
     ),
+    (
+        "export",
+        "Copy the impossible list to IMPOSSIBLE.md at the project root, where git tracks it?",
+        "Export",
+        "Write IMPOSSIBLE.md",
+    ),
 ];
 
-fn confirm_ask(ctx: &Ctx, st: &mut State, kind: &str) -> Value {
+pub(crate) fn confirm_ask(ctx: &Ctx, st: &mut State, kind: &str) -> Value {
     let (_, prompt, yes, does) = CONFIRM
         .iter()
         .find(|c| c.0 == kind)
@@ -5117,11 +5161,14 @@ fn write_manifest(ctx: &Ctx, st: &State, plan: &Plan) -> Res<()> {
             q(&plan
                 .model
                 .clone()
-                .unwrap_or_else(|| "claude-opus-5-5".into()))
+                .unwrap_or_else(|| plan::DEFAULT_MODEL.into()))
         ),
         format!(
             "effort: {}",
-            q(&plan.effort.clone().unwrap_or_else(|| "medium".into()))
+            q(&plan
+                .effort
+                .clone()
+                .unwrap_or_else(|| plan::DEFAULT_EFFORT.into()))
         ),
         "steps:".into(),
     ];

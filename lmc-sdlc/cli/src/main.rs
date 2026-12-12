@@ -9,6 +9,7 @@ mod decide;
 mod diagram;
 mod flow;
 mod hooks;
+mod impossible;
 mod knowledge;
 mod plan;
 mod settings;
@@ -94,6 +95,11 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
         "revert <slug>                 ask the human to record a finished feature as reverted",
     ),
     (
+        "impossible",
+        impossible::cmd_impossible,
+        "impossible [show <id> | rerun <id> [input] | export]   the tasks no run finished",
+    ),
+    (
         "knowledge",
         knowledge::cmd_knowledge,
         "knowledge bootstrap|status|refresh|check|unhook   the code graph and the OKF bundle",
@@ -101,7 +107,7 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
 ];
 
 /// The commands that print a report.
-const REPORTS: &[&str] = &["signals"];
+const REPORTS: &[&str] = &["signals", "impossible"];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

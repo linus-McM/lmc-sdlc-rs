@@ -1283,9 +1283,12 @@ fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
 /// session id) has no agent of the process before: they died with it. The session is no longer
 /// idle, so the next message from the human writes an `interrupt` row, which says `why: restart`,
 /// and a task in progress starts again. A compaction or a `/clear` keeps the process and its
-/// agents. Prints nothing.
+/// agents. Prints one line when tasks on the impossible list are worth another run.
 fn session_start(ctx: &Ctx, ev: &Value) -> Res<i32> {
     if matches!(ev["source"].as_str(), Some("startup" | "resume")) {
+        if let Some(line) = crate::impossible::due(ctx) {
+            println!("{line}");
+        }
         let mut st = ctx.state()?;
         if st.idle || !st.restarted {
             st.idle = false;
