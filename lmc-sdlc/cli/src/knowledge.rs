@@ -602,6 +602,8 @@ struct Feature {
     tasks: Vec<(String, String, Vec<String>)>,
     signoffs: Vec<String>,
     done_at: Option<String>,
+    /// What its kill taught: the last line of learning.md.
+    learned: Option<String>,
     documents: Vec<String>,
     sources: Vec<String>,
 }
@@ -665,7 +667,11 @@ fn features(ctx: &Ctx) -> Vec<Feature> {
                 .iter()
                 .rev()
                 .find(|r| r["gate"] == "done" && r["result"] == "pass");
+            let killed = rows
+                .iter()
+                .any(|r| r["gate"] == "kill" && r["result"] == "pass");
             let phase = match (&done, &active) {
+                _ if killed => "killed".to_string(),
                 (Some(_), _) => "done".to_string(),
                 (None, Some(st)) if st.slug == slug => st.phase.clone(),
                 _ => "inactive".to_string(),
@@ -708,6 +714,13 @@ fn features(ctx: &Ctx) -> Vec<Feature> {
                     .collect(),
                 signoffs,
                 done_at: done.map(|r| text_of(&r["ts"])),
+                learned: fs::read_to_string(dir.join(crate::keep::LEARNING))
+                    .ok()
+                    .and_then(|t| {
+                        t.lines()
+                            .rev()
+                            .find_map(|l| l.strip_prefix("- ").map(String::from))
+                    }),
                 documents,
                 sources,
                 slug,
@@ -1020,6 +1033,9 @@ fn feature_concepts(
             };
             if !f.signoffs.is_empty() {
                 status += &format!("\n- Signed off by {}.", f.signoffs.join(" and "));
+            }
+            if let Some(l) = &f.learned {
+                status += &format!("\n- Learned: {l}");
             }
             let mut touched: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
             for (id, _, paths) in &f.tasks {

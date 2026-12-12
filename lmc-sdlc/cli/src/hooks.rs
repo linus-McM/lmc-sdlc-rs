@@ -76,6 +76,8 @@ fn bind(ctx: Ctx, ev: &Value) -> (Ctx, Option<String>) {
         return (ctx, None);
     }
     let feats = ctx.active();
+    // A finished feature that lmc still asks about is named by its question or its command.
+    let watched = ctx.watching();
     // The feature whose folder under `lmc/` or whose worktree the path is in.
     let owner = |p: &str| {
         let abs = absolute(&ctx, p);
@@ -115,7 +117,8 @@ fn bind(ctx: Ctx, ev: &Value) -> (Ctx, Option<String>) {
             if asks(&at_desk) {
                 return (desk, None);
             }
-            feats.iter().find(|f| asks(&f.1)).map(|f| f.1.slug.clone())
+            let mut all = feats.iter().chain(&watched);
+            all.find(|f| asks(&f.1)).map(|f| f.1.slug.clone())
         }
         "Edit" | "Write" | "NotebookEdit" => {
             let path = ti["file_path"].as_str().or(ti["notebook_path"].as_str());
@@ -139,7 +142,8 @@ fn bind(ctx: Ctx, ev: &Value) -> (Ctx, Option<String>) {
             [only] => Some(only.1.slug.clone()),
             _ => None,
         });
-    let found = feats.into_iter().find(|f| Some(&f.1.slug) == slug.as_ref());
+    let mut all = feats.into_iter().chain(watched);
+    let found = all.find(|f| Some(&f.1.slug) == slug.as_ref());
     (found.map_or(ctx, |f| f.0), foreign)
 }
 
@@ -446,7 +450,7 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
     }
     let restarted = std::mem::take(&mut st.restarted);
     st.human_turn = true;
-    if st.phase != "done" {
+    if st.phase != "done" || st.watch.is_some() {
         st.prompted = true;
     }
     if was != (st.idle, st.restarted, st.human_turn, st.prompted) {
@@ -521,6 +525,12 @@ fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<Str
     }
     if let Some(why) = gate_owned(&r) {
         return Some((why, None));
+    }
+    if r == format!("{work}{}", crate::keep::LEARNING) {
+        return Some((
+            "learning.md holds the human's words: only lmc writes it".into(),
+            None,
+        ));
     }
     if before_approval && !r.starts_with(&format!("{WORK}/")) {
         return Some((no_code_yet(), Some(r)));

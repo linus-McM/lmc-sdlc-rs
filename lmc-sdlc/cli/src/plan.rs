@@ -1,9 +1,8 @@
 //! plan.json: the model, structural validation, and the deterministic ambiguity finder.
 
-use crate::ctx::{sha_str, Answer, GATE};
+use crate::ctx::{iso, secs, sha_str, Answer, GATE};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path};
 use std::sync::LazyLock;
@@ -343,12 +342,71 @@ pub struct Plan {
     pub user_facing: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ambition: Option<Ambition>,
-    /// The flag, cohort, checks and kill command of an `exposure` requirement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exposure: Option<Value>,
-    /// The keep rule of a `signal` requirement.
+    pub exposure: Option<Exposure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keep: Option<Value>,
+    pub keep: Option<Keep>,
+}
+
+/// How the change reaches its first users. lmc runs the two checks at verify (`X1`, `X2`) and
+/// never runs `kill`: that command is the human's.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Exposure {
+    #[serde(default)]
+    pub flag: String,
+    #[serde(default)]
+    pub cohort: String,
+    #[serde(default)]
+    pub off_check: String,
+    #[serde(default)]
+    pub on_check: String,
+    #[serde(default)]
+    pub kill: String,
+}
+
+/// The rule that decides whether the change stays, and the tasks that take it out when not.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Keep {
+    #[serde(default)]
+    pub metric: String,
+    #[serde(default)]
+    pub threshold: String,
+    #[serde(default)]
+    pub decide_by: String,
+    /// A command that prints the metric as one number. Without it lmc asks the human.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<String>,
+    #[serde(default)]
+    pub removal: Removal,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Removal {
+    #[serde(default)]
+    pub tasks: Vec<Task>,
+}
+
+static THRESHOLD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(>=|>|<=|<)\s*(-?\d+(?:\.\d+)?)$").unwrap());
+
+impl Keep {
+    /// True when `value` meets the threshold. `None`: the threshold is no comparison.
+    pub fn met(&self, value: f64) -> Option<bool> {
+        let c = THRESHOLD.captures(self.threshold.trim())?;
+        let limit: f64 = c[2].parse().ok()?;
+        Some(match &c[1] {
+            ">=" => value >= limit,
+            ">" => value > limit,
+            "<=" => value <= limit,
+            _ => value < limit,
+        })
+    }
+
+    /// The first second of `decide_by`, a calendar date.
+    pub fn due(&self) -> Option<i64> {
+        let at = secs(&self.decide_by).filter(|_| self.decide_by.len() == 10)?;
+        (iso(at)[..10] == self.decide_by).then_some(at)
+    }
 }
 
 /// The plan's `baseline`: a command and an optional timeout, as a task declares its check.
@@ -367,6 +425,32 @@ impl Plan {
 
     pub fn tier(&self) -> i64 {
         self.tier.unwrap_or(1)
+    }
+
+    /// The plan that takes the change out: the removal tasks of `keep` as its tasks, under the
+    /// same tier, final checks and irreversible actions. One requirement stands for the removal.
+    pub fn removal(mut self) -> Plan {
+        let Some(keep) = self.keep.take() else {
+            return self;
+        };
+        self.requirements = vec![Req {
+            id: "R1".into(),
+            text: format!(
+                "{} is removed: {} did not reach {}",
+                self.title, keep.metric, keep.threshold
+            ),
+            verify: Some("check".into()),
+            ..Default::default()
+        }];
+        self.tasks = keep.removal.tasks;
+        for t in &mut self.tasks {
+            t.req = vec!["R1".into()];
+        }
+        self.exposure = None;
+        self.baseline = None;
+        self.ambition = None;
+        self.questions.clear();
+        self
     }
 
     /// True when something other than a check proves one of the requirements.
@@ -568,6 +652,25 @@ static FID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^F\d+$").unwrap());
 /// Parse plan.json text. A parse failure is a planner error, not a refusal.
 pub fn parse(text: &str) -> Result<Plan, String> {
     serde_json::from_str(text).map_err(|e| format!("plan.json does not parse: {e}"))
+}
+
+/// The irreversible actions whose rule stops `cmd`, a command lmc runs itself, each with true
+/// when the rule denies it.
+fn stopped<'a>(p: &'a Plan, cmd: &str) -> Vec<(&'a str, bool)> {
+    let mut segments: Vec<&str> = SEGMENT
+        .split(cmd)
+        .map(|s| s.trim_matches(|c: char| c.is_whitespace() || "(){}".contains(c)))
+        .filter(|s| !s.is_empty())
+        .collect();
+    segments.push(cmd);
+    p.irreversible
+        .iter()
+        .filter_map(|a| {
+            let rule = Rule::parse(a.rule_text()?).ok()?;
+            rule.stops("Bash", &segments)
+                .then(|| (a.action.as_str(), rule.mode == "deny"))
+        })
+        .collect()
 }
 
 fn cycle(tasks: &[Task]) -> Option<String> {
@@ -838,8 +941,11 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
             },
             p.tier()
         );
-        let cohort = p.exposure.as_ref().and_then(|x| x["cohort"].as_str());
-        if !cohort.is_some_and(|c| !c.trim().is_empty()) {
+        if !p
+            .exposure
+            .as_ref()
+            .is_some_and(|x| !x.cohort.trim().is_empty())
+        {
             e.push(format!(
                 "{why}: add an `exposure` block whose `cohort` names who gets it first"
             ));
@@ -853,8 +959,12 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
     if p.kind.as_deref().is_some_and(|k| !KINDS.contains(&k)) {
         e.push(format!("kind is one of {}", KINDS.join(", ")));
     }
+    // The removal tasks of `keep` are tasks like any other, with ids of their own; only the
+    // requirement they serve is lmc's to name.
+    let removal: &[Task] = p.keep.as_ref().map_or(&[], |k| &k.removal.tasks);
+    let built = p.tasks.iter().map(|t| (t, true));
     let mut tids = HashSet::new();
-    for t in &p.tasks {
+    for (t, built) in built.chain(removal.iter().map(|t| (t, false))) {
         if !TID.is_match(&t.id) {
             e.push(format!("task id {:?} must look like T1", t.id));
         } else if !tids.insert(t.id.as_str()) {
@@ -866,10 +976,16 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
         if t.check.trim().is_empty() {
             e.push(format!("{}: check is empty", t.id));
         }
-        if t.req.is_empty() {
+        if built && t.req.is_empty() {
             e.push(format!(
                 "{}: req is empty (cite at least one requirement id)",
                 t.id
+            ));
+        }
+        if !built && no_check(&t.check) {
+            e.push(format!(
+                "{}: `{}` is no real check for a removal task",
+                t.id, t.check
             ));
         }
         for r in &t.req {
@@ -907,15 +1023,18 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
             }
         }
     }
-    for t in &p.tasks {
-        for d in &t.depends_on {
-            if !tids.contains(d.as_str()) {
-                e.push(format!("{}: depends on unknown task {d}", t.id));
+    for group in [&p.tasks[..], removal] {
+        let ids: HashSet<&str> = group.iter().map(|t| t.id.as_str()).collect();
+        for t in group {
+            for d in &t.depends_on {
+                if !ids.contains(d.as_str()) {
+                    e.push(format!("{}: depends on unknown task {d}", t.id));
+                }
             }
         }
-    }
-    if let Some(hit) = cycle(&p.tasks) {
-        e.push(format!("dependency cycle through {hit}"));
+        if let Some(hit) = cycle(group) {
+            e.push(format!("dependency cycle through {hit}"));
+        }
     }
     for t in p.tasks.iter().filter(|t| t.lead) {
         if let Some(w) = worker_before(p, t) {
@@ -991,33 +1110,73 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
                  or leave `baseline` out"
             ));
         }
-        let mut segments: Vec<&str> = SEGMENT
-            .split(cmd)
-            .map(|s| s.trim_matches(|c: char| c.is_whitespace() || "(){}".contains(c)))
-            .filter(|s| !s.is_empty())
-            .collect();
-        segments.push(cmd);
-        for a in &p.irreversible {
-            let Some(Ok(rule)) = a.rule_text().map(Rule::parse) else {
-                continue;
-            };
-            if !rule.stops("Bash", &segments) {
-                continue;
-            }
-            if rule.mode == "deny" {
+        for (action, denied) in stopped(p, cmd) {
+            if denied {
                 e.push(format!(
-                    "baseline: `{cmd}` performs `{}`, which its rule denies: lmc runs the baseline before the build, \
-                     so name another command or leave `baseline` out",
-                    a.action
+                    "baseline: `{cmd}` performs `{action}`, which its rule denies: lmc runs the baseline before the \
+                     build, so name another command or leave `baseline` out"
                 ));
             } else {
                 // An `ask` rule hands the call to the human each time; lmc runs the baseline itself.
                 e.push(format!(
-                    "baseline: `{cmd}` performs `{}`, which its rule hands to the human: lmc runs the baseline \
-                     itself, with no question, so name another command or leave `baseline` out",
-                    a.action
+                    "baseline: `{cmd}` performs `{action}`, which its rule hands to the human: lmc runs the baseline \
+                     itself, with no question, so name another command or leave `baseline` out"
                 ));
             }
+        }
+    }
+    if let Some(x) = &p.exposure {
+        let fields = [
+            ("flag", &x.flag),
+            ("cohort", &x.cohort),
+            ("off_check", &x.off_check),
+            ("on_check", &x.on_check),
+            ("kill", &x.kill),
+        ];
+        for (name, v) in fields {
+            if v.trim().is_empty() {
+                e.push(format!("exposure: `{name}` is missing"));
+            }
+        }
+        // lmc runs both checks itself at verify, as it runs the baseline.
+        for (name, cmd) in [
+            ("off_check", x.off_check.trim()),
+            ("on_check", x.on_check.trim()),
+        ] {
+            if !cmd.is_empty() && no_check(cmd) {
+                e.push(format!("exposure: {name} `{cmd}` is no real check"));
+            }
+            for (action, _) in stopped(p, cmd) {
+                e.push(format!(
+                    "exposure: {name} `{cmd}` performs `{action}`, which its rule stops: lmc runs the check itself"
+                ));
+            }
+        }
+    }
+    if let Some(k) = &p.keep {
+        if k.metric.trim().is_empty() {
+            e.push("keep: `metric` is missing: name what is measured".into());
+        }
+        if k.met(0.0).is_none() {
+            e.push(
+                "keep: `threshold` is `>=`, `>`, `<=` or `<` and a number, such as `>= 0.15`"
+                    .into(),
+            );
+        }
+        if k.due().is_none() {
+            e.push("keep: `decide_by` is a date, such as 2027-01-31".into());
+        }
+        if k.read.as_deref().is_some_and(|r| r.trim().is_empty()) {
+            e.push(
+                "keep: `read` is empty: set the command that prints the metric, or leave it out"
+                    .into(),
+            );
+        }
+        if removal.is_empty() {
+            e.push(
+                "keep: `removal.tasks` is empty: list the tasks that take the change out, each with files and a check"
+                    .into(),
+            );
         }
     }
     // An irreversible action's rule is enforced, so it must name a tool call, and lmc must know

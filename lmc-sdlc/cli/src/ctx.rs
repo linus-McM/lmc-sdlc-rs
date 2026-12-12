@@ -313,7 +313,14 @@ pub struct State {
     /// The `integration` row the human answered `Continue` to: the build goes on past it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrated: Option<u64>,
-    /// More than one feature is active: the commands lmc names carry `--feature <slug>`.
+    /// The feature is finished and its keep rule is not decided yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<Watch>,
+    /// The feature was killed, and the human has not said yet what it taught.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub learn: bool,
+    /// `lmc next` without a name finds another feature: the commands lmc names carry
+    /// `--feature <slug>`.
     #[serde(skip)]
     pub named: bool,
     /// This `lmc next` is the first since the human wrote, in the turn their message began.
@@ -323,6 +330,24 @@ pub struct State {
     /// kind again, it keeps this id, so a repeated `lmc next` re-issues the same question.
     #[serde(skip)]
     pub reask: Option<Pending>,
+}
+
+/// A finished feature under its keep rule (spec 04, section 12).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Watch {
+    pub decide_by: String,
+    /// The human asked for the decision before `decide_by` (`lmc decide`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub early: bool,
+    /// The kill verdict: the reading that missed the threshold, or that there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    /// The removal tasks are being built.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removing: bool,
+    /// The human chose the removal by `decide_by` plus the grace days.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_time: bool,
 }
 
 /// One irreversible action of the approved plan and the rule the human or the spec set for it.
@@ -520,6 +545,25 @@ impl Ctx {
         all
     }
 
+    /// The finished features lmc still asks about: the keep rule is open, or the kill's lesson
+    /// is. They hold no stream slot and no claim.
+    pub fn watching(&self) -> Vec<(Ctx, State)> {
+        let mut all = self.features();
+        all.retain(|(_, st)| st.phase == "done" && (st.watch.is_some() || st.learn));
+        all
+    }
+
+    /// A finished feature that lmc still asks about leaves `state.json` to the next feature and
+    /// keeps a state file of its own.
+    pub fn park(&self) -> Res<()> {
+        match load(&self.main_path()) {
+            Some(st) if st.phase == "done" && (st.watch.is_some() || st.learn) => self
+                .bound(self.gate.join(STREAMS).join(format!("{}.json", st.slug)))
+                .save(&st),
+            _ => Ok(()),
+        }
+    }
+
     /// The feature a command is about: the one `slug` names, or the only active one. Several
     /// active features and no name is a refusal that lists them.
     pub fn resolve(&self, slug: Option<&str>) -> Res<Ctx> {
@@ -601,7 +645,7 @@ impl Ctx {
             ".checkpoint/state.json is not valid",
             serde_json::from_str(&text),
         )?;
-        st.named = !self.streams().is_empty() && self.active().len() > 1;
+        st.named = self.resolve(None).map_or(true, |c| c.file != self.file);
         Ok(st)
     }
 

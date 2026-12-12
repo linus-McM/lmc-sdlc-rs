@@ -10,6 +10,7 @@ mod diagram;
 mod flow;
 mod hooks;
 mod impossible;
+mod keep;
 mod knowledge;
 mod ladder;
 mod plan;
@@ -97,6 +98,11 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
         "revert <slug>                 ask the human to record a finished feature as reverted",
     ),
     (
+        "decide",
+        keep::cmd_decide,
+        "decide <slug>                 ask the keep decision of a watched feature before its date",
+    ),
+    (
         "impossible",
         impossible::cmd_impossible,
         "impossible [show <id> | rerun <id> [input] | export]   the tasks no run finished",
@@ -123,6 +129,7 @@ const REPO: &[&str] = &[
     "init",
     "signals",
     "revert",
+    "decide",
     "impossible",
     "knowledge",
     "ladder",

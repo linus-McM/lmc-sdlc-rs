@@ -10021,7 +10021,7 @@ fn the_human_judges_a_human_requirement_at_signoff() {
     r.approved(json!({"tasks": one_task(), "requirements": [
         {"id": "R1", "text": "greet reads well", "verify": "human", "judged_by": "Run greet.sh: the greeting is one friendly line."},
         {"id": "R2", "text": "greet exits 0"}],
-        "exposure": {"cohort": "the team"}, "keep": {"metric": "greetings read"}}));
+        "exposure": exposure("sh greet.sh off"), "keep": keep(None)}));
     let m = r.lmc(&["status"])["message"].as_str().unwrap().to_string();
     assert!(
         m.contains("\nVerify: 1 check, 1 human. Route: ship small (low risk, hard to verify)."),
@@ -10154,7 +10154,7 @@ fn the_routing_grid_rejects_a_plan_that_lacks_what_its_quadrant_needs() {
 
     let r = Repo::new();
     r.lmc(&["init", "spec.md"]);
-    r.plan(json!({"tier": 1, "requirements": signal, "keep": {"metric": "greetings"}, "exposure": {"cohort": "staff"}}));
+    r.plan(json!({"tier": 1, "requirements": signal, "keep": keep(None), "exposure": exposure("sh greet.sh off")}));
     let q = question(&r.to_ready());
     assert!(
         q.contains(" Verify: 1 check, 1 signal. Route: ship small (low risk, hard to verify)."),
@@ -10868,4 +10868,396 @@ fn waiting_lists_the_decisions_the_human_owes_first() {
         line.starts_with("lmc: 1 decision waits for you, the oldest for "),
         "{line}"
     );
+}
+
+// ---------------------------------------------------------------- exposure, keep, kill (spec 04 §12)
+
+/// An `exposure` block whose check with the change off is `off`.
+fn exposure(off: &str) -> Value {
+    json!({"flag": "GREET", "cohort": "the team", "off_check": off, "on_check": "sh greet.sh on",
+           "kill": "unset GREET"})
+}
+
+/// A keep rule of `>= 0.15` with one removal task; `read` is the command that prints the metric.
+fn keep(read: Option<&str>) -> Value {
+    let mut keep = json!({"metric": "greetings a day", "threshold": ">= 0.15", "decide_by": "2099-01-31",
+        "removal": {"tasks": [{"id": "T9", "title": "remove greet", "files": ["greet.sh"], "check": "test ! -f greet.sh"}]}});
+    if let Some(cmd) = read {
+        keep["read"] = json!(cmd);
+    }
+    keep
+}
+
+/// One task of an approved plan, from its worker to the `lmc next` after the FINAL review.
+fn build_one(r: &Repo, task: &str) -> Value {
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["task", "check", task])["ok"], true);
+    r.lmc(&["next"]);
+    r.review(task, "PASS", &[]);
+    r.lmc(&["next"]);
+    let v = r.lmc(&["verify"]);
+    assert_eq!(v["ok"], true, "{v}");
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    r.lmc(&["next"])
+}
+
+/// A tier 0 feature with an exposure and a keep rule, built and done: lmc watches it.
+fn watched(r: &Repo, read: Option<&str>) -> Value {
+    r.approved(json!({"tasks": one_task(), "checks": ["test -f spec.md"],
+                      "exposure": exposure("sh greet.sh off"), "keep": keep(read)}));
+    r.write("greet.sh", "echo hello\n");
+    build_one(r, "T1")
+}
+
+/// Time passes: the decide-by date of the watched feature is `date`.
+fn decide_by(r: &Repo, date: &str) {
+    let file = r.root.join(".checkpoint/state.json");
+    let mut st: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    st["watch"]["decide_by"] = json!(date);
+    fs::write(&file, st.to_string()).unwrap();
+    reseal(r);
+}
+
+/// The text of the `keep` line of a done report.
+fn keep_line(v: &Value) -> String {
+    action(v, "done")["report"]["keep"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no keep line in {v}"))
+        .to_string()
+}
+
+/// KL-1, KL-5, KL-6: an exposure or a keep block that lacks a part is rejected, and removal tasks
+/// are validated as tasks.
+#[test]
+fn an_exposure_or_keep_block_that_lacks_a_part_is_rejected() {
+    let p = rejected(
+        json!({"exposure": {"flag": "GREET", "cohort": "the team", "on_check": "sh greet.sh on", "kill": "unset GREET"},
+        "keep": {"metric": "greetings a day", "threshold": "at least 0.15", "decide_by": "soon"}}),
+    );
+    for part in [
+        "exposure: `off_check` is missing",
+        "keep: `threshold` is `>=`, `>`, `<=` or `<` and a number, such as `>= 0.15`",
+        "keep: `decide_by` is a date, such as 2027-01-31",
+        "keep: `removal.tasks` is empty",
+    ] {
+        assert!(p.contains(part), "{part}\n{p}");
+    }
+    let mut late = keep(None);
+    late["decide_by"] = json!("2020-01-01");
+    late["removal"]["tasks"][0]["id"] = json!("T1");
+    let p = rejected(json!({"keep": late}));
+    assert!(
+        p.contains("keep: `decide_by` 2020-01-01 is not after today"),
+        "{p}"
+    );
+    assert!(p.contains("T1"), "{p}");
+
+    // The approval question names the keep rule and how many tasks take the change out.
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({"exposure": exposure("sh greet.sh off"), "keep": keep(None)}));
+    let q = question(&r.to_ready());
+    assert!(
+        q.contains(" Keep rule: greetings a day >= 0.15 by 2099-01-31; if it is not met, 1 removal task take the change out."),
+        "{q}"
+    );
+}
+
+/// AT-KL1, KL-2, KL-3: the exposure's checks run at verify as X1 and X2, and a failing off check
+/// is a failed `verify` row with that id.
+#[test]
+fn a_failing_off_check_is_a_failed_verify_row_named_x1() {
+    let r = Repo::new();
+    r.approved(
+        json!({"tasks": one_task(), "exposure": exposure("test -f off.ok"), "keep": keep(None)}),
+    );
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    let v = r.lmc(&["verify"]);
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["final_failures"][0]["check"], "X1", "{v}");
+    let led = ledger(&r);
+    let failed: Vec<&Value> = rows(&led, "verify")
+        .into_iter()
+        .filter(|r| r["result"] == "fail")
+        .collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["id"], "X1");
+    assert_eq!(failed[0]["check"], "test -f off.ok");
+}
+
+/// AT-KL2, AT-KL4, KL-4, KL-13: a reading under the threshold is a kill verdict. The question
+/// shows both numbers and the human's kill command, and Keep anyway needs a reason.
+#[test]
+fn a_reading_under_the_threshold_asks_remove_or_keep_and_keep_needs_a_reason() {
+    let r = Repo::new();
+    let v = watched(&r, Some("echo 0.09"));
+    assert_eq!(
+        keep_line(&v),
+        "Watched: greetings a day >= 0.15 by 2099-01-31. `.checkpoint/lmc decide add-greeting` decides earlier."
+    );
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "watch")[0]["decide_by"], "2099-01-31");
+    assert!(
+        rows(&led, "verify")[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("1 final check, the exposure's off and on checks"),
+        "{led:?}"
+    );
+
+    decide_by(&r, "2020-01-01");
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    for part in [
+        "greetings a day is 0.09, and the keep rule is >= 0.15.",
+        "run `unset GREET` yourself: lmc never runs it.",
+        "[lmc kill-",
+    ] {
+        assert!(q.contains(part), "{part}\n{q}");
+    }
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "reading")[0]["value"], 0.09, "{led:?}");
+    assert_eq!(rows(&led, "keep")[0]["result"], "fail", "{led:?}");
+    assert_eq!(rows(&led, "keep")[0]["on_time"], false, "{led:?}");
+
+    // No reason typed: not accepted, and the question comes again.
+    let h = r.answer(&v, "Keep anyway");
+    assert!(h.to_string().contains("without a reason"), "{h}");
+    assert!(rows(&ledger(&r), "override").is_empty());
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains("Remove it?"), "{v}");
+    r.answer(&v, "Keep anyway: the team was on holiday");
+    let led = ledger(&r);
+    assert_eq!(
+        rows(&led, "override")[0]["reason"],
+        "the team was on holiday",
+        "{led:?}"
+    );
+    assert_eq!(rows(&led, "reading").len(), 1, "{led:?}");
+    let v = r.lmc(&["next"]);
+    assert_eq!(keep_line(&v), "Kept by override: the team was on holiday.");
+}
+
+/// AT-KL3: no reading by the decide-by date plus the grace days is a kill verdict.
+#[test]
+fn no_reading_by_the_grace_days_is_a_kill_verdict() {
+    let r = Repo::new();
+    watched(&r, None);
+    decide_by(&r, "2020-01-01");
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    assert!(
+        q.contains("greetings a day is no reading, and the keep rule is >= 0.15."),
+        "{q}"
+    );
+    let led = ledger(&r);
+    assert!(rows(&led, "reading").is_empty(), "{led:?}");
+    assert_eq!(rows(&led, "keep")[0]["result"], "fail", "{led:?}");
+    let w = r.lmc(&["waiting", "--json"]);
+    assert_eq!(w["waiting"][0]["owner"], "human", "{w}");
+}
+
+/// AT-KL5, KL-14, KL-15, KL-16: Remove now builds the removal tasks with worker, check and
+/// reviewer under the approval the plan has; the feature closes as killed, on time, and the
+/// human's line on what it taught goes to learning.md.
+#[test]
+fn remove_now_builds_the_removal_tasks_and_closes_the_feature_as_killed() {
+    let r = Repo::with_knowledge();
+    watched(&r, Some("echo 0.09"));
+    r.hook(
+        "prompt",
+        json!({"session_id": "s1", "prompt": "decide the greeting now"}),
+    );
+    assert_eq!(r.lmc(&["decide", SLUG])["ok"], true);
+    let v = r.lmc(&["next"]);
+    assert_eq!(
+        action(&v, "ask")["questions"][0]["options"][0]["description"],
+        "Build the 1 removal task that take it out; no new approval",
+        "{v}"
+    );
+    r.answer(&v, "Remove now");
+    assert_eq!(r.lmc(&["status"])["phase"], "building");
+
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+    assert!(prompt(&v).contains("T9"), "{v}");
+    fs::remove_file(r.root.join("greet.sh")).unwrap();
+    assert_eq!(r.lmc(&["task", "check", "T9"])["ok"], true);
+    assert_eq!(
+        action(&r.lmc(&["next"]), "agent")["agent"],
+        "lmc-sdlc:reviewer"
+    );
+    r.review("T9", "PASS", &[]);
+    r.lmc(&["next"]);
+    let v = r.lmc(&["verify"]);
+    assert_eq!(v["ok"], true, "{v}");
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "approve").len(), 1, "{led:?}");
+    assert_eq!(rows(&led, "claim")[1]["removal"], true, "{led:?}");
+    let kill = rows(&led, "kill");
+    assert_eq!(kill[0]["result"], "pass", "{led:?}");
+    assert_eq!(kill[0]["on_time"], true, "{led:?}");
+    assert_eq!(rows(&led, "done").len(), 1, "{led:?}");
+
+    // One line on what it taught; only lmc writes the file.
+    assert!(question(&v).contains("What did it teach?"), "{v}");
+    let h = r.hook(
+        "pre-tool",
+        json!({"tool_name": "Write", "tool_input": {"file_path": r.path("lmc/add-greeting/learning.md")}}),
+    );
+    assert_eq!(deny_of(&h), "deny", "{h}");
+    r.answer(&v, "Nobody greets a script");
+    let learning = work_file(&r, "learning.md");
+    assert!(
+        learning.contains(" killed: Nobody greets a script\n"),
+        "{learning}"
+    );
+    let v = r.lmc(&["next"]);
+    assert_eq!(
+        keep_line(&v),
+        "Killed: tier 0: removed, no sign-off needed."
+    );
+    r.lmc(&["knowledge", "refresh"]);
+    let feature = bundle(&r, "features/add-greeting.md");
+    assert!(feature.contains("tags: [feature, killed]"), "{feature}");
+    assert!(
+        feature.contains(" killed: Nobody greets a script"),
+        "{feature}"
+    );
+    assert_eq!(r.lmc(&["signals", "--json"])["ok"], true);
+}
+
+/// AT-KL6, KL-9, KL-10, KL-11: an early decision needs the human's word. lmc asks for the
+/// reading when the plan has no `read`, and a reading that meets the rule keeps the feature.
+#[test]
+fn decide_needs_the_humans_word_and_a_reading_that_meets_the_rule_keeps_the_feature() {
+    let r = Repo::new();
+    watched(&r, None);
+    let v = r.lmc(&["decide", SLUG]);
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v.to_string().contains("only when the human asks"), "{v}");
+    let m = r.lmc(&["status"])["message"].as_str().unwrap().to_string();
+    assert!(
+        m.contains("\nadd-greeting: watched until 2099-01-31.\n"),
+        "{m}"
+    );
+    let w = r.lmc(&["waiting", "--json"]);
+    assert_eq!(
+        w["waiting"][0]["waits_on"], "its decide-by date 2099-01-31",
+        "{w}"
+    );
+    assert_eq!(w["waiting"][0]["owner"], "lmc", "{w}");
+
+    r.hook(
+        "prompt",
+        json!({"session_id": "s1", "prompt": "decide the greeting now"}),
+    );
+    assert_eq!(r.lmc(&["decide", SLUG])["ok"], true);
+    let m = r.lmc(&["status"])["message"].as_str().unwrap().to_string();
+    assert!(
+        m.contains("\nadd-greeting: keep decision due (2099-01-31).\n"),
+        "{m}"
+    );
+    let v = r.lmc(&["next"]);
+    assert!(
+        question(&v).contains("Type the reading as a number."),
+        "{v}"
+    );
+    let h = r.answer(&v, "plenty");
+    assert!(h.to_string().contains("a reading is one number"), "{h}");
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "0.2");
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "reading")[0]["value"], 0.2, "{led:?}");
+    let kept = rows(&led, "keep");
+    assert_eq!(kept[0]["result"], "pass", "{led:?}");
+    assert_eq!(kept[0]["on_time"], true, "{led:?}");
+    let v = r.lmc(&["next"]);
+    assert_eq!(
+        keep_line(&v),
+        "Kept: greetings a day is 0.2, the rule is >= 0.15."
+    );
+    assert_eq!(r.lmc(&["waiting", "--json"])["waiting"], json!([]));
+}
+
+/// KL-8: a watched feature holds no slot: the next feature starts, and the watched one keeps a
+/// state of its own until its decision.
+#[test]
+fn a_watched_feature_keeps_its_state_when_the_next_feature_starts() {
+    let r = Repo::new();
+    watched(&r, Some("echo 0.2"));
+    r.write("other.md", "# Other\n\nCut text.\n");
+    let v = r.lmc(&["init", "other.md"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(r
+        .root
+        .join(".checkpoint/streams/add-greeting.json")
+        .is_file());
+    let w = r.lmc(&["waiting", "--json"]);
+    let list = w["waiting"].as_array().unwrap();
+    assert!(
+        list.iter()
+            .any(|f| f["feature"] == SLUG && f["waits_on"] == "its decide-by date 2099-01-31"),
+        "{w}"
+    );
+    r.hook(
+        "prompt",
+        json!({"session_id": "s1", "prompt": "decide the greeting now"}),
+    );
+    let v = r.lmc(&["decide", SLUG]);
+    assert_eq!(v["ok"], true, "{v}");
+    let v = r.lmc(&["next", "--feature", SLUG]);
+    assert_eq!(
+        keep_line(&v),
+        "Kept: greetings a day is 0.2, the rule is >= 0.15."
+    );
+    assert_eq!(r.lmc(&["status"])["slug"], "other");
+}
+
+/// KL-4, KL-10, KL-14: the sign-off brief shows the kill command as the human's; with no reading
+/// to take, the removal is built and signed as the tier asks.
+#[test]
+fn a_removal_is_signed_off_as_its_tier_asks() {
+    let r = Repo::new();
+    r.approved(
+        json!({"tier": 1, "tasks": one_task(), "checks": ["test -f spec.md"],
+                      "exposure": exposure("sh greet.sh off"), "keep": keep(None)}),
+    );
+    r.write("greet.sh", "echo hello\n");
+    let v = build_one(&r, "T1");
+    assert!(
+        v.to_string()
+            .contains("To turn it off, you run `unset GREET`: lmc never runs it."),
+        "{v}"
+    );
+    r.answer(&v, "Dana O'Neill");
+    r.hook(
+        "prompt",
+        json!({"session_id": "s1", "prompt": "decide the greeting now"}),
+    );
+    assert_eq!(r.lmc(&["decide", SLUG])["ok"], true);
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "No reading");
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains("is no reading"), "{v}");
+    r.answer(&v, "Remove now");
+    fs::remove_file(r.root.join("greet.sh")).unwrap();
+    let v = build_one(&r, "T9");
+    assert!(question(&v).contains("[lmc signoff-"), "{v}");
+    r.answer(&v, "Dana O'Neill");
+    let led = ledger(&r);
+    let kill = rows(&led, "kill");
+    assert_eq!(kill[0]["signoffs"], json!(["Dana O'Neill"]), "{led:?}");
+    assert_eq!(kill[0]["on_time"], true, "{led:?}");
+    assert_eq!(rows(&led, "approve").len(), 1, "{led:?}");
 }

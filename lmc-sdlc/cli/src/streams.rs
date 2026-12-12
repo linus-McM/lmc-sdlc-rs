@@ -33,6 +33,20 @@ pub fn wait(ctx: &Ctx, st: &State, led: &[Value]) -> Wait {
             since: at(asked),
         };
     }
+    // A watched feature waits for its decide-by date, then for the human (KL-9).
+    if let Some(w) = st.watch.as_ref().filter(|_| st.phase == "done") {
+        let due = crate::keep::due(w);
+        return Wait {
+            what: if due {
+                format!("the keep decision, due {}", w.decide_by)
+            } else {
+                format!("its decide-by date {}", w.decide_by)
+            },
+            human: due,
+            decision: due,
+            since: at(rows().find(|r| r["gate"] == "watch")),
+        };
+    }
     let agents = crate::flow::in_flight(ctx, st);
     let steps: Vec<&str> = st
         .tasks
@@ -62,7 +76,7 @@ pub fn wait(ctx: &Ctx, st: &State, led: &[Value]) -> Wait {
     }
 }
 
-/// Every active feature, and the desk when it asks, with what it waits on: the decisions the
+/// Every active feature, every watched one, and the desk when it asks, with what it waits on: the decisions the
 /// human owes first, then their other steps, the oldest first.
 fn waits(ctx: &Ctx) -> Vec<(String, Wait)> {
     let led = ctx.ledger();
@@ -70,6 +84,7 @@ fn waits(ctx: &Ctx) -> Vec<(String, Wait)> {
     let mut all: Vec<(String, Wait)> = ctx
         .active()
         .iter()
+        .chain(&ctx.watching())
         .chain(asked.pending.is_some().then_some(&(desk, asked)))
         .map(|(c, st)| (st.slug.clone(), wait(c, st, &led)))
         .collect();

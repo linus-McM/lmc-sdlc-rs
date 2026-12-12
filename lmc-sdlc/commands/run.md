@@ -1,6 +1,6 @@
 ---
 description: Build an approved CHECKPOINT plan task by task until done. Resumes the build where it stopped. Plan and approve first with /lmc-sdlc:plan.
-argument-hint: "[<slug>|status|waiting|signals|ladder [set <key> <value>]|revert <slug>|impossible [show <id>|rerun <id> [input]|export]]"
+argument-hint: "[<slug>|status|waiting|signals|ladder [set <key> <value>]|revert <slug>|decide <slug>|impossible [show <id>|rerun <id> [input]|export]]"
 allowed-tools: Bash(.checkpoint/lmc *), Bash(open *), AskUserQuestion, Agent, Skill
 ---
 Arguments: $ARGUMENTS
@@ -8,6 +8,7 @@ Arguments: $ARGUMENTS
 - `status`: run `.checkpoint/lmc status` and show its `message`. Then stop. If a hook then says the build loop is not complete, say in one line that the build goes on, and do the loop.
 - `signals`: run `.checkpoint/lmc signals` and show what it prints. Then stop.
 - `revert <slug>`: run `.checkpoint/lmc revert <slug>`, do its `actions`, then do what its `after` says.
+- `decide <slug>`: run `.checkpoint/lmc decide <slug>`, then do what its `after` says.
 - `waiting`, `ladder …`, `impossible …`: run `.checkpoint/lmc` with the same words. Show what it prints; if it has `actions`, do them, then do what its `after` says.
 - The slug of an active feature: the loop for that feature, with `--feature <slug>` at the end of every `.checkpoint/lmc` command.
 - Nothing: the loop. It starts the build of the approved plan, or resumes it where it stopped.

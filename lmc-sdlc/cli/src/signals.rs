@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
-const DAY: i64 = 86_400;
+pub const DAY: i64 = 86_400;
 
 static REVERTS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"This reverts commit ([0-9a-f]{7,40})").unwrap());
@@ -38,6 +38,8 @@ struct Feature {
     kill_verdict: bool,
     killed: bool,
     killed_on_time: bool,
+    /// Its removal has begun.
+    removing: bool,
     /// Built in a worktree of its own.
     worktree: bool,
     /// Its last baseline passed.
@@ -113,6 +115,8 @@ fn features(led: &[Value]) -> Vec<Feature> {
         };
         let Some(f) = found else { continue };
         match gate {
+            // The claim of a removal is not the feature's work: its files go back on purpose.
+            "claim" if pass && r["removal"] == true => f.removing = true,
             "claim" if pass => {
                 f.claim = Some(Claim {
                     files: r["files"]
@@ -175,7 +179,11 @@ fn detect(ctx: &Ctx, feats: &mut [Feature], win: &[usize]) -> Vec<usize> {
     // Newest first: a revert commit that touches the files of two features is the later one's.
     for &i in win.iter().rev() {
         let f = &feats[i];
-        let Some(c) = f.claim.as_ref().filter(|_| !f.reverted && !f.killed) else {
+        let Some(c) = f
+            .claim
+            .as_ref()
+            .filter(|_| !(f.reverted || f.killed || f.removing))
+        else {
             continue;
         };
         let paths: Vec<&str> = c.files.iter().map(String::as_str).collect();
@@ -430,8 +438,9 @@ pub fn cmd_signals(ctx: &Ctx, args: &[String]) -> Res<Value> {
 pub fn status(ctx: &Ctx, owed: usize, v: &mut Value) {
     let s = crate::ladder::standing(ctx);
     let revert = s.facts.revert;
+    let watched = crate::keep::status(ctx).map_or(String::new(), |l| format!("\n{l}."));
     v["message"] = json!(format!(
-        "{}\nRung {}. Revert rate {} ({}). {} owed.",
+        "{}{watched}\nRung {}. Revert rate {} ({}). {} owed.",
         v["message"].as_str().unwrap_or(""),
         s.rung,
         rate_text(&revert),

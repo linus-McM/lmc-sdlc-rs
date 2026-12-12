@@ -62,9 +62,11 @@ fn read_plan(ctx: &Ctx, st: &State) -> Result<(Plan, String), Vec<String>> {
     Ok((plan, text))
 }
 
+/// The plan being built: once a kill is decided, its removal tasks (KL-14).
 pub fn load_plan(ctx: &Ctx, st: &State) -> Res<Plan> {
+    let removing = st.watch.as_ref().is_some_and(|w| w.removing);
     read_plan(ctx, st)
-        .map(|(p, _)| p)
+        .map(|(p, _)| if removing { p.removal() } else { p })
         .or_else(|e| fail(e.join("; ")))
 }
 
@@ -255,6 +257,14 @@ fn triage(ctx: &Ctx, st: &State, plan: &Plan) -> (Vec<String>, Vec<Question>, Ve
             "kind is `{}`, and this feature began as `{}`: `lmc init --kind` sets the kind",
             planned.unwrap_or("feature"),
             begun.unwrap_or("feature")
+        ));
+    }
+    // The keep rule is decided after the day of approval (KL-5).
+    let decide_by = plan.keep.as_ref().filter(|_| is_pre(st));
+    if let Some(k) = decide_by.filter(|k| k.due().is_some_and(|d| d <= epoch())) {
+        errors.push(format!(
+            "keep: `decide_by` {} is not after today",
+            k.decide_by
         ));
     }
     (errors, open, pending)
@@ -853,9 +863,13 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
     } else {
         slug
     };
-    if active.iter().any(|(_, st)| st.slug == slug) {
+    if active
+        .iter()
+        .chain(&ctx.watching())
+        .any(|(_, st)| st.slug == slug)
+    {
         return fail(format!(
-            "the feature `{slug}` is active: name this one with `--slug <slug>`"
+            "the feature `{slug}` is active or watched: name this one with `--slug <slug>`"
         ));
     }
     // The feature's worktree comes first: a refusal leaves nothing of the feature behind.
@@ -867,10 +881,12 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
              (LMC_WORKTREE=off, --no-worktree, or no worktree can be made here)",
         );
     }
-    // A finished stream gives up its place.
-    for (c, _) in ctx.features().iter().filter(|f| f.1.phase == "done") {
+    // A finished stream gives up its place, unless lmc still asks about it.
+    let over = |st: &State| st.phase == "done" && st.watch.is_none() && !st.learn;
+    for (c, _) in ctx.features().iter().filter(|f| over(&f.1)) {
         c.forget();
     }
+    ctx.park()?;
     let slotted = ctx.slot(&slug);
     let treed = slotted.with_tree(
         prepared
@@ -2193,10 +2209,17 @@ fn next_build(ctx: &Ctx, st: &mut State) -> Res<Value> {
         "verifying" => Ok(verify_step(ctx, st)),
         "final_review" => next_final(ctx, st, &plan),
         "signoff" => signoff_step(ctx, st, &plan),
-        _ => Ok(verdict(
-            st,
-            vec![json!({"kind": "done", "report": report(ctx, st)})],
-        )),
+        _ => {
+            let ask = crate::keep::step(ctx, st, &plan);
+            if let Some(a) = ask.or_else(|| crate::keep::learned_ask(ctx, st)) {
+                return Ok(verdict(st, vec![a]));
+            }
+            let mut report = report(ctx, st);
+            if let Some(line) = crate::keep::line(ctx, st) {
+                report["keep"] = json!(line);
+            }
+            Ok(verdict(st, vec![json!({"kind": "done", "report": report})]))
+        }
     }
 }
 
@@ -3427,6 +3450,12 @@ fn signoff_brief(ctx: &Ctx, st: &State, plan: &Plan, shown: Option<usize>, full:
     if !ran.is_empty() {
         s += &format!("\nIrreversible actions done: {}.", ran.join(", "));
     }
+    if let Some(x) = &plan.exposure {
+        s += &format!(
+            "\nTo turn it off, you run `{}`: lmc never runs it.",
+            plain(&x.kill, 200)
+        );
+    }
     // What no check proves comes first: it is what the human's name stands for.
     let hard: Vec<String> = plan
         .requirements
@@ -3993,6 +4022,15 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
     for a in &plan.irreversible {
         s += &format!(" Irreversible: {}.", plan::irreversible_line(plan, a));
     }
+    if let Some(k) = &plan.keep {
+        s += &format!(
+            " Keep rule: {} {} by {}; if it is not met, {} take the change out.",
+            k.metric,
+            k.threshold,
+            k.decide_by,
+            n(k.removal.tasks.len(), "removal task")
+        );
+    }
     let stretch: Vec<&str> = plan
         .requirements
         .iter()
@@ -4295,6 +4333,23 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<Option<Stri
         ("export", "Export") => crate::impossible::export(ctx, st),
         ("export", _) => {}
         (_, "Not yet") => st.held = true,
+        ("reading", text) if st.watch.is_some() => {
+            let plan = load_plan(ctx, st)?;
+            match (plan.keep.as_ref(), text, text.trim().parse::<f64>()) {
+                (Some(k), "No reading", _) => crate::keep::judge(ctx, st, k, None),
+                (Some(k), _, Ok(v)) => crate::keep::judge(ctx, st, k, Some(v)),
+                _ => {
+                    return Ok(Some(format!(
+                        "lmc did not use the human's answer {text:?}: a reading is one number. Tell the human so;                          the question comes again."
+                    )))
+                }
+            }
+        }
+        ("kill", "Remove now") if st.watch.is_some() => return remove_now(ctx, st),
+        ("kill", text) if st.watch.is_some() && text.starts_with("Keep anyway") => {
+            return Ok(crate::keep::keep_anyway(ctx, st, text))
+        }
+        ("learned", line) if st.learn && !line.is_empty() => crate::keep::learned(ctx, st, line)?,
         ("approve", "Approve") => approve_plan(ctx, st)?,
         ("approve", text) => {
             add_change(ctx, st, text);
@@ -4589,24 +4644,47 @@ fn signer_evidence(ctx: &Ctx) -> Value {
 /// actions come out of force, and the review diffs go.
 fn finish(ctx: &Ctx, st: &mut State) {
     let tier = st.approved.as_ref().map_or(0, |a| a.tier);
+    let what = match &st.watch {
+        Some(w) if w.removing => "removed",
+        _ => "complete",
+    };
     let detail = if st.signoffs.is_empty() {
-        format!("tier {tier}: complete, no sign-off needed")
+        format!("tier {tier}: {what}, no sign-off needed")
     } else {
         format!(
-            "tier {tier}: complete, signed off by {}",
+            "tier {tier}: {what}, signed off by {}",
             st.signoffs.join(" and ")
         )
     };
     st.phase = "done".into();
-    ctx.record(
-        &st.slug,
-        "done",
-        "pass",
-        &detail,
-        json!({"tier": tier, "signoffs": st.signoffs}),
-    );
-    if let Ok(plan) = load_plan(ctx, st) {
-        crate::impossible::solved(ctx, st, &plan);
+    let plan = load_plan(ctx, st).ok();
+    match st.watch.take() {
+        // The removal is built and signed: the feature closes as killed (KL-15).
+        Some(w) if w.removing => {
+            ctx.record(
+                &st.slug,
+                "kill",
+                "pass",
+                &detail,
+                json!({"tier": tier, "signoffs": st.signoffs, "on_time": w.on_time}),
+            );
+            st.learn = true;
+        }
+        _ => {
+            ctx.record(
+                &st.slug,
+                "done",
+                "pass",
+                &detail,
+                json!({"tier": tier, "signoffs": st.signoffs}),
+            );
+            if let Some(keep) = plan.as_ref().and_then(|p| p.keep.as_ref()) {
+                crate::keep::watch(ctx, st, keep);
+            }
+        }
+    }
+    if let Some(plan) = &plan {
+        crate::impossible::solved(ctx, st, plan);
     }
     release_rules(ctx, st);
     crate::worktree::release(ctx, st);
@@ -4751,14 +4829,7 @@ fn approve_plan(ctx: &Ctx, st: &mut State) -> Res<()> {
             (t.id.clone(), state)
         })
         .collect();
-    st.baseline = Some(baseline_of(&plan));
-    st.replanned = false;
-    st.phase = "building".into();
-    st.verify_seq = None;
-    st.verify_escalated = false;
-    st.briefed = false;
-    st.refused = None;
-    write_manifest(ctx, st, &plan)?;
+    start_build(ctx, st, &plan)?;
     ctx.record(
         &st.slug,
         "approve",
@@ -4769,6 +4840,24 @@ fn approve_plan(ctx: &Ctx, st: &mut State) -> Res<()> {
         json!({"hash": st.approved.as_ref().map(|a| &a.plan), "kept": kept,
                "assumptions": plan.assumptions.len()}),
     );
+    claim(ctx, st, &plan, false);
+    Ok(())
+}
+
+/// The build of `plan` begins: its tasks are in `st.tasks`.
+fn start_build(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<()> {
+    st.baseline = Some(baseline_of(plan));
+    st.replanned = false;
+    st.phase = "building".into();
+    st.verify_seq = None;
+    st.verify_escalated = false;
+    st.briefed = false;
+    st.refused = None;
+    write_manifest(ctx, st, plan)
+}
+
+/// The files the build of `plan` may change are claimed, and its rules are installed.
+fn claim(ctx: &Ctx, st: &mut State, plan: &Plan, removal: bool) {
     let base = st
         .worktree
         .as_ref()
@@ -4779,15 +4868,62 @@ fn approve_plan(ctx: &Ctx, st: &mut State) -> Res<()> {
                 .map(|b| b.trim().to_string())
         });
     let files = plan.files();
-    ctx.record(
-        &st.slug,
-        "claim",
-        "pass",
-        &n(files.len(), "file"),
-        json!({"files": files, "head": st.approved.as_ref().and_then(|a| a.head.clone()), "base": base}),
-    );
-    install_rules(ctx, st, &plan);
-    Ok(())
+    let mut extra = json!({"files": files, "head": st.approved.as_ref().and_then(|a| a.head.clone()), "base": base});
+    if removal {
+        extra["removal"] = json!(true);
+    }
+    ctx.record(&st.slug, "claim", "pass", &n(files.len(), "file"), extra);
+    install_rules(ctx, st, plan);
+}
+
+/// `Remove now` (KL-14): the removal tasks are built as any build, under the approval the plan
+/// has. Returns what Claude is told when the removal cannot start.
+fn remove_now(ctx: &Ctx, st: &mut State) -> Res<Option<String>> {
+    let plan = load_plan(ctx, st)?.removal();
+    st.phase = "building".into();
+    let alone =
+        crate::worktree::split(st).is_some() || ctx.active().iter().all(|f| f.1.slug == st.slug);
+    let why = match crate::worktree::present(st) {
+        Err(e) => Some(e.reason),
+        Ok(()) if !alone => Some(
+            "this feature was built in the project folder, where another feature is active now"
+                .into(),
+        ),
+        Ok(()) => None,
+    };
+    if let Some(why) = why {
+        st.phase = "done".into();
+        return Ok(Some(format!(
+            "lmc cannot start the removal: {why}. Tell the human so; the question comes again."
+        )));
+    }
+    if let Some(w) = st.watch.as_mut() {
+        w.on_time = crate::keep::on_time(ctx, w);
+        w.removing = true;
+    }
+    if let Some(a) = st.approved.as_mut() {
+        a.head = ctx.head();
+    }
+    st.tasks = plan
+        .tasks
+        .iter()
+        .map(|t| {
+            let state = TaskState {
+                status: "pending".into(),
+                ..Default::default()
+            };
+            (t.id.clone(), state)
+        })
+        .collect();
+    st.signoffs.clear();
+    st.judged.clear();
+    st.baseline_run = None;
+    if let Some(w) = st.worktree.as_mut() {
+        crate::worktree::list(ctx, w)?;
+    }
+    start_build(ctx, st, &plan)?;
+    claim(ctx, st, &plan, true);
+    Ok(None)
 }
 
 /// The human asks to continue after "Not yet".
@@ -5074,7 +5210,21 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     let started = now();
     // A feature in a worktree ends its verification with the worktree's pre-merge gate.
     let gated = st.worktree.clone().filter(|_| crate::worktree::enabled());
-    let total = plan.tasks.len() + plan.checks.len() + usize::from(gated.is_some());
+    // A final check is named by its number (`F1`, as in plan.md); the exposure's checks, with
+    // the change off and on, are `X1` and `X2` and run after them (KL-2).
+    let finals: Vec<(String, &String)> = plan
+        .checks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (format!("F{}", i + 1), c))
+        .chain(plan.exposure.iter().flat_map(|x| {
+            [
+                ("X1".to_string(), &x.off_check),
+                ("X2".to_string(), &x.on_check),
+            ]
+        }))
+        .collect();
+    let total = plan.tasks.len() + finals.len() + usize::from(gated.is_some());
     ctx.verify_mark(&started, 0, total);
     let _mark = VerifyMark(ctx);
     let mut results = vec![];
@@ -5103,10 +5253,9 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
                 );
             }
         }
-        // A final check is named by its number (`F1`, as in plan.md). Its command is printed only
-        // when it fails: a passing check's command is text nobody in the session needs again.
-        for (i, c) in plan.checks.iter().enumerate() {
-            let fid = format!("F{}", i + 1);
+        // A final check's command is printed only when it fails: a passing check's command is
+        // text nobody in the session needs again.
+        for (fid, c) in &finals {
             let (code, out) = run_shell(&ctx.tree, c, 1800);
             results.push(json!({"check": fid, "exit": code}));
             ctx.verify_mark(&started, results.len(), total);
@@ -5202,8 +5351,12 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     }
     st.verify_escalated = false;
     st.phase = "final_review".into();
+    let exposed = match plan.exposure {
+        Some(_) => ", the exposure's off and on checks",
+        None => "",
+    };
     let passed = format!(
-        "{} and {}{gate_said}",
+        "{} and {}{exposed}{gate_said}",
         n(plan.tasks.len(), "task check"),
         n(plan.checks.len(), "final check")
     );
