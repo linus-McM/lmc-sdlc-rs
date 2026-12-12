@@ -556,7 +556,7 @@ fn post_edit(ctx: &Ctx, ev: &Value) -> Res<i32> {
         return Ok(0);
     }
     let plan = load_plan(ctx, &st)?;
-    if !plan.tasks.iter().any(|t| t.files.contains(&r)) {
+    if !plan.lists(&r) {
         ctx.record(&st.slug, "plan-sync", "fail", &r, json!({}));
         return Ok(block(&format!(
             "{r} is not in any task's files. Revert it, or end with `BLOCKED: <id> needs {r}` so the human can replan."
@@ -774,7 +774,7 @@ fn post_run(ctx: &Ctx, ev: &Value) -> Res<i32> {
             return Ok(0);
         }
     }
-    changed.retain(|p| !plan.tasks.iter().any(|t| t.files.contains(p)));
+    changed.retain(|p| !plan.lists(p));
     if changed.is_empty() {
         return Ok(0);
     }

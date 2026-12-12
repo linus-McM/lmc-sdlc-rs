@@ -216,6 +216,7 @@ impl Repo {
         for (k, v) in over.as_object().unwrap() {
             plan[k] = v.clone();
         }
+        complete(&mut plan);
         fs::write(
             self.root.join("lmc").join(SLUG).join("plan.json"),
             plan.to_string(),
@@ -268,6 +269,21 @@ impl Repo {
 
     fn write(&self, p: &str, body: &str) {
         fs::write(self.root.join(p), body).unwrap();
+    }
+}
+
+/// What every plan states since 0.7, filled in where a test leaves it out: no obstacle, nothing
+/// a user observes, and each requirement proven by a check. `null` stays as written.
+fn complete(plan: &mut Value) {
+    let p = plan.as_object_mut().unwrap();
+    p.entry("ambition")
+        .or_insert(json!({"ask": "what the spec asks", "piles": []}));
+    p.entry("user_facing").or_insert(json!(false));
+    for r in p["requirements"].as_array_mut().unwrap() {
+        r.as_object_mut()
+            .unwrap()
+            .entry("verify")
+            .or_insert(json!("check"));
     }
 }
 
@@ -4570,12 +4586,13 @@ fn agents_run_in_the_foreground_and_stop_says_to_wait_for_one() {
 
 /// A tier 1 plan of one task for the feature `slug`: the task writes `file`.
 fn plan_at(r: &Repo, slug: &str, file: &str) {
-    let plan = json!({
+    let mut plan = json!({
         "title": "one file", "tier": 1,
         "requirements": [{"id": "R1", "text": "the file is there"}],
         "tasks": [{"id": "T1", "title": "write it", "req": ["R1"], "files": [file], "check": format!("test -f {file}")}],
         "checks": [format!("test -f {file}")], "questions": []
     });
+    complete(&mut plan);
     fs::write(
         r.root.join("lmc").join(slug).join("plan.json"),
         plan.to_string(),
@@ -9774,4 +9791,319 @@ fn the_human_reports_a_revert_and_the_check_that_missed_it() {
         m.ends_with("\nRung 2. Revert rate 1.00 (1 finished feature). 0 decisions owed."),
         "{m}"
     );
+}
+
+// ---------------------------------------------------------------- spec 04, increment 2
+
+/// The first planner prompt after the plan in `over`: it lists what lmc rejected.
+fn rejected(over: Value) -> String {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(over);
+    prompt(&r.lmc(&["next"]))
+}
+
+/// AT-AM1, AT-VF1, AT-RL1: a plan states its ambition pass, how each requirement is proven, and
+/// what users are told.
+#[test]
+fn a_plan_without_ambition_verify_or_collateral_is_rejected() {
+    let p = rejected(json!({"ambition": null}));
+    assert!(p.contains("ambition is missing"), "{p}");
+    let p =
+        rejected(json!({"ambition": {"ask": "greet", "piles": [{"pile": "later", "text": "x"}]}}));
+    assert!(
+        p.contains("ambition.piles[0]: pile \"later\" is not real, inherited or verification"),
+        "{p}"
+    );
+
+    let p = rejected(json!({"requirements": [
+        {"id": "R1", "text": "greet prints hello", "verify": null},
+        {"id": "R2", "text": "greet exits 0", "verify": "hope"},
+    ]}));
+    assert!(p.contains("R1: verify is missing"), "{p}");
+    assert!(
+        p.contains("R2: verify \"hope\" is not one of check, exposure, signal, human"),
+        "{p}"
+    );
+    let p = rejected(json!({"requirements": [
+        {"id": "R1", "text": "greet prints hello", "verify": "human"},
+        {"id": "R2", "text": "greet exits 0", "verify": "exposure"},
+    ]}));
+    assert!(
+        p.contains("R1: a human requirement needs `judged_by`"),
+        "{p}"
+    );
+    assert!(p.contains("so the plan needs a `exposure` block"), "{p}");
+
+    let p = rejected(json!({"user_facing": null}));
+    assert!(p.contains("user_facing is missing"), "{p}");
+    let p = rejected(json!({"user_facing": true}));
+    assert!(
+        p.contains("user_facing is true: add a requirement with"),
+        "{p}"
+    );
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({"user_facing": true, "assumptions": ["No collateral: the greeting is its own documentation."]}));
+    assert!(is_decision(&r.to_ready()));
+}
+
+/// A plan whose third task is a step of the human that no worker's task comes before.
+fn lead_plan() -> Value {
+    json!({
+        "requirements": [{"id": "R1", "text": "greet prints hello"}, {"id": "R2", "text": "greet exits 0"},
+                         {"id": "R3", "text": "the key is in key.txt"}],
+        "tasks": [
+            {"id": "T1", "title": "write greet", "req": ["R1"], "files": ["greet.sh"], "check": "test -f greet.sh"},
+            {"id": "T2", "title": "write bye", "req": ["R2"], "files": ["bye.sh"], "check": "test -f bye.sh"},
+            {"id": "T3", "title": "fetch the key", "req": ["R3"], "files": ["key.txt"], "check": "test -f key.txt",
+             "by": "human", "lead": true, "notes": "Run `sh fetch-key.sh`."}
+        ],
+        "ambition": {"ask": "a greeting that needs a key",
+                     "piles": [{"pile": "real", "text": "Only you can fetch the key", "task": "T3"}]}
+    })
+}
+
+/// AT-AM2, AT-AM3: a real obstacle is a lead step of the human, asked with the first workers.
+#[test]
+fn a_lead_step_is_asked_with_the_first_workers() {
+    let mut worker = lead_plan();
+    worker["ambition"]["piles"][0]["task"] = json!("T1");
+    let p = rejected(worker);
+    assert!(
+        p.contains("ambition.piles[0]: a real entry names a task with"),
+        "{p}"
+    );
+    let mut late = lead_plan();
+    late["tasks"][2]["depends_on"] = json!(["T1"]);
+    let p = rejected(late);
+    assert!(
+        p.contains("T3: a lead step starts the build, so it cannot depend on T1, a worker's task"),
+        "{p}"
+    );
+
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(lead_plan());
+    let v = r.to_ready();
+    let q = question(&v);
+    assert!(
+        q.contains("\nStarts now, yours:\n- Only you can fetch the key (T3)\n"),
+        "{q}"
+    );
+    r.answer(&v, "Approve");
+
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert_eq!(kinds(&v), ["agent", "agent", "ask"], "{v}");
+    assert_eq!(action(&v, "ask")["questions"][0]["header"], "Your step");
+    assert!(question(&v).contains("[lmc lead-"), "{v}");
+    assert!(question(&v).contains("T3"), "{v}");
+    r.write("key.txt", "k\n");
+    r.answer(&v, "Done");
+    let led = ledger(&r);
+    let starts: Vec<&Value> = rows(&led, "task-start")
+        .into_iter()
+        .filter(|l| l["by"] == "human")
+        .collect();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert_eq!(starts[0]["task"], "T3");
+}
+
+/// AT-AM4: an inherited step is asked with Keep and Drop, and never drops a gate.
+#[test]
+fn an_inherited_step_is_asked_and_never_drops_a_gate() {
+    let entry = |drops: Value| {
+        json!({"ask": "a greeting", "piles": [
+            {"pile": "inherited", "text": "A second review round of the greeting", "question": "Q1", "drops": drops}]})
+    };
+    let q1 = json!([{"id": "Q1", "text": "The spec asks for a second review round. Keep it?", "options": ["Keep", "Drop"]}]);
+    let mut gate = irreversible_plan();
+    gate["ambition"] = entry(json!(["migrate the database"]));
+    gate["questions"] = q1.clone();
+    let p = rejected(gate);
+    assert!(
+        p.contains("ambition.piles[0]: migrate the database is the rule of an irreversible action, which is never an inherited step"),
+        "{p}"
+    );
+    let p = rejected(json!({"ambition": entry(json!(["F1"])), "questions": q1}));
+    assert!(p.contains("F1 is a final check"), "{p}");
+    let p = rejected(json!({"ambition": entry(json!(["T2"])),
+        "questions": [{"id": "Q1", "text": "Keep it?", "options": ["Yes", "No"]}]}));
+    assert!(
+        p.contains("ambition.piles[0]: the options of Q1 are Keep, Drop, in that order"),
+        "{p}"
+    );
+
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({"ambition": entry(json!(["R2", "T2"])), "questions": q1}));
+    let v = r.to_ready();
+    assert!(!is_decision(&v), "{v}");
+    r.answer_all(&v, |_| "Drop".into());
+    // The planner may not write the answer in: it is the human's.
+    let mut dropped = entry(json!(["R2", "T2"]));
+    dropped["piles"][0]["answer"] = json!("Keep");
+    r.plan(json!({"ambition": dropped.clone()}));
+    let p = prompt(&r.lmc(&["next"]));
+    assert!(
+        p.contains("holds the answer \"Keep\", which is not what the human answered"),
+        "{p}"
+    );
+    dropped["piles"][0]["answer"] = json!("Drop");
+    r.plan(json!({"ambition": dropped, "requirements": [{"id": "R1", "text": "greet prints hello"}], "tasks": [
+        {"id": "T1", "title": "write greet", "req": ["R1"], "files": ["greet.sh"], "check": "test -f greet.sh"}]}));
+    let v = r.to_ready();
+    assert!(is_decision(&v), "{v}");
+    let q = question(&v);
+    assert!(
+        q.contains("\nProcess steps dropped:\n- A second review round of the greeting\n"),
+        "{q}"
+    );
+}
+
+/// AT-AM5, AT-AM6: a check that is built is used, and a plan asks one stretch question.
+#[test]
+fn a_built_check_is_used_and_one_stretch_is_asked() {
+    let pile = json!({"ask": "a greeting", "piles": [{"pile": "verification", "text": "No test runs greet", "task": "T2"}]});
+    let p = rejected(json!({"ambition": pile, "tasks": [
+        {"id": "T1", "title": "write greet", "req": ["R1"], "files": ["greet.sh"], "check": "test -f greet.sh"},
+        {"id": "T2", "title": "write a probe", "req": ["R2"], "files": ["probe.sh"], "check": "sh probe.sh"}]}));
+    assert!(
+        p.contains("ambition.piles[0]: nothing uses the check T2 builds"),
+        "{p}"
+    );
+    let stretch = |id: &str| json!({"id": id, "text": format!("Also greet in French ({id})?"), "options": ["As specified", "Stretch"]});
+    let p = rejected(json!({"questions": [stretch("Q1"), stretch("Q2")]}));
+    assert!(p.contains("Q1 and Q2 are stretch questions"), "{p}");
+
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let mut first = pile.clone();
+    first["piles"][0]["task"] = json!("T1");
+    r.plan(json!({"ambition": first, "requirements": [
+        {"id": "R1", "text": "greet prints hello"}, {"id": "R2", "text": "greet exits 0", "spec": "Stretch S1"}]}));
+    let q = question(&r.to_ready());
+    assert!(
+        q.contains("\nChecks built first:\n- No test runs greet (T1)\n"),
+        "{q}"
+    );
+    assert!(q.contains(" From the stretch: R2."), "{q}");
+    assert!(q.contains(" Verify: 2 check (easy to verify)."), "{q}");
+}
+
+/// AT-VF2: the human judges a `human` requirement at sign-off; Fail returns its tasks with their words.
+#[test]
+fn the_human_judges_a_human_requirement_at_signoff() {
+    let r = Repo::new();
+    r.approved(json!({"tasks": one_task(), "requirements": [
+        {"id": "R1", "text": "greet reads well", "verify": "human", "judged_by": "Run greet.sh: the greeting is one friendly line."},
+        {"id": "R2", "text": "greet exits 0"}]}));
+    let m = r.lmc(&["status"])["message"].as_str().unwrap().to_string();
+    assert!(
+        m.contains("\nVerify: 1 check, 1 human (hard to verify)."),
+        "{m}"
+    );
+    let to_judge = || {
+        r.lmc(&["next"]);
+        r.lmc(&["task", "check", "T1"]);
+        r.lmc(&["next"]);
+        r.review("T1", "PASS", &[]);
+        r.lmc(&["next"]);
+        r.lmc(&["verify"]);
+        r.lmc(&["next"]);
+        r.review("FINAL", "PASS", &[]);
+        r.lmc(&["next"])
+    };
+    r.write("greet.sh", "echo hello\n");
+    let v = to_judge();
+    let q = question(&v);
+    assert!(q.contains("[lmc judge-"), "{q}");
+    assert!(
+        q.contains("R1: greet reads well Run greet.sh: the greeting is one friendly line."),
+        "{q}"
+    );
+    r.answer(&v, "Fail");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["agent"], "{v}");
+    let st = r.lmc(&["status"]);
+    assert_eq!(st["phase"], "building");
+    assert_eq!(st["tasks"]["T1"]["returns"], 1, "{st}");
+    let state: Value =
+        serde_json::from_str(&fs::read_to_string(r.root.join(".checkpoint/state.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        state["tasks"]["T1"]["decision"],
+        "The human judged R1 as not met: Run greet.sh: the greeting is one friendly line."
+    );
+
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "the greeting shouts");
+    r.lmc(&["next"]);
+    let state: Value =
+        serde_json::from_str(&fs::read_to_string(r.root.join(".checkpoint/state.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        state["tasks"]["T1"]["decision"],
+        "The human judged R1 as not met: the greeting shouts"
+    );
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["returns"], 2);
+
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "Pass");
+    assert_eq!(kinds(&r.lmc(&["next"])), ["done"]);
+}
+
+/// AT-VF3: a passing check that does not write its evidence fails the task-check row.
+#[test]
+fn a_check_that_writes_no_evidence_fails() {
+    let r = Repo::new();
+    r.approved(
+        json!({"requirements": [{"id": "R1", "text": "greet prints hello"}], "tasks": [
+        {"id": "T1", "title": "write greet", "req": ["R1"], "files": ["greet.sh"],
+         "check": "test ! -f go || echo shot > shot.png", "evidence": ["shot.png"]}]}),
+    );
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    let v = r.lmc(&["task", "check", "T1"]);
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("shot.png"), "{v}");
+    let led = ledger(&r);
+    let check = rows(&led, "task-check").pop().unwrap().clone();
+    assert_eq!(check["result"], "fail");
+    assert_eq!(check["exit"], 0);
+    assert!(
+        check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("did not write its evidence: shot.png"),
+        "{check}"
+    );
+
+    r.write("go", "");
+    let v = r.lmc(&["task", "check", "T1"]);
+    assert_eq!(v["ok"], true, "{v}");
+    // The file of an earlier run is not evidence of this one.
+    fs::remove_file(r.root.join("go")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], false);
+    // A file the check writes is no edit outside the plan.
+    let h = r.hook(
+        "post-tool",
+        json!({"tool_name": "Write", "tool_input": {"file_path": r.path("shot.png")}}),
+    );
+    assert!(rows(&ledger(&r), "plan-sync").is_empty(), "{h}");
 }

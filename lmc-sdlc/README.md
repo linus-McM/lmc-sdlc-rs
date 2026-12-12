@@ -201,6 +201,13 @@ With [Worktrunk](https://worktrunk.dev/) (`wt`) installed, `lmc init` gives the 
 - Approval writes a `claim` row (files, approved commit, base branch). A decision writes an `asked` row when it is first asked.
 - `lmc status` ends with the rung, the revert rate and the decisions you owe.
 
+## Ambition pass and verify modes
+
+- Every plan states `ambition`: what the spec asks, and each obstacle in one pile. A `real` obstacle is a lead step of yours, asked with the first workers. An `inherited` process step is a Keep or Drop question, and never a gate. A `verification` obstacle is a task that builds the missing check. The approval question lists the three piles.
+- Every requirement states `verify`: `check`, `exposure`, `signal` or `human`. You judge each `human` requirement at sign-off, Pass or Fail; Fail returns its tasks with your words. `lmc status` and the approval question count the modes.
+- A task's `evidence` files must be written by its check on every run.
+- Every plan states `user_facing`. A user-facing plan has a `collateral` requirement or a `No collateral:` assumption.
+
 ## Files
 
 | Path | Written by | Holds |

@@ -3,6 +3,7 @@
 use crate::ctx::{sha_str, Answer, GATE};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path};
 use std::sync::LazyLock;
@@ -20,6 +21,26 @@ pub struct Req {
     /// judges it once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub global: bool,
+    /// How the requirement is proven: one of `MODES`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<String>,
+    /// For `human`: what the human looks at and what counts as good, in one sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged_by: Option<String>,
+    /// What users or support must be told: documentation, a change note, a support reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collateral: bool,
+}
+
+impl Req {
+    pub fn by_human(&self) -> bool {
+        self.verify.as_deref() == Some("human")
+    }
+
+    /// The stretch question's requirement: its `spec` names the stretch (`Stretch S1`).
+    pub fn stretch(&self) -> bool {
+        STRETCH_REQ.is_match(&self.spec)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -43,6 +64,12 @@ pub struct Task {
     /// denies to agents. lmc asks them, then runs the check; no worker is sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// A step of the human that waits for no agent: lmc asks it with the first workers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lead: bool,
+    /// Files the check writes, such as a screenshot or a report. A passing check must leave each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
 }
 
 impl Task {
@@ -223,6 +250,56 @@ pub struct PlanQuestion {
     pub options: Vec<String>,
 }
 
+/// One obstacle between the spec and a finished build, and the pile it belongs to.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Pile {
+    #[serde(default)]
+    pub pile: String,
+    #[serde(default)]
+    pub text: String,
+    /// `real`: the human's lead step. `verification`: the task that builds the missing check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// `inherited`: the question that asks the human to keep or drop the step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    /// `inherited`: the check that can replace the step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    /// `inherited`: what `Drop` takes out of the plan: requirement ids, task ids, `F<n>` for a
+    /// final check, or the `action` of an irreversible action.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drops: Vec<String>,
+    /// `inherited`: the human's answer, once they gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Ambition {
+    /// What the spec asks for, in one sentence.
+    #[serde(default)]
+    pub ask: String,
+    #[serde(default)]
+    pub piles: Vec<Pile>,
+}
+
+/// The verify modes: how one requirement is proven.
+pub const MODES: [&str; 4] = ["check", "exposure", "signal", "human"];
+/// The piles, and the heading the human reads each under.
+const PILES: [(&str, &str); 3] = [
+    ("real", "Starts now, yours"),
+    ("inherited", "Process steps dropped"),
+    ("verification", "Checks built first"),
+];
+const KEEP: &str = "Keep";
+const DROP: &str = "Drop";
+const REPLACE: &str = "Replace with a check";
+/// The first option of the stretch question.
+const AS_SPECIFIED: &str = "As specified";
+const NO_COLLATERAL: &str = "No collateral:";
+static STRETCH_REQ: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bStretch S\d+\b").unwrap());
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Plan {
     #[serde(default)]
@@ -249,6 +326,17 @@ pub struct Plan {
     /// approval, before the first task, and it must pass on the project as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<BaselineCheck>,
+    /// True when a user can observe the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_facing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambition: Option<Ambition>,
+    /// The flag, cohort, checks and kill command of an `exposure` requirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<Value>,
+    /// The keep rule of a `signal` requirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<Value>,
 }
 
 /// The plan's `baseline`: a command and an optional timeout, as a task declares its check.
@@ -267,6 +355,60 @@ impl Plan {
 
     pub fn tier(&self) -> i64 {
         self.tier.unwrap_or(1)
+    }
+
+    /// How many requirements each verify mode proves, and whether one is hard to verify:
+    /// `2 check, 1 human (hard to verify)`. `None` for a plan of 0.6, which states no mode.
+    pub fn verify_text(&self) -> Option<String> {
+        let count = |m: &str| {
+            let of = |r: &&Req| r.verify.as_deref() == Some(m);
+            self.requirements.iter().filter(of).count()
+        };
+        let modes: Vec<String> = MODES
+            .iter()
+            .map(|m| (m, count(m)))
+            .filter(|(_, c)| *c > 0)
+            .map(|(m, c)| format!("{c} {m}"))
+            .collect();
+        let hard = modes.len() > usize::from(count("check") > 0);
+        (!modes.is_empty()).then(|| {
+            format!(
+                "{} ({} to verify)",
+                modes.join(", "),
+                if hard { "hard" } else { "easy" }
+            )
+        })
+    }
+
+    /// The piles as the human reads them: each heading that has entries, and its lines. An
+    /// inherited step is listed once the human dropped or replaced it.
+    pub fn piles(&self) -> Vec<(&'static str, Vec<String>)> {
+        let entries = self.ambition.as_ref().map_or(&[][..], |a| &a.piles);
+        let line = |x: &Pile| match (x.pile.as_str(), x.answer.as_deref(), &x.task) {
+            ("inherited", Some(DROP), _) => Some(x.text.clone()),
+            ("inherited", Some(REPLACE), _) => Some(format!(
+                "{} (replaced with the check `{}`)",
+                x.text,
+                x.check.as_deref().unwrap_or_default()
+            )),
+            ("inherited", ..) => None,
+            (_, _, Some(t)) => Some(format!("{} ({t})", x.text)),
+            _ => Some(x.text.clone()),
+        };
+        PILES
+            .iter()
+            .map(|(pile, heading)| {
+                let of = entries.iter().filter(|x| x.pile == *pile);
+                (*heading, of.filter_map(line).collect::<Vec<_>>())
+            })
+            .filter(|(_, lines)| !lines.is_empty())
+            .collect()
+    }
+
+    /// True when the plan lets a task write `path`: one of its files, or evidence of its check.
+    pub fn lists(&self, path: &str) -> bool {
+        let named = |t: &Task| t.files.iter().chain(&t.evidence).any(|f| f == path);
+        self.tasks.iter().any(named)
     }
 
     /// The plan's claim: every file a task may touch, once.
@@ -398,6 +540,8 @@ static NULL_CHECK: LazyLock<Regex> =
 static RID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[RP]\d+$").unwrap());
 static TID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^T\d+$").unwrap());
 static QID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Q\d+$").unwrap());
+/// A final check, as plan.md numbers it.
+static FID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^F\d+$").unwrap());
 
 /// Parse plan.json text. A parse failure is a planner error, not a refusal.
 pub fn parse(text: &str) -> Result<Plan, String> {
@@ -442,6 +586,124 @@ fn cycle(tasks: &[Task]) -> Option<String> {
     ids.sort();
     ids.into_iter()
         .find_map(|n| visit(n, &deps, &mut stack, &mut seen))
+}
+
+/// The first worker's task that `t` depends on, directly or through other tasks.
+fn worker_before<'a>(p: &'a Plan, t: &'a Task) -> Option<&'a str> {
+    let mut seen = HashSet::new();
+    let mut todo: Vec<&str> = t.depends_on.iter().map(String::as_str).collect();
+    while let Some(id) = todo.pop() {
+        let Some(d) = p.task(id).filter(|_| seen.insert(id)) else {
+            continue;
+        };
+        if !d.by_human() {
+            return Some(&d.id);
+        }
+        todo.extend(d.depends_on.iter().map(String::as_str));
+    }
+    None
+}
+
+/// The ambition pass: each obstacle is in one pile, and each pile names what acts on it.
+fn ambition(p: &Plan, e: &mut Vec<String>) {
+    let Some(a) = &p.ambition else {
+        e.push(
+            "ambition is missing: give `ask` (what the spec asks for, in one sentence) and `piles` (the \
+             obstacles; the list may be empty)"
+                .into(),
+        );
+        return;
+    };
+    if a.ask.trim().is_empty() {
+        e.push("ambition.ask is empty".into());
+    }
+    for (i, x) in a.piles.iter().enumerate() {
+        let at = format!("ambition.piles[{i}]");
+        if x.text.trim().is_empty() {
+            e.push(format!("{at}: text is empty"));
+        }
+        let task = x.task.as_deref().and_then(|id| p.task(id));
+        match (x.pile.as_str(), task) {
+            ("real", Some(t)) if t.by_human() && t.lead => {}
+            ("real", _) => e.push(format!(
+                "{at}: a real entry names a task with `\"by\": \"human\"` and `\"lead\": true`"
+            )),
+            ("inherited", _) => inherited(p, x, &at, e),
+            ("verification", None) => e.push(format!(
+                "{at}: a verification entry names the task that builds the missing check"
+            )),
+            ("verification", Some(t)) => {
+                let built_on = p.tasks.iter().any(|o| o.depends_on.contains(&t.id));
+                let run = |c: &String| t.files.iter().any(|f| c.contains(f.as_str()));
+                if !built_on && !p.checks.iter().any(run) {
+                    e.push(format!(
+                        "{at}: nothing uses the check {id} builds. Make a task depend on {id}, or name one of its \
+                         files in a final check",
+                        id = t.id
+                    ));
+                }
+            }
+            (other, _) => e.push(format!(
+                "{at}: pile {other:?} is not real, inherited or verification"
+            )),
+        }
+    }
+}
+
+/// An inherited step: the human keeps or drops it, and `Drop` never takes out a gate.
+fn inherited(p: &Plan, x: &Pile, at: &str, e: &mut Vec<String>) {
+    let Some(qid) = x.question.as_deref() else {
+        e.push(format!(
+            "{at}: an inherited entry names the question that asks the human to keep or drop the step"
+        ));
+        return;
+    };
+    let mut want = vec![KEEP, DROP];
+    if x.check.is_some() {
+        want.push(REPLACE);
+    }
+    match (p.questions.iter().find(|q| q.id == qid), &x.answer) {
+        (Some(q), _) if q.options.iter().map(|o| o.trim()).ne(want.iter().copied()) => {
+            e.push(format!(
+                "{at}: the options of {qid} are {}, in that order",
+                want.join(", ")
+            ))
+        }
+        (None, None) => e.push(format!("{at}: its question {qid} is not in questions")),
+        _ => {}
+    }
+    if x.drops.is_empty() {
+        e.push(format!(
+            "{at}: `drops` is empty. Name what `{DROP}` takes out of the plan: requirement ids and task ids"
+        ));
+    }
+    let dropped = x.answer.as_deref() == Some(DROP);
+    for d in &x.drops {
+        let req = p.requirements.iter().find(|r| r.id == *d);
+        let performs = |a: &Irreversible| a.action == *d || a.task_id() == Some(d);
+        let gate = if req.is_some_and(|r| r.global) {
+            Some("a requirement marked global")
+        } else if p.irreversible.iter().any(performs) {
+            Some("the rule of an irreversible action")
+        } else if FID.is_match(d) {
+            Some("a final check")
+        } else {
+            None
+        };
+        if let Some(gate) = gate {
+            e.push(format!(
+                "{at}: {d} is {gate}, which is never an inherited step: take the entry and {qid} out"
+            ));
+        } else if req.is_none() && p.task(d).is_none() && !dropped {
+            e.push(format!(
+                "{at}: drops names {d}, which is no requirement and no task"
+            ));
+        } else if dropped && (req.is_some() || p.task(d).is_some()) {
+            e.push(format!(
+                "{at}: the human dropped the step, so take {d} out of the plan"
+            ));
+        }
+    }
 }
 
 fn derived_id(kind: &str, key: &str) -> String {
@@ -502,6 +764,37 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
         if r.text.trim().is_empty() {
             e.push(format!("{}: text is empty", r.id));
         }
+        match r.verify.as_deref() {
+            Some(m) if MODES.contains(&m) => {}
+            Some(m) => e.push(format!(
+                "{}: verify {m:?} is not one of {}",
+                r.id,
+                MODES.join(", ")
+            )),
+            None => e.push(format!(
+                "{}: verify is missing. Say how the requirement is proven: {}",
+                r.id,
+                MODES.join(", ")
+            )),
+        }
+        if r.by_human() && r.judged_by.as_deref().map_or(true, |j| j.trim().is_empty()) {
+            e.push(format!(
+                "{}: a human requirement needs `judged_by`: one sentence that says what the human looks at and \
+                 what counts as good",
+                r.id
+            ));
+        }
+    }
+    for (mode, block, present) in [
+        ("exposure", "exposure", p.exposure.is_some()),
+        ("signal", "keep", p.keep.is_some()),
+    ] {
+        let needs = |r: &Req| r.verify.as_deref() == Some(mode);
+        if !present && p.requirements.iter().any(needs) {
+            e.push(format!(
+                "a requirement has verify {mode:?}, so the plan needs a `{block}` block"
+            ));
+        }
     }
     let mut tids = HashSet::new();
     for t in &p.tasks {
@@ -541,7 +834,13 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
                 t.id
             ));
         }
-        for f in &t.files {
+        if t.lead && !t.by_human() {
+            e.push(format!(
+                "{}: `lead` is for a step the human does (`\"by\": \"human\"`)",
+                t.id
+            ));
+        }
+        for f in t.files.iter().chain(&t.evidence) {
             let path = Path::new(f);
             if path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
                 e.push(format!("{}: file {f:?} must be repo-relative", t.id));
@@ -560,6 +859,14 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
     }
     if let Some(hit) = cycle(&p.tasks) {
         e.push(format!("dependency cycle through {hit}"));
+    }
+    for t in p.tasks.iter().filter(|t| t.lead) {
+        if let Some(w) = worker_before(p, t) {
+            e.push(format!(
+                "{}: a lead step starts the build, so it cannot depend on {w}, a worker's task",
+                t.id
+            ));
+        }
     }
     // A requirement no task cites is the planner's to fix, never the human's to drop: every spec
     // rule is a requirement. A rule that limits the whole change is marked `global` instead of
@@ -580,6 +887,36 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
     }
     if p.checks.is_empty() {
         e.push("checks is empty: list the full-suite commands the final verify runs".into());
+    }
+    match p.user_facing {
+        None => e.push(
+            "user_facing is missing: true when a user can observe the change, or else false".into(),
+        ),
+        Some(true) => {
+            let told = |r: &Req| r.collateral && cited.contains(r.id.as_str());
+            let none = |a: &String| a.trim_start().starts_with(NO_COLLATERAL);
+            if !p.requirements.iter().any(told) && !p.assumptions.iter().any(none) {
+                e.push(format!(
+                    "user_facing is true: add a requirement with `\"collateral\": true` for what users or support \
+                     must be told, cited by a task, or an assumption that starts with `{NO_COLLATERAL}` and gives \
+                     the reason"
+                ));
+            }
+        }
+        Some(false) => {}
+    }
+    ambition(p, &mut e);
+    let stretch: Vec<&str> = p
+        .questions
+        .iter()
+        .filter(|q| q.options.first().is_some_and(|o| o.trim() == AS_SPECIFIED))
+        .map(|q| q.id.as_str())
+        .collect();
+    if stretch.len() > 1 {
+        e.push(format!(
+            "{} are stretch questions (first option `{AS_SPECIFIED}`): a plan asks one",
+            stretch.join(" and ")
+        ));
     }
     // The baseline runs before the build with no human in the loop: it must be a real command,
     // and never one an irreversible action's deny rule stops.
@@ -798,6 +1135,19 @@ pub fn triage(
             }
         }
     }
+    // The planner never answers its own question: an inherited entry holds what the human said.
+    let piles = p.ambition.iter().flat_map(|a| &a.piles).filter(|_| valid);
+    for x in piles {
+        let (Some(qid), Some(held)) = (&x.question, &x.answer) else {
+            continue;
+        };
+        if answers.get(qid).map(|a| a.text.trim()) != Some(held.trim()) {
+            errors.push(format!(
+                "ambition: the entry of {qid} holds the answer {held:?}, which is not what the human answered. \
+                 Leave `answer` out until the human answers {qid}, then copy their answer"
+            ));
+        }
+    }
     let (mut open, mut pending) = (Vec::new(), Vec::new());
     for q in &p.questions {
         let mut out = Question {
@@ -926,8 +1276,20 @@ pub fn render_md(p: &Plan, title: &str, answers: &BTreeMap<String, Answer>) -> S
         if !r.spec.is_empty() {
             s += &format!(" (spec: {})", r.spec);
         }
+        match (r.verify.as_deref(), r.judged_by.as_deref()) {
+            (Some("human"), Some(j)) => s += &format!(" (verify: you judge it at sign-off. {j})"),
+            (Some(m), _) => s += &format!(" (verify: {m})"),
+            _ => {}
+        }
         s
     }));
+    if let Some(a) = &p.ambition {
+        l.extend(["".into(), "## Ambition".into(), "".into(), a.ask.clone()]);
+        for (heading, lines) in p.piles() {
+            l.extend(["".into(), format!("{heading}:"), "".into()]);
+            l.extend(lines.iter().map(|x| format!("- {x}")));
+        }
+    }
     if p.requirements.iter().any(|r| r.global) {
         l.extend([
             String::new(),
@@ -945,6 +1307,13 @@ pub fn render_md(p: &Plan, title: &str, answers: &BTreeMap<String, Answer>) -> S
                 "- Done by: you. No agent is sent: lmc asks you to do the step, then runs the check."
                     .into(),
             );
+        }
+        if t.lead {
+            l.push("- Asked when the build starts, with the first workers.".into());
+        }
+        if !t.evidence.is_empty() {
+            let files: Vec<String> = t.evidence.iter().map(|f| format!("`{f}`")).collect();
+            l.push(format!("- Evidence the check writes: {}", files.join(", ")));
         }
         if !t.depends_on.is_empty() {
             l.push(format!("- After: {}", t.depends_on.join(", ")));

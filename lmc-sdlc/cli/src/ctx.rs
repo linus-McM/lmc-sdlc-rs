@@ -200,6 +200,9 @@ pub struct State {
     /// brief: a later sign-off question points at it instead of carrying it again.
     #[serde(default)]
     pub briefed: bool,
+    /// The `human` requirements the human passed at this sign-off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub judged: Vec<String>,
     /// The name of a signer lmc refused because that person had signed already. The next sign-off
     /// question says so.
     #[serde(default)]

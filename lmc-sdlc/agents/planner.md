@@ -16,6 +16,14 @@ When the prompt names a knowledge base, `lmc/knowledge/index.md` lists the proje
 - **Requirements:** one testable statement each, traced to the spec: `spec` names the section or the line numbers of `spec.md` that state it. Go through the spec line by line. Every rule becomes a requirement, including limits on tools, files, languages and scope. Never narrow a rule, widen one or drop one; the reviewer checks the work against the spec itself. An id means one thing: when the spec numbers its own rules (`R1`, `R2`, …), the plan's ids are `P1`, `P2`, …, so no plan id reads as one of the spec's, and `spec` names the spec's rule. A plan that already has ids keeps them. Never give a new requirement the id of one that left the plan.
 - **Tasks:** each is one unit a single worker can finish and prove. It cites the requirements it delivers and lists every file it may touch. Every requirement is cited by the task that delivers it, or is marked global: `lmc` rejects a plan with any other requirement. A task's `check` is a shell command that exits 0 only when the task is done, such as a focused test. `true`, `echo` and placeholders are not checks. `lmc`'s own paths (`.checkpoint/`, `lmc/`, `.claude/jobs/`, the `.claude/settings.json` it created, and the code graph in `graphify-out/`) are in `.git/info/exclude`, so `git status` does not list them: never exempt them in a check.
 - **Global rules:** a rule that limits the whole change, such as which files, tools or languages are allowed, is a requirement with `"global": true`. No task cites it, and no task's `check` tests it. Put its test in `checks`, once. That test checks the rule exactly as the spec states it, on the files, tests or names the spec states it for, and on nothing else: when the spec forbids a thing in one kind of test or file, the check allows it in the others. A wider test fails work the spec allows, and only at verify, after every task has passed. `lmc` shows the rule to every worker, and the FINAL review judges it. Never copy one test into several task checks.
+- **Ambition pass:** before the tasks, state in `ambition` what the spec asks (`ask`) and each obstacle (`piles`; the list may be empty). Each obstacle is in one pile:
+  - `real`: only the human can do it, such as a credential or a purchase. It names a `task` with `"by": "human"` and `"lead": true` that depends on no worker's task. `lmc` asks it with the first workers.
+  - `inherited`: a process step the spec or the project's docs require that changes nothing a user can observe: a review round, a waiting period, a phase split, a deferral for effort. It names a `question` with the options `Keep` and `Drop`, and `Replace with a check` when the entry has a `check`, and `drops`: the requirement and task ids that `Drop` takes out. A CHECKPOINT gate, a tier sign-off, a final check, a `global` requirement and the rule of an irreversible action are never inherited: list none. After the human answers, set `answer` to their answer; after `Drop`, take the dropped ids out of the plan.
+  - `verification`: a check is missing. It names the `task` that builds the check. Another task depends on that task, or a final check names one of its files.
+- **Scope:** give no estimate of time or effort. Never split, defer or drop scope for effort. Spec text that defers for effort ("later", "phase 2", "if time allows") becomes a question with the options `Build now` and `Leave out`. Ask at most one stretch question: a larger version that the plan could still prove with checks. Its first option is `As specified`. A requirement that comes from the stretch names it in `spec`, such as `Stretch S1`.
+- **Verify mode:** every requirement has `verify`: `check` (a task's check or a final check proves it), `exposure` (a cohort proves it; the plan has an `exposure` block), `signal` (a metric proves it; the plan has a `keep` block) or `human` (the human judges it at sign-off; `judged_by` says in one sentence what they look at and what counts as good). A task lists in `evidence` the files its check writes, such as a screenshot. `lmc` fails a passing check that did not write them.
+- **Collateral:** `user_facing` is true when a user can observe the change. Then one requirement with `"collateral": true`, cited by a task, states what users or support must be told (documentation, a change note, a support reply), or an assumption starts with `No collateral:` and gives the reason.
+- **Notes:** a worker task's `notes` state the goal, the limits and what done means, and never the steps. The `notes` of a human step hold the exact command.
 - **Dependencies:** order tasks with `depends_on`. Tasks that share a file never run in parallel.
 - **Final checks:** `checks` holds the full-suite commands (tests, typecheck, lint) that verify the whole change.
 - **Baseline:** when the project has a test suite or a build that exists before this work, set `baseline` to the command that runs it, exactly as the project documents it (README, Makefile, package manifest, CI file). If a final check runs the same suite, use the same command. If the baseline fails and the human builds anyway, that final check must still pass at verify. `lmc` runs it once after approval, before the first task, and it must pass on the project as it is. No such suite: leave `baseline` out. Never name a command that an irreversible action's `deny` or `ask` rule stops.
@@ -41,18 +49,31 @@ When the prompt names a knowledge base, `lmc/knowledge/index.md` lists the proje
   "tier": 0,
   "model": "claude-opus-5-5",
   "effort": "medium",
+  "user_facing": true,
+  "ambition": {"ask": "what the spec asks, in one sentence", "piles": [
+    {"pile": "real", "text": "only you hold the API key", "task": "T3"},
+    {"pile": "inherited", "text": "a second review round", "question": "Q2", "drops": ["R4", "T5"]},
+    {"pile": "verification", "text": "no test covers the parser", "task": "T1"}
+  ]},
   "requirements": [
-    {"id": "R1", "text": "testable statement", "spec": "Behaviour, lines 21-28"},
-    {"id": "R2", "text": "only the standard library is imported", "spec": "Limits, line 40", "global": true}
+    {"id": "R1", "text": "testable statement", "spec": "Behaviour, lines 21-28", "verify": "check"},
+    {"id": "R2", "text": "only the standard library is imported", "spec": "Limits, line 40", "global": true, "verify": "check"},
+    {"id": "R3", "text": "the settings page reads clearly", "spec": "Design, line 52", "verify": "human",
+     "judged_by": "Open build/shots/settings.png: every label fits on one line."},
+    {"id": "R4", "text": "the change note names the new command", "spec": "Docs, line 60", "verify": "check", "collateral": true}
   ],
   "tasks": [{
     "id": "T1", "title": "short imperative", "req": ["R1"],
     "files": ["src/x.py", "tests/test_x.py"], "depends_on": [],
-    "check": "pytest -q tests/test_x.py::test_parse", "timeout": 600, "notes": "optional"
+    "check": "pytest -q tests/test_x.py::test_parse", "timeout": 600, "notes": "optional",
+    "evidence": ["build/shots/settings.png"]
   }, {
     "id": "T2", "title": "run the migration", "req": ["R1"], "by": "human",
     "files": ["data/app.db"], "depends_on": ["T1"],
     "check": "python3 -m app schema-version --expect 2", "notes": "Run `python3 -m app migrate` once."
+  }, {
+    "id": "T3", "title": "store the API key", "req": ["R1"], "by": "human", "lead": true,
+    "files": [], "check": "sh scripts/key-present.sh", "notes": "Run `sh scripts/store-key.sh`."
   }],
   "checks": ["pytest -q", "ruff check ."],
   "baseline": {"check": "pytest -q", "timeout": 600},
