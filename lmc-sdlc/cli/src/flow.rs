@@ -31,7 +31,7 @@ const GENERIC_STEMS: [&str; 9] = [
     "prd",
 ];
 /// AskUserQuestion takes at most this many questions in one call.
-const ASK_MAX: usize = 4;
+pub(crate) const ASK_MAX: usize = 4;
 /// The longest final message of a planner or a worker, in characters. The coordinator keeps every
 /// reply in its context, and the ledger already holds the result.
 pub const PLANNER_REPLY_MAX: usize = 300;
@@ -371,6 +371,9 @@ fn planner_action(
     }
     if st.kind.as_deref() == Some("batch") {
         p += crate::batch::PLANNER;
+    }
+    if st.grilled {
+        p += crate::spec::PLANNER;
     }
     p += crate::experiment::planner(ctx, st);
     p += &crate::worktree::note(st, "planner");
@@ -929,6 +932,7 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
         worktree: prepared.worktree.clone(),
         kind: Some(kind.to_string()).filter(|k| k != "feature"),
         named: !active.is_empty(),
+        grilled: crate::spec::settled(ctx, &text),
         ..State::default()
     };
     // What was uncommitted before this feature began is not its work: the final report names

@@ -643,7 +643,7 @@ pub struct Question {
 }
 
 /// The longest option label AskUserQuestion shows well.
-const LABEL_MAX: usize = 40;
+pub(crate) const LABEL_MAX: usize = 40;
 /// A label cut where a phrase ends keeps at least this much of the option.
 const LABEL_MIN: usize = 12;
 
@@ -680,7 +680,7 @@ pub fn label(option: &str) -> String {
 }
 
 /// The longest header AskUserQuestion shows.
-const HEADER_MAX: usize = 12;
+pub(crate) const HEADER_MAX: usize = 12;
 
 /// The header of a planner question: the planner's own, cut to whole words that fit, or else
 /// `Question`. Never the id (`Q1`), which tells the human nothing.

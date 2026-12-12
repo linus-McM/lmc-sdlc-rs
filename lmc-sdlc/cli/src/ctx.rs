@@ -330,6 +330,9 @@ pub struct State {
     /// `--feature <slug>`.
     #[serde(skip)]
     pub named: bool,
+    /// A create-spec session wrote the spec, and it is as written: its decisions are answered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grilled: bool,
     /// This `lmc next` is the first since the human wrote, in the turn their message began.
     #[serde(skip)]
     pub human_now: bool,
@@ -524,11 +527,18 @@ impl Ctx {
         all
     }
 
-    /// lmc keeps something here: a feature, the desk's question, the ladder, or a stretch brief.
+    /// lmc keeps something here: a feature, the desk's question, the ladder, a stretch brief, or
+    /// a spec session.
     pub fn in_use(&self) -> bool {
-        [MAIN, DESK, LADDER, crate::stretch::STATE]
-            .iter()
-            .any(|f| self.gate.join(f).exists())
+        [
+            MAIN,
+            DESK,
+            LADDER,
+            crate::stretch::STATE,
+            crate::spec::STATE,
+        ]
+        .iter()
+        .any(|f| self.gate.join(f).exists())
     }
 
     /// One feature at most, and no question of the desk: every hook event is about `state.json`.

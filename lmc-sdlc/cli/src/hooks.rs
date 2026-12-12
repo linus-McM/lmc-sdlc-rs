@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 /// Shell calls that could forge a hook event (and so a human answer) or touch the tamper seals.
@@ -41,6 +41,9 @@ fn deny(reason: &str) -> i32 {
     )
 }
 
+const UNANSWERED: &str =
+    "a question goes to the human unanswered; call AskUserQuestion without `answers`";
+
 /// How to take back what a shell command wrote. Reverting the whole file to HEAD would also drop
 /// the human's own uncommitted edits in it.
 const UNDO: &str =
@@ -60,11 +63,26 @@ fn absolute(ctx: &Ctx, p: &str) -> PathBuf {
         ctx.root.join(path)
     };
     abs.canonicalize().unwrap_or_else(|_| {
-        // A file that does not exist yet: canonicalise its parent.
-        abs.parent()
-            .and_then(|d| d.canonicalize().ok())
-            .map(|d| d.join(abs.file_name().unwrap_or_default()))
-            .unwrap_or(abs.clone())
+        // Not on disk yet: drop its `.` and `..` parts as the tools do, and resolve the folders that
+        // are there.
+        let mut plain = PathBuf::new();
+        for part in abs.components() {
+            match part {
+                Component::ParentDir => {
+                    plain.pop();
+                }
+                Component::CurDir => {}
+                part => plain.push(part),
+            }
+        }
+        let mut dir = plain.as_path();
+        while let Some(up) = dir.parent() {
+            dir = up;
+            if let Ok(real) = dir.canonicalize() {
+                return real.join(plain.strip_prefix(dir).unwrap_or(&plain));
+            }
+        }
+        plain
     })
 }
 
@@ -174,8 +192,9 @@ fn locate(ctx: &Ctx, p: &str) -> Option<(String, bool)> {
     under(&ctx.root).map(|r| (r, false))
 }
 
-/// The role of the agent a hook event names: `worker`, `reviewer`, `planner` or `stretcher` for the plugin's
-/// agents (`lmc-sdlc:reviewer`), and empty for the coordinator, whose events name no agent.
+/// The role of the agent a hook event names: `worker`, `reviewer`, `planner`, `stretcher` or
+/// `griller` for the plugin's agents (`lmc-sdlc:reviewer`), and empty for the coordinator, whose
+/// events name no agent.
 fn role(ev: &Value) -> &str {
     ev["agent_type"]
         .as_str()
@@ -185,24 +204,25 @@ fn role(ev: &Value) -> &str {
         .unwrap_or("")
 }
 
-/// A stretcher writes its brief under `lmc/stretch/` and nothing else (ST-2). Its events are about
-/// no feature (ST-1), so no other gate judges them. A connector's call is not judged: the agent
-/// reads with it where the project's hooks say so.
-fn stretcher(ctx: &Ctx, ev: &Value) -> i32 {
-    let brief = ev["tool_input"]["file_path"]
+/// A stretcher writes under `lmc/stretch/` and a griller under `lmc/specs/`, and nothing else
+/// (ST-2). Their events are about no feature (ST-1), so no other gate judges them. A connector's
+/// call is not judged: the agent reads with it where the project's hooks say so.
+fn confined(ctx: &Ctx, ev: &Value, dir: &str) -> i32 {
+    let own = ev["tool_input"]["file_path"]
         .as_str()
         .and_then(|p| locate(ctx, p))
-        .is_some_and(|(r, in_tree)| {
-            !in_tree && r.starts_with(&format!("{}/", crate::stretch::DIR))
-        });
-    if brief
+        .is_some_and(|(r, in_tree)| !in_tree && r.starts_with(&format!("{dir}/")));
+    if own
         || ev["tool_name"]
             .as_str()
             .is_some_and(|t| t.starts_with("mcp__"))
     {
         return 0;
     }
-    deny("a stretcher writes its brief under lmc/stretch/ and nothing else")
+    deny(&format!(
+        "a {} writes under {dir}/ and nothing else",
+        role(ev)
+    ))
 }
 
 /// The tools a reviewer never gets. Its agent file withholds them (`disallowedTools`); this gate
@@ -255,9 +275,7 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
     let ti = &ev["tool_input"];
     if tool == "AskUserQuestion" {
         if crate::decide::prefilled(&st, ev) {
-            return Ok(deny(
-                "a question goes to the human unanswered; call AskUserQuestion without `answers`",
-            ));
+            return Ok(deny(UNANSWERED));
         }
         if let Some(id) = crate::decide::stale(&st, ev) {
             return Ok(deny(&format!(
@@ -1448,12 +1466,39 @@ pub fn run(name: &str) -> i32 {
     if !ctx.in_use() {
         return 0;
     }
-    if role(&ev) == "stretcher" {
+    let own = match role(&ev) {
+        "stretcher" => Some(crate::stretch::DIR),
+        "griller" => Some(crate::spec::DIR),
+        _ => None,
+    };
+    if let Some(dir) = own {
         return if name == "pre-tool" {
-            stretcher(&ctx, &ev)
+            confined(&ctx, &ev, dir)
         } else {
             0
         };
+    }
+    // A spec session's questions are about no feature: its own record takes the answers.
+    if name == "pre-tool" {
+        if let Some(open) = crate::spec::asking(&ctx, &ev) {
+            return if crate::decide::filled(&ev["tool_input"]) {
+                deny(UNANSWERED)
+            } else if open {
+                0
+            } else {
+                deny(
+                    "a call with a `[lmc spec-<n>]` question asks only the questions a spec session waits on: no \
+                     other answer could be recorded. Run `lmc spec <slug>` and ask exactly what it returns.",
+                )
+            };
+        }
+    }
+    if name == "post-ask" {
+        match crate::spec::record(&ctx, &ev) {
+            Ok(false) => {}
+            Ok(true) => return 0,
+            Err(b) => return closed(&b),
+        }
     }
     let (ctx, foreign) = bind(ctx, &ev);
     if let Some(why) = foreign.filter(|_| name == "pre-tool") {
@@ -1489,10 +1534,12 @@ pub fn run(name: &str) -> i32 {
     };
     match r {
         Ok(code) => code,
-        Err(b) => {
-            // Fail closed: a gate that cannot read its state blocks (exit 2 feeds stderr back).
-            eprintln!("lmc-sdlc gate error: {}", b.reason);
-            2
-        }
+        Err(b) => closed(&b),
     }
+}
+
+/// Fail closed: a gate that cannot read its state blocks (exit 2 feeds stderr back).
+fn closed(b: &Blocked) -> i32 {
+    eprintln!("lmc-sdlc gate error: {}", b.reason);
+    2
 }

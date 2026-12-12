@@ -51,9 +51,7 @@ pub fn ask(
             id
         }
     };
-    // The tag is the one place lmc reads the answer from. Plan text in the question that
-    // imitates a tag (an assumption, a change) is defused, so it can never pair with an answer.
-    let question = format!("{} [lmc {id}]", prompt.replace("[lmc ", "[lmc: "));
+    let question = tagged(prompt, &id);
     st.pending = Some(Pending {
         id,
         kind: kind.into(),
@@ -67,6 +65,13 @@ pub fn ask(
         .collect();
     json!({"kind": "ask", "intro": intro, "decision": true,
            "questions": [{"header": header, "question": question, "multiSelect": false, "options": options}]})
+}
+
+/// `prompt` with the tag of the decision `id` at its end. The tag is the one place lmc reads the
+/// answer from. Text in the question that imitates a tag (an assumption, a change) is defused, so
+/// it can never pair with an answer.
+pub fn tagged(prompt: &str, id: &str) -> String {
+    format!("{} [lmc {id}]", prompt.replace("[lmc ", "[lmc: "))
 }
 
 /// The human's answer to the pending decision, once the hook has recorded it. Clears it.
@@ -272,10 +277,14 @@ pub fn prefilled(st: &State, ev: &Value) -> bool {
             qs.iter()
                 .any(|q| q["question"].as_str().is_some_and(|t| TAG.is_match(t)))
         });
-    let filled = match &ti["answers"] {
+    ours && filled(ti)
+}
+
+/// True when the input of an AskUserQuestion call arrives with answers in it.
+pub fn filled(ti: &Value) -> bool {
+    match &ti["answers"] {
         Value::Object(m) => !m.is_empty(),
         Value::Null => false,
         _ => true,
-    };
-    ours && filled
+    }
 }

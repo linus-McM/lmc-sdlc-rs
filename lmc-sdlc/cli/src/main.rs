@@ -18,6 +18,7 @@ mod ladder;
 mod plan;
 mod settings;
 mod signals;
+mod spec;
 mod streams;
 mod stretch;
 mod worktree;
@@ -126,6 +127,11 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
         "stretch <file> | stretch check <brief>   a stretch brief from a roadmap or a backlog",
     ),
     (
+        "spec",
+        spec::cmd_spec,
+        "spec <idea | idea-file | slug>   an idea into a spec: its open decisions, each with its impact on the code",
+    ),
+    (
         "knowledge",
         knowledge::cmd_knowledge,
         "knowledge bootstrap|status|refresh|check|unhook   the code graph and the OKF bundle",
@@ -143,6 +149,7 @@ const REPO: &[&str] = &[
     "ladder",
     "waiting",
     "stretch",
+    "spec",
 ];
 
 /// The feature a command is about (PS-3).
