@@ -105,7 +105,12 @@ fn entries(ctx: &Ctx) -> Vec<Entry> {
         .flatten()
         .flatten()
         .filter(|f| f.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|f| serde_json::from_str(&fs::read_to_string(f.path()).ok()?).ok())
+        // An entry is the file lmc wrote under its id. A file that names another id is not an
+        // entry, so no path comes from an id that a file made up.
+        .filter_map(|f| {
+            let e: Entry = serde_json::from_str(&fs::read_to_string(f.path()).ok()?).ok()?;
+            (f.path().file_stem()? == e.id.as_str()).then_some(e)
+        })
         .collect();
     all.sort_by(|a, b| a.id.cmp(&b.id));
     all

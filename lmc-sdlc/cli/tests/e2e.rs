@@ -3018,6 +3018,9 @@ fn an_irreversible_rule_is_validated_installed_enforced_and_removed() {
         "./migrate.sh --apply",
         "/repo/./migrate.sh",
         "sh  ./migrate.sh",
+        "echo $(sh migrate.sh)",
+        "echo `sh migrate.sh`",
+        "diff <(sh migrate.sh) out.txt",
     ] {
         let h = pre("Bash", cmd);
         assert_eq!(deny_of(&h), "deny", "{cmd}: {h}");
@@ -3048,7 +3051,7 @@ fn an_irreversible_rule_is_validated_installed_enforced_and_removed() {
     assert_eq!(installed[0]["task"], "T2");
     assert_eq!(installed[0]["settings"], ".claude/settings.json");
     let denied: Vec<&&Value> = rule.iter().filter(|l| l["result"] == "fail").collect();
-    assert_eq!(denied.len(), 7, "{rule:?}");
+    assert_eq!(denied.len(), 10, "{rule:?}");
     assert_eq!(denied[1]["detail"], "sh migrate.sh --apply");
     assert_eq!(denied[1]["rule"], "deny Bash(sh migrate.sh:*)");
     assert_eq!(rule.iter().filter(|l| l["result"] == "ask").count(), 1);
@@ -12964,4 +12967,54 @@ fn an_irreversible_lead_step_names_the_humans_confirmation() {
         .find(|l| l["gate"] == "human" && l["kind"] == "lead")
         .unwrap();
     assert_eq!(done[0]["confirmed"], confirmed["seq"], "{done:?}");
+}
+
+/// An entry is the file lmc wrote under its id. A file that names another id is not an entry, so
+/// no answer writes outside `lmc/impossible/`.
+#[test]
+fn an_entry_file_that_names_another_id_is_not_an_entry() {
+    let r = Repo::new();
+    let v = to_return_cap(&r, json!({}));
+    r.answer(&v, "Abandon");
+    let mut planted = entry(&r);
+    planted["id"] = json!("../../planted");
+    fs::write(r.root.join("lmc/impossible/a.json"), planted.to_string()).unwrap();
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains("[lmc cause-"), "{v}");
+    r.answer(&v, "Vague goal");
+    assert!(!r.root.join("planted.json").exists());
+    assert_eq!(entry(&r)["cause"], "Vague goal");
+}
+
+/// Only a lone lmc call names the feature its hook is about. Words in another command do not
+/// pick the feature whose rules judge it.
+#[test]
+fn a_command_does_not_choose_the_feature_whose_rules_judge_it() {
+    let r = Repo::with_worktree();
+    on_rung_5(&r);
+    r.lmc(&["init", "spec.md"]);
+    r.plan(irreversible_plan());
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    assert_eq!(r.lmc(&["status"])["phase"], "building");
+    r.write("other.md", "# Other\n\nGreet too.\n");
+    assert_eq!(r.lmc(&["init", "other.md"])["slug"], "other");
+    let pre = |cmd: &str| {
+        r.hook(
+            "pre-tool",
+            json!({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": r.root}),
+        )
+    };
+    for cmd in [
+        "sh migrate.sh",
+        "sh migrate.sh # --feature other",
+        ".checkpoint/lmc status --feature other; sh migrate.sh",
+        ".checkpoint/lmc status --feature other $(sh migrate.sh)",
+    ] {
+        assert_eq!(deny_of(&pre(cmd)), "deny", "{cmd}");
+    }
+    assert_eq!(
+        pre(".checkpoint/lmc status --feature other 2>&1"),
+        json!({})
+    );
 }

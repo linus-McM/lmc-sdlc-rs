@@ -24,6 +24,8 @@ static READ_ONLY: LazyLock<Regex> =
 /// The feature an lmc command names at its end.
 static FEATURE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"--feature\s+([a-z0-9-]+)").unwrap());
+/// Where a command inside another one starts: `$(`, a backtick, `<(` and `>(`.
+static NESTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\(|`|[<>]\(").unwrap());
 static SEGMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||[;&|\n]").unwrap());
 /// A file-descriptor duplication such as `2>&1`: it writes no file, and its `&` ends no command.
 /// `>&` followed by anything but a descriptor number is a redirect into a file and is not matched.
@@ -152,9 +154,10 @@ fn bind(ctx: Ctx, ev: &Value) -> (Ctx, Option<String>) {
             }
             theirs
         }
-        "Bash" => FEATURE
-            .captures(ti["command"].as_str().unwrap_or(""))
-            .map(|m| m[1].to_string()),
+        "Bash" => named_feature(
+            ti["command"].as_str().unwrap_or(""),
+            &ctx.root.display().to_string(),
+        ),
         _ => None,
     };
     let slug = named
@@ -237,6 +240,18 @@ fn lmc_call(seg: &str, root: &str) -> bool {
         || seg
             .strip_prefix(&format!("{root}/{GATE}/lmc"))
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+/// The feature a Bash command names: a lone call of lmc names one at its end. Words in any other
+/// command do not choose the feature whose gates judge it.
+fn named_feature(cmd: &str, root: &str) -> Option<String> {
+    let cmd = FD_DUP.replace_all(cmd.trim(), " $1");
+    let alone =
+        lmc_call(&cmd, root) && !SEGMENT.is_match(&cmd) && !cmd.contains(['`', '$', '(', '>']);
+    FEATURE
+        .captures(&cmd)
+        .filter(|_| alone)
+        .map(|m| m[1].to_string())
 }
 
 /// Why a Bash command may not run, if it may not.
@@ -628,6 +643,7 @@ fn irreversible_rule(
     let plain = FD_DUP.replace_all(cmd, " $1");
     let mut segments: Vec<&str> = SEGMENT
         .split(&plain)
+        .flat_map(|s| NESTED.split(s))
         .map(|s| s.trim_matches(|c: char| c.is_whitespace() || "(){}".contains(c)))
         .filter(|s| !s.is_empty() && !lmc_call(s, root))
         .collect();
