@@ -1,15 +1,18 @@
 ---
 description: Plan a specification through the CHECKPOINT framework — plan, draw.io diagram, open questions, your approval. Stops at approval; /lmc-sdlc:run builds it.
-argument-hint: <spec-path> | status
+argument-hint: <spec-path> | <slug> | status
 allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/scripts/lmc *), Bash(.checkpoint/lmc *), Bash(open *), AskUserQuestion, Agent, Skill
 ---
 Arguments: $ARGUMENTS
 
 - `status`: run `.checkpoint/lmc status` and show its `message`. Stop.
-- A spec path: run `"${CLAUDE_PLUGIN_ROOT}/scripts/lmc" init <spec-path>`, then the loop. Add `--no-worktree` or `--branch <name>` only when the human asked for it. When the verdict has `worktree.message`, show it verbatim before the loop.
+- A spec path: run `"${CLAUDE_PLUGIN_ROOT}/scripts/lmc" init <spec-path>`, then the loop. Add `--no-worktree`, `--branch <name>` or `--kind <batch|experiment>` only when the human asked for it. When the verdict has `worktree.message`, show it verbatim before the loop. When it has `actions`, do them, then do what its `after` says.
+- The slug of an active feature: the loop for that feature.
 - Nothing: the loop (it resumes the plan in progress).
 
 ## Loop
+With a slug, or once a verdict names a command that ends with `--feature <slug>`, end every `.checkpoint/lmc` command with `--feature <slug>`.
+
 Run `.checkpoint/lmc next --stage plan`. It prints one JSON verdict. Do every entry of `actions` in order, then run `.checkpoint/lmc next --stage plan` again. Stop only at `wait_human`, `handoff` or `done`. Run `lmc next` alone: never in the same message as another tool call, and only after the result of every action is back.
 
 | `kind` | Do |

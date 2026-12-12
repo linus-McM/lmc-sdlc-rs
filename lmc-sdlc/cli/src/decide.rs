@@ -22,6 +22,7 @@ pub static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[lmc ([a-z]+-\d
 /// A decision of the same kind that is still open keeps its id: asking again before the human
 /// answers re-issues the same question, it does not start a new one.
 pub fn ask(
+    ctx: &Ctx,
     st: &mut State,
     kind: &str,
     header: &str,
@@ -32,13 +33,25 @@ pub fn ask(
     let id = match st.reask.take().or(st.pending.take()) {
         Some(open) if open.kind == kind => open.id,
         _ => {
-            st.decision_seq += 1;
-            format!("{kind}-{}", st.decision_seq)
+            // The number is the next one of the repository, taken under the lock of the row: two
+            // features that ask at the same time never share an id. The decision's clock starts
+            // at this row. Asking it again writes none.
+            let (job, mut id) = (st.slug.clone(), String::new());
+            ctx.record_with(&job, "asked", "pass", header, |led| {
+                let last = led
+                    .iter()
+                    .filter(|r| r["gate"] == "asked")
+                    .filter_map(|r| r["decision"].as_str()?.rsplit('-').next()?.parse().ok())
+                    .max()
+                    .unwrap_or(0);
+                st.decision_seq = st.decision_seq.max(last) + 1;
+                id = format!("{kind}-{}", st.decision_seq);
+                json!({"decision": id, "kind": kind})
+            });
+            id
         }
     };
-    // The tag is the one place lmc reads the answer from. Plan text in the question that
-    // imitates a tag (an assumption, a change) is defused, so it can never pair with an answer.
-    let question = format!("{} [lmc {id}]", prompt.replace("[lmc ", "[lmc: "));
+    let question = tagged(prompt, &id);
     st.pending = Some(Pending {
         id,
         kind: kind.into(),
@@ -52,6 +65,13 @@ pub fn ask(
         .collect();
     json!({"kind": "ask", "intro": intro, "decision": true,
            "questions": [{"header": header, "question": question, "multiSelect": false, "options": options}]})
+}
+
+/// `prompt` with the tag of the decision `id` at its end. The tag is the one place lmc reads the
+/// answer from. Text in the question that imitates a tag (an assumption, a change) is defused, so
+/// it can never pair with an answer.
+pub fn tagged(prompt: &str, id: &str) -> String {
+    format!("{} [lmc {id}]", prompt.replace("[lmc ", "[lmc: "))
 }
 
 /// The human's answer to the pending decision, once the hook has recorded it. Clears it.
@@ -257,10 +277,14 @@ pub fn prefilled(st: &State, ev: &Value) -> bool {
             qs.iter()
                 .any(|q| q["question"].as_str().is_some_and(|t| TAG.is_match(t)))
         });
-    let filled = match &ti["answers"] {
+    ours && filled(ti)
+}
+
+/// True when the input of an AskUserQuestion call arrives with answers in it.
+pub fn filled(ti: &Value) -> bool {
+    match &ti["answers"] {
         Value::Object(m) => !m.is_empty(),
         Value::Null => false,
         _ => true,
-    };
-    ours && filled
+    }
 }

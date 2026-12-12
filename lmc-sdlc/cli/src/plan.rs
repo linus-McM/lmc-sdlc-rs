@@ -1,9 +1,9 @@
 //! plan.json: the model, structural validation, and the deterministic ambiguity finder.
 
-use crate::ctx::{sha_str, Answer, GATE};
+use crate::ctx::{iso, secs, sha_str, Answer, GATE};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path};
 use std::sync::LazyLock;
 
@@ -20,6 +20,31 @@ pub struct Req {
     /// judges it once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub global: bool,
+    /// How the requirement is proven: one of `MODES`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<String>,
+    /// For `human`: what the human looks at and what counts as good, in one sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged_by: Option<String>,
+    /// What users or support must be told: documentation, a change note, a support reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collateral: bool,
+}
+
+impl Req {
+    pub fn by_human(&self) -> bool {
+        self.verify.as_deref() == Some("human")
+    }
+
+    /// True when something other than a check proves the requirement.
+    pub fn hard(&self) -> bool {
+        self.verify.as_deref().is_some_and(|m| m != "check")
+    }
+
+    /// The stretch question's requirement: its `spec` names the stretch (`Stretch S1`).
+    pub fn stretch(&self) -> bool {
+        STRETCH_REQ.is_match(&self.spec)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -43,6 +68,18 @@ pub struct Task {
     /// denies to agents. lmc asks them, then runs the check; no worker is sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// A step of the human that waits for no agent: lmc asks it with the first workers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lead: bool,
+    /// Files the check writes, such as a screenshot or a report. A passing check must leave each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    /// A batch task builds one item: its line of the spec's list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    /// An experiment task builds one variant: its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
 }
 
 impl Task {
@@ -221,12 +258,72 @@ pub struct PlanQuestion {
     pub text: String,
     #[serde(default)]
     pub options: Vec<String>,
+    /// Each option is behaviour the plan could build and a criterion could tell apart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub testable: bool,
 }
+
+/// One obstacle between the spec and a finished build, and the pile it belongs to.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Pile {
+    #[serde(default)]
+    pub pile: String,
+    #[serde(default)]
+    pub text: String,
+    /// `real`: the human's lead step. `verification`: the task that builds the missing check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// `inherited`: the question that asks the human to keep or drop the step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    /// `inherited`: the check that can replace the step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    /// `inherited`: what `Drop` takes out of the plan: requirement ids, task ids, `F<n>` for a
+    /// final check, or the `action` of an irreversible action.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drops: Vec<String>,
+    /// `inherited`: the human's answer, once they gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Ambition {
+    /// What the spec asks for, in one sentence.
+    #[serde(default)]
+    pub ask: String,
+    #[serde(default)]
+    pub piles: Vec<Pile>,
+}
+
+/// The model and effort of a plan that names none.
+pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
+pub const DEFAULT_EFFORT: &str = "medium";
+const KINDS: [&str; 3] = ["feature", "batch", "experiment"];
+/// The verify modes: how one requirement is proven.
+pub const MODES: [&str; 4] = ["check", "exposure", "signal", "human"];
+/// The piles, and the heading the human reads each under.
+const PILES: [(&str, &str); 3] = [
+    ("real", "Starts now, yours"),
+    ("inherited", "Process steps dropped"),
+    ("verification", "Checks built first"),
+];
+const KEEP: &str = "Keep";
+const DROP: &str = "Drop";
+const REPLACE: &str = "Replace with a check";
+/// The first option of the stretch question.
+const AS_SPECIFIED: &str = "As specified";
+const NO_COLLATERAL: &str = "No collateral:";
+static STRETCH_REQ: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bStretch S\d+\b").unwrap());
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Plan {
     #[serde(default)]
     pub title: String,
+    /// One of `KINDS`. The human chooses it; without it the plan is a feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     #[serde(default)]
     pub tier: Option<i64>,
     #[serde(default)]
@@ -249,6 +346,149 @@ pub struct Plan {
     /// approval, before the first task, and it must pass on the project as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<BaselineCheck>,
+    /// True when a user can observe the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_facing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambition: Option<Ambition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<Exposure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<Keep>,
+    /// A batch: the items of the spec that the plan leaves out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage: Option<Triage>,
+    /// An experiment: the answers it builds, and the stages that decide between them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<Variant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub funnel: Vec<Stage>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Variant {
+    pub id: String,
+    #[serde(default)]
+    pub hypothesis: String,
+}
+
+/// One stage of an experiment's funnel: `advance` variants go on from it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Stage {
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub due: String,
+    #[serde(default)]
+    pub advance: usize,
+    /// People outside the team see the variants in this stage.
+    #[serde(default)]
+    pub users: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank_by: Option<String>,
+    #[serde(default)]
+    pub criteria: Vec<Criterion>,
+}
+
+/// `pass`: the human answers Pass or Fail. `number`: a reading is compared with `threshold`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Criterion {
+    pub id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<String>,
+    /// A command that prints the reading as one number. Without it lmc asks the human.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Triage {
+    #[serde(default)]
+    pub out: Vec<Out>,
+}
+
+/// An item a batch leaves out: its line of the spec, why, and its quadrant of the routing grid.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Out {
+    #[serde(default)]
+    pub item: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub quadrant: String,
+}
+
+/// How the change reaches its first users. lmc runs the two checks at verify (`X1`, `X2`) and
+/// never runs `kill`: that command is the human's.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Exposure {
+    #[serde(default)]
+    pub flag: String,
+    #[serde(default)]
+    pub cohort: String,
+    #[serde(default)]
+    pub off_check: String,
+    #[serde(default)]
+    pub on_check: String,
+    #[serde(default)]
+    pub kill: String,
+}
+
+/// The rule that decides whether the change stays, and the tasks that take it out when not.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Keep {
+    #[serde(default)]
+    pub metric: String,
+    #[serde(default)]
+    pub threshold: String,
+    #[serde(default)]
+    pub decide_by: String,
+    /// A command that prints the metric as one number. Without it lmc asks the human.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<String>,
+    #[serde(default)]
+    pub removal: Removal,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Removal {
+    #[serde(default)]
+    pub tasks: Vec<Task>,
+}
+
+static THRESHOLD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(>=|>|<=|<)\s*(-?\d+(?:\.\d+)?)$").unwrap());
+
+/// True when `value` meets `threshold` (`>= 0.3`). `None`: the threshold is no comparison.
+pub fn meets(threshold: &str, value: f64) -> Option<bool> {
+    let c = THRESHOLD.captures(threshold.trim())?;
+    let limit: f64 = c[2].parse().ok()?;
+    Some(match &c[1] {
+        ">=" => value >= limit,
+        ">" => value > limit,
+        "<=" => value <= limit,
+        _ => value < limit,
+    })
+}
+
+/// The first second of `date`, a calendar date (`2026-12-19`).
+pub fn day(date: &str) -> Option<i64> {
+    let at = secs(date).filter(|_| date.len() == 10)?;
+    (iso(at)[..10] == *date).then_some(at)
+}
+
+impl Keep {
+    pub fn met(&self, value: f64) -> Option<bool> {
+        meets(&self.threshold, value)
+    }
+
+    pub fn due(&self) -> Option<i64> {
+        day(&self.decide_by)
+    }
 }
 
 /// The plan's `baseline`: a command and an optional timeout, as a task declares its check.
@@ -265,8 +505,118 @@ impl Plan {
         self.tasks.iter().find(|t| t.id == id)
     }
 
+    pub fn is_batch(&self) -> bool {
+        self.kind.as_deref() == Some("batch")
+    }
+
+    pub fn is_experiment(&self) -> bool {
+        self.kind.as_deref() == Some("experiment")
+    }
+
+    /// The plan without the tasks a batch ejected, and without the requirements only they cite.
+    pub fn without(mut self, ids: &[String]) -> Plan {
+        if !ids.is_empty() {
+            self.tasks.retain(|t| !ids.contains(&t.id));
+            let tasks = &self.tasks;
+            self.requirements
+                .retain(|r| r.global || tasks.iter().any(|t| t.req.contains(&r.id)));
+        }
+        self
+    }
+
     pub fn tier(&self) -> i64 {
         self.tier.unwrap_or(1)
+    }
+
+    /// The plan that takes the change out: the removal tasks of `keep` as its tasks, under the
+    /// same tier, final checks and irreversible actions. One requirement stands for the removal.
+    pub fn removal(mut self) -> Plan {
+        let Some(keep) = self.keep.take() else {
+            return self;
+        };
+        self.requirements = vec![Req {
+            id: "R1".into(),
+            text: format!(
+                "{} is removed: {} did not reach {}",
+                self.title, keep.metric, keep.threshold
+            ),
+            verify: Some("check".into()),
+            ..Default::default()
+        }];
+        self.tasks = keep.removal.tasks;
+        for t in &mut self.tasks {
+            t.req = vec!["R1".into()];
+        }
+        self.exposure = None;
+        self.baseline = None;
+        self.ambition = None;
+        self.questions.clear();
+        self
+    }
+
+    /// True when something other than a check proves one of the requirements.
+    pub fn hard(&self) -> bool {
+        self.requirements.iter().any(Req::hard)
+    }
+
+    /// How many requirements each verify mode proves, and the quadrant of the routing grid that
+    /// the tier and the modes give: `Verify: 2 check, 1 human. Route: human time (high risk, hard
+    /// to verify).` `None` for a plan of 0.6, which states no mode.
+    pub fn routing(&self) -> Option<String> {
+        let count = |m: &str| {
+            let of = |r: &&Req| r.verify.as_deref() == Some(m);
+            self.requirements.iter().filter(of).count()
+        };
+        let modes: Vec<String> = MODES
+            .iter()
+            .map(|m| (m, count(m)))
+            .filter(|(_, c)| *c > 0)
+            .map(|(m, c)| format!("{c} {m}"))
+            .collect();
+        let route = match (self.tier() >= 2, self.hard()) {
+            (false, false) => "batch (low risk, easy to verify)",
+            (false, true) => "ship small (low risk, hard to verify)",
+            (true, false) => "review evidence (high risk, easy to verify)",
+            (true, true) => "human time (high risk, hard to verify)",
+        };
+        (!modes.is_empty()).then(|| format!("Verify: {}. Route: {route}.", modes.join(", ")))
+    }
+
+    /// The piles as the human reads them: each heading that has entries, and its lines. An
+    /// inherited step is listed once the human dropped or replaced it.
+    pub fn piles(&self) -> Vec<(&'static str, Vec<String>)> {
+        let entries = self.ambition.as_ref().map_or(&[][..], |a| &a.piles);
+        let line = |x: &Pile| match (x.pile.as_str(), x.answer.as_deref(), &x.task) {
+            ("inherited", Some(DROP), _) => Some(x.text.clone()),
+            ("inherited", Some(REPLACE), _) => Some(format!(
+                "{} (replaced with the check `{}`)",
+                x.text,
+                x.check.as_deref().unwrap_or_default()
+            )),
+            ("inherited", ..) => None,
+            (_, _, Some(t)) => Some(format!("{} ({t})", x.text)),
+            _ => Some(x.text.clone()),
+        };
+        PILES
+            .iter()
+            .map(|(pile, heading)| {
+                let of = entries.iter().filter(|x| x.pile == *pile);
+                (*heading, of.filter_map(line).collect::<Vec<_>>())
+            })
+            .filter(|(_, lines)| !lines.is_empty())
+            .collect()
+    }
+
+    /// True when the plan lets a task write `path`: one of its files, or evidence of its check.
+    pub fn lists(&self, path: &str) -> bool {
+        let named = |t: &Task| t.files.iter().chain(&t.evidence).any(|f| f == path);
+        self.tasks.iter().any(named)
+    }
+
+    /// The plan's claim: every file a task may touch, once.
+    pub fn files(&self) -> Vec<String> {
+        let all: BTreeSet<&String> = self.tasks.iter().flat_map(|t| &t.files).collect();
+        all.into_iter().cloned().collect()
     }
 }
 
@@ -293,7 +643,7 @@ pub struct Question {
 }
 
 /// The longest option label AskUserQuestion shows well.
-const LABEL_MAX: usize = 40;
+pub(crate) const LABEL_MAX: usize = 40;
 /// A label cut where a phrase ends keeps at least this much of the option.
 const LABEL_MIN: usize = 12;
 
@@ -330,7 +680,7 @@ pub fn label(option: &str) -> String {
 }
 
 /// The longest header AskUserQuestion shows.
-const HEADER_MAX: usize = 12;
+pub(crate) const HEADER_MAX: usize = 12;
 
 /// The header of a planner question: the planner's own, cut to whole words that fit, or else
 /// `Question`. Never the id (`Q1`), which tells the human nothing.
@@ -388,14 +738,40 @@ static PLACEHOLDER: LazyLock<Regex> =
 static SEGMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||[;&|\n]").unwrap());
 static NULL_CHECK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(true|:|exit 0|echo\b.*)\s*$").unwrap());
+/// True for a command that is a placeholder or proves nothing.
+pub fn no_check(cmd: &str) -> bool {
+    PLACEHOLDER.is_match(cmd) || NULL_CHECK.is_match(cmd)
+}
+
 /// `R1`, or `P1` when the spec numbers its own rules with `R`.
 static RID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[RP]\d+$").unwrap());
 static TID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^T\d+$").unwrap());
 static QID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Q\d+$").unwrap());
+/// A final check, as plan.md numbers it.
+static FID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^F\d+$").unwrap());
 
 /// Parse plan.json text. A parse failure is a planner error, not a refusal.
 pub fn parse(text: &str) -> Result<Plan, String> {
     serde_json::from_str(text).map_err(|e| format!("plan.json does not parse: {e}"))
+}
+
+/// The irreversible actions whose rule stops `cmd`, a command lmc runs itself, each with true
+/// when the rule denies it.
+fn stopped<'a>(p: &'a Plan, cmd: &str) -> Vec<(&'a str, bool)> {
+    let mut segments: Vec<&str> = SEGMENT
+        .split(cmd)
+        .map(|s| s.trim_matches(|c: char| c.is_whitespace() || "(){}".contains(c)))
+        .filter(|s| !s.is_empty())
+        .collect();
+    segments.push(cmd);
+    p.irreversible
+        .iter()
+        .filter_map(|a| {
+            let rule = Rule::parse(a.rule_text()?).ok()?;
+            rule.stops("Bash", &segments)
+                .then(|| (a.action.as_str(), rule.mode == "deny"))
+        })
+        .collect()
 }
 
 fn cycle(tasks: &[Task]) -> Option<String> {
@@ -436,6 +812,124 @@ fn cycle(tasks: &[Task]) -> Option<String> {
     ids.sort();
     ids.into_iter()
         .find_map(|n| visit(n, &deps, &mut stack, &mut seen))
+}
+
+/// The first worker's task that `t` depends on, directly or through other tasks.
+fn worker_before<'a>(p: &'a Plan, t: &'a Task) -> Option<&'a str> {
+    let mut seen = HashSet::new();
+    let mut todo: Vec<&str> = t.depends_on.iter().map(String::as_str).collect();
+    while let Some(id) = todo.pop() {
+        let Some(d) = p.task(id).filter(|_| seen.insert(id)) else {
+            continue;
+        };
+        if !d.by_human() {
+            return Some(&d.id);
+        }
+        todo.extend(d.depends_on.iter().map(String::as_str));
+    }
+    None
+}
+
+/// The ambition pass: each obstacle is in one pile, and each pile names what acts on it.
+fn ambition(p: &Plan, e: &mut Vec<String>) {
+    let Some(a) = &p.ambition else {
+        e.push(
+            "ambition is missing: give `ask` (what the spec asks for, in one sentence) and `piles` (the \
+             obstacles; the list may be empty)"
+                .into(),
+        );
+        return;
+    };
+    if a.ask.trim().is_empty() {
+        e.push("ambition.ask is empty".into());
+    }
+    for (i, x) in a.piles.iter().enumerate() {
+        let at = format!("ambition.piles[{i}]");
+        if x.text.trim().is_empty() {
+            e.push(format!("{at}: text is empty"));
+        }
+        let task = x.task.as_deref().and_then(|id| p.task(id));
+        match (x.pile.as_str(), task) {
+            ("real", Some(t)) if t.by_human() && t.lead => {}
+            ("real", _) => e.push(format!(
+                "{at}: a real entry names a task with `\"by\": \"human\"` and `\"lead\": true`"
+            )),
+            ("inherited", _) => inherited(p, x, &at, e),
+            ("verification", None) => e.push(format!(
+                "{at}: a verification entry names the task that builds the missing check"
+            )),
+            ("verification", Some(t)) => {
+                let built_on = p.tasks.iter().any(|o| o.depends_on.contains(&t.id));
+                let run = |c: &String| t.files.iter().any(|f| c.contains(f.as_str()));
+                if !built_on && !p.checks.iter().any(run) {
+                    e.push(format!(
+                        "{at}: nothing uses the check {id} builds. Make a task depend on {id}, or name one of its \
+                         files in a final check",
+                        id = t.id
+                    ));
+                }
+            }
+            (other, _) => e.push(format!(
+                "{at}: pile {other:?} is not real, inherited or verification"
+            )),
+        }
+    }
+}
+
+/// An inherited step: the human keeps or drops it, and `Drop` never takes out a gate.
+fn inherited(p: &Plan, x: &Pile, at: &str, e: &mut Vec<String>) {
+    let Some(qid) = x.question.as_deref() else {
+        e.push(format!(
+            "{at}: an inherited entry names the question that asks the human to keep or drop the step"
+        ));
+        return;
+    };
+    let mut want = vec![KEEP, DROP];
+    if x.check.is_some() {
+        want.push(REPLACE);
+    }
+    match (p.questions.iter().find(|q| q.id == qid), &x.answer) {
+        (Some(q), _) if q.options.iter().map(|o| o.trim()).ne(want.iter().copied()) => {
+            e.push(format!(
+                "{at}: the options of {qid} are {}, in that order",
+                want.join(", ")
+            ))
+        }
+        (None, None) => e.push(format!("{at}: its question {qid} is not in questions")),
+        _ => {}
+    }
+    if x.drops.is_empty() {
+        e.push(format!(
+            "{at}: `drops` is empty. Name what `{DROP}` takes out of the plan: requirement ids and task ids"
+        ));
+    }
+    let dropped = x.answer.as_deref() == Some(DROP);
+    for d in &x.drops {
+        let req = p.requirements.iter().find(|r| r.id == *d);
+        let performs = |a: &Irreversible| a.action == *d || a.task_id() == Some(d);
+        let gate = if req.is_some_and(|r| r.global) {
+            Some("a requirement marked global")
+        } else if p.irreversible.iter().any(performs) {
+            Some("the rule of an irreversible action")
+        } else if FID.is_match(d) {
+            Some("a final check")
+        } else {
+            None
+        };
+        if let Some(gate) = gate {
+            e.push(format!(
+                "{at}: {d} is {gate}, which is never an inherited step: take the entry and {qid} out"
+            ));
+        } else if req.is_none() && p.task(d).is_none() && !dropped {
+            e.push(format!(
+                "{at}: drops names {d}, which is no requirement and no task"
+            ));
+        } else if dropped && (req.is_some() || p.task(d).is_some()) {
+            e.push(format!(
+                "{at}: the human dropped the step, so take {d} out of the plan"
+            ));
+        }
+    }
 }
 
 fn derived_id(kind: &str, key: &str) -> String {
@@ -496,9 +990,83 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
         if r.text.trim().is_empty() {
             e.push(format!("{}: text is empty", r.id));
         }
+        match r.verify.as_deref() {
+            Some(m) if MODES.contains(&m) => {}
+            Some(m) => e.push(format!(
+                "{}: verify {m:?} is not one of {}",
+                r.id,
+                MODES.join(", ")
+            )),
+            None => e.push(format!(
+                "{}: verify is missing. Say how the requirement is proven: {}",
+                r.id,
+                MODES.join(", ")
+            )),
+        }
+        if r.by_human() && r.judged_by.as_deref().map_or(true, |j| j.trim().is_empty()) {
+            e.push(format!(
+                "{}: a human requirement needs `judged_by`: one sentence that says what the human looks at and \
+                 what counts as good",
+                r.id
+            ));
+        }
     }
+    // The routing grid: what a plan that is hard to verify must carry, by its risk.
+    let hard: Vec<&str> = p
+        .requirements
+        .iter()
+        .filter(|r| r.hard())
+        .map(|r| r.id.as_str())
+        .collect();
+    if p.tier() >= 2 {
+        for r in p.requirements.iter().filter(|r| r.hard() && !r.by_human()) {
+            e.push(format!(
+                "{}: verify {:?} is not for a tier 2 plan, where the human judges what no check proves: use \
+                 `human` with `judged_by`",
+                r.id,
+                r.verify.as_deref().unwrap_or_default()
+            ));
+        }
+        if matches!(p.kind.as_deref(), Some("batch" | "experiment")) {
+            e.push(
+                "a tier 2 plan is never a batch or an experiment: the human starts it as a feature"
+                    .into(),
+            );
+        }
+    } else if !hard.is_empty() {
+        let why = format!(
+            "{} hard to verify at tier {}, so the change ships small",
+            match hard.as_slice() {
+                [one] => format!("{one} is"),
+                many => format!("{} are", many.join(", ")),
+            },
+            p.tier()
+        );
+        if !p
+            .exposure
+            .as_ref()
+            .is_some_and(|x| !x.cohort.trim().is_empty())
+        {
+            e.push(format!(
+                "{why}: add an `exposure` block whose `cohort` names who gets it first"
+            ));
+        }
+        // An experiment's funnel decides what stays.
+        if p.keep.is_none() && !p.is_experiment() {
+            e.push(format!(
+                "{why}: add a `keep` block, the rule that decides whether the change stays"
+            ));
+        }
+    }
+    if p.kind.as_deref().is_some_and(|k| !KINDS.contains(&k)) {
+        e.push(format!("kind is one of {}", KINDS.join(", ")));
+    }
+    // The removal tasks of `keep` are tasks like any other, with ids of their own; only the
+    // requirement they serve is lmc's to name.
+    let removal: &[Task] = p.keep.as_ref().map_or(&[], |k| &k.removal.tasks);
+    let built = p.tasks.iter().map(|t| (t, true));
     let mut tids = HashSet::new();
-    for t in &p.tasks {
+    for (t, built) in built.chain(removal.iter().map(|t| (t, false))) {
         if !TID.is_match(&t.id) {
             e.push(format!("task id {:?} must look like T1", t.id));
         } else if !tids.insert(t.id.as_str()) {
@@ -510,10 +1078,16 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
         if t.check.trim().is_empty() {
             e.push(format!("{}: check is empty", t.id));
         }
-        if t.req.is_empty() {
+        if built && t.req.is_empty() {
             e.push(format!(
                 "{}: req is empty (cite at least one requirement id)",
                 t.id
+            ));
+        }
+        if !built && no_check(&t.check) {
+            e.push(format!(
+                "{}: `{}` is no real check for a removal task",
+                t.id, t.check
             ));
         }
         for r in &t.req {
@@ -535,7 +1109,13 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
                 t.id
             ));
         }
-        for f in &t.files {
+        if t.lead && !t.by_human() {
+            e.push(format!(
+                "{}: `lead` is for a step the human does (`\"by\": \"human\"`)",
+                t.id
+            ));
+        }
+        for f in t.files.iter().chain(&t.evidence) {
             let path = Path::new(f);
             if path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
                 e.push(format!("{}: file {f:?} must be repo-relative", t.id));
@@ -545,15 +1125,26 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
             }
         }
     }
-    for t in &p.tasks {
-        for d in &t.depends_on {
-            if !tids.contains(d.as_str()) {
-                e.push(format!("{}: depends on unknown task {d}", t.id));
+    for group in [&p.tasks[..], removal] {
+        let ids: HashSet<&str> = group.iter().map(|t| t.id.as_str()).collect();
+        for t in group {
+            for d in &t.depends_on {
+                if !ids.contains(d.as_str()) {
+                    e.push(format!("{}: depends on unknown task {d}", t.id));
+                }
             }
         }
+        if let Some(hit) = cycle(group) {
+            e.push(format!("dependency cycle through {hit}"));
+        }
     }
-    if let Some(hit) = cycle(&p.tasks) {
-        e.push(format!("dependency cycle through {hit}"));
+    for t in p.tasks.iter().filter(|t| t.lead) {
+        if let Some(w) = worker_before(p, t) {
+            e.push(format!(
+                "{}: a lead step starts the build, so it cannot depend on {w}, a worker's task",
+                t.id
+            ));
+        }
     }
     // A requirement no task cites is the planner's to fix, never the human's to drop: every spec
     // rule is a requirement. A rule that limits the whole change is marked `global` instead of
@@ -575,6 +1166,36 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
     if p.checks.is_empty() {
         e.push("checks is empty: list the full-suite commands the final verify runs".into());
     }
+    match p.user_facing {
+        None => e.push(
+            "user_facing is missing: true when a user can observe the change, or else false".into(),
+        ),
+        Some(true) => {
+            let told = |r: &Req| r.collateral && cited.contains(r.id.as_str());
+            let none = |a: &String| a.trim_start().starts_with(NO_COLLATERAL);
+            if !p.requirements.iter().any(told) && !p.assumptions.iter().any(none) {
+                e.push(format!(
+                    "user_facing is true: add a requirement with `\"collateral\": true` for what users or support \
+                     must be told, cited by a task, or an assumption that starts with `{NO_COLLATERAL}` and gives \
+                     the reason"
+                ));
+            }
+        }
+        Some(false) => {}
+    }
+    ambition(p, &mut e);
+    let stretch: Vec<&str> = p
+        .questions
+        .iter()
+        .filter(|q| q.options.first().is_some_and(|o| o.trim() == AS_SPECIFIED))
+        .map(|q| q.id.as_str())
+        .collect();
+    if stretch.len() > 1 {
+        e.push(format!(
+            "{} are stretch questions (first option `{AS_SPECIFIED}`): a plan asks one",
+            stretch.join(" and ")
+        ));
+    }
     // The baseline runs before the build with no human in the loop: it must be a real command,
     // and never one an irreversible action's deny rule stops.
     if let Some(b) = &p.baseline {
@@ -585,39 +1206,79 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
                  or leave `baseline` out when the project has none"
                     .into(),
             );
-        } else if PLACEHOLDER.is_match(cmd) || NULL_CHECK.is_match(cmd) {
+        } else if no_check(cmd) {
             e.push(format!(
                 "baseline: `{cmd}` is no real check. Set the command the project documents for its suite or build, \
                  or leave `baseline` out"
             ));
         }
-        let mut segments: Vec<&str> = SEGMENT
-            .split(cmd)
-            .map(|s| s.trim_matches(|c: char| c.is_whitespace() || "(){}".contains(c)))
-            .filter(|s| !s.is_empty())
-            .collect();
-        segments.push(cmd);
-        for a in &p.irreversible {
-            let Some(Ok(rule)) = a.rule_text().map(Rule::parse) else {
-                continue;
-            };
-            if !rule.stops("Bash", &segments) {
-                continue;
-            }
-            if rule.mode == "deny" {
+        for (action, denied) in stopped(p, cmd) {
+            if denied {
                 e.push(format!(
-                    "baseline: `{cmd}` performs `{}`, which its rule denies: lmc runs the baseline before the build, \
-                     so name another command or leave `baseline` out",
-                    a.action
+                    "baseline: `{cmd}` performs `{action}`, which its rule denies: lmc runs the baseline before the \
+                     build, so name another command or leave `baseline` out"
                 ));
             } else {
                 // An `ask` rule hands the call to the human each time; lmc runs the baseline itself.
                 e.push(format!(
-                    "baseline: `{cmd}` performs `{}`, which its rule hands to the human: lmc runs the baseline \
-                     itself, with no question, so name another command or leave `baseline` out",
-                    a.action
+                    "baseline: `{cmd}` performs `{action}`, which its rule hands to the human: lmc runs the baseline \
+                     itself, with no question, so name another command or leave `baseline` out"
                 ));
             }
+        }
+    }
+    if let Some(x) = &p.exposure {
+        let fields = [
+            ("flag", &x.flag),
+            ("cohort", &x.cohort),
+            ("off_check", &x.off_check),
+            ("on_check", &x.on_check),
+            ("kill", &x.kill),
+        ];
+        for (name, v) in fields {
+            if v.trim().is_empty() {
+                e.push(format!("exposure: `{name}` is missing"));
+            }
+        }
+        // lmc runs both checks itself at verify, as it runs the baseline.
+        for (name, cmd) in [
+            ("off_check", x.off_check.trim()),
+            ("on_check", x.on_check.trim()),
+        ] {
+            if !cmd.is_empty() && no_check(cmd) {
+                e.push(format!("exposure: {name} `{cmd}` is no real check"));
+            }
+            for (action, _) in stopped(p, cmd) {
+                e.push(format!(
+                    "exposure: {name} `{cmd}` performs `{action}`, which its rule stops: lmc runs the check itself"
+                ));
+            }
+        }
+    }
+    if let Some(k) = &p.keep {
+        if k.metric.trim().is_empty() {
+            e.push("keep: `metric` is missing: name what is measured".into());
+        }
+        if k.met(0.0).is_none() {
+            e.push(
+                "keep: `threshold` is `>=`, `>`, `<=` or `<` and a number, such as `>= 0.15`"
+                    .into(),
+            );
+        }
+        if k.due().is_none() {
+            e.push("keep: `decide_by` is a date, such as 2027-01-31".into());
+        }
+        if k.read.as_deref().is_some_and(|r| r.trim().is_empty()) {
+            e.push(
+                "keep: `read` is empty: set the command that prints the metric, or leave it out"
+                    .into(),
+            );
+        }
+        if removal.is_empty() {
+            e.push(
+                "keep: `removal.tasks` is empty: list the tasks that take the change out, each with files and a check"
+                    .into(),
+            );
         }
     }
     // An irreversible action's rule is enforced, so it must name a tool call, and lmc must know
@@ -685,7 +1346,7 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
 
     let mut d = Vec::new();
     for t in &p.tasks {
-        if PLACEHOLDER.is_match(&t.check) || NULL_CHECK.is_match(&t.check) {
+        if no_check(&t.check) {
             d.push(derived(
                 "check",
                 &t.id,
@@ -790,6 +1451,19 @@ pub fn triage(
                     a.action
                 ));
             }
+        }
+    }
+    // The planner never answers its own question: an inherited entry holds what the human said.
+    let piles = p.ambition.iter().flat_map(|a| &a.piles).filter(|_| valid);
+    for x in piles {
+        let (Some(qid), Some(held)) = (&x.question, &x.answer) else {
+            continue;
+        };
+        if answers.get(qid).map(|a| a.text.trim()) != Some(held.trim()) {
+            errors.push(format!(
+                "ambition: the entry of {qid} holds the answer {held:?}, which is not what the human answered. \
+                 Leave `answer` out until the human answers {qid}, then copy their answer"
+            ));
         }
     }
     let (mut open, mut pending) = (Vec::new(), Vec::new());
@@ -909,6 +1583,8 @@ pub fn render_md(p: &Plan, title: &str, answers: &BTreeMap<String, Answer>) -> S
             p.tier()
         ),
         String::new(),
+        p.routing().unwrap_or_default(),
+        String::new(),
         "## Requirements".into(),
         String::new(),
     ];
@@ -920,8 +1596,20 @@ pub fn render_md(p: &Plan, title: &str, answers: &BTreeMap<String, Answer>) -> S
         if !r.spec.is_empty() {
             s += &format!(" (spec: {})", r.spec);
         }
+        match (r.verify.as_deref(), r.judged_by.as_deref()) {
+            (Some("human"), Some(j)) => s += &format!(" (verify: you judge it at sign-off. {j})"),
+            (Some(m), _) => s += &format!(" (verify: {m})"),
+            _ => {}
+        }
         s
     }));
+    if let Some(a) = &p.ambition {
+        l.extend(["".into(), "## Ambition".into(), "".into(), a.ask.clone()]);
+        for (heading, lines) in p.piles() {
+            l.extend(["".into(), format!("{heading}:"), "".into()]);
+            l.extend(lines.iter().map(|x| format!("- {x}")));
+        }
+    }
     if p.requirements.iter().any(|r| r.global) {
         l.extend([
             String::new(),
@@ -930,15 +1618,29 @@ pub fn render_md(p: &Plan, title: &str, answers: &BTreeMap<String, Answer>) -> S
                 .into(),
         ]);
     }
+    l.extend(crate::experiment::md(p));
     l.extend(["".into(), "## Tasks".into(), "".into()]);
     for t in &p.tasks {
         l.extend([format!("### {} {}", t.id, t.title), String::new()]);
         l.push(format!("- Requirements: {}", t.req.join(", ")));
+        if let Some(item) = &t.item {
+            l.push(format!("- Item: {item}"));
+        }
+        if let Some(variant) = &t.variant {
+            l.push(format!("- Variant: {variant}"));
+        }
         if t.by_human() {
             l.push(
                 "- Done by: you. No agent is sent: lmc asks you to do the step, then runs the check."
                     .into(),
             );
+        }
+        if t.lead {
+            l.push("- Asked when the build starts, with the first workers.".into());
+        }
+        if !t.evidence.is_empty() {
+            let files: Vec<String> = t.evidence.iter().map(|f| format!("`{f}`")).collect();
+            l.push(format!("- Evidence the check writes: {}", files.join(", ")));
         }
         if !t.depends_on.is_empty() {
             l.push(format!("- After: {}", t.depends_on.join(", ")));
@@ -957,6 +1659,12 @@ pub fn render_md(p: &Plan, title: &str, answers: &BTreeMap<String, Answer>) -> S
         }
         l.extend(["- Check:".into(), String::new()]);
         l.extend(fenced(&t.check));
+    }
+    if let Some(t) = p.triage.as_ref().filter(|t| !t.out.is_empty()) {
+        l.extend(["## Left out".into(), String::new()]);
+        let line = |o: &Out| format!("- {} ({}, {})", o.item, o.reason, o.quadrant);
+        l.extend(t.out.iter().map(line));
+        l.push(String::new());
     }
     l.extend(["## Final checks".into(), String::new()]);
     for (i, c) in p.checks.iter().enumerate() {

@@ -2,7 +2,7 @@
 
 use crate::ctx::*;
 use crate::flow::{
-    actionable, load_plan, next_cmd, CLI, PLANNER_REPLY_MAX, PRE_APPROVAL, REVIEWER_REPLY_MAX,
+    actionable, cli, load_plan, next_cmd, PLANNER_REPLY_MAX, PRE_APPROVAL, REVIEWER_REPLY_MAX,
     WORKER_REPLY_MAX,
 };
 use regex::Regex;
@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 /// Shell calls that could forge a hook event (and so a human answer) or touch the tamper seals.
@@ -21,6 +21,11 @@ static LMC_CALL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\./)?\.checkpoint/lmc(\s|$)").unwrap());
 static READ_ONLY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(cat|head|tail|grep|rg|jq|ls|wc|less|stat|file)\b").unwrap());
+/// The feature an lmc command names at its end.
+static FEATURE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"--feature\s+([a-z0-9-]+)").unwrap());
+/// Where a command inside another one starts: `$(`, a backtick, `<(` and `>(`.
+static NESTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\(|`|[<>]\(").unwrap());
 static SEGMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||[;&|\n]").unwrap());
 /// A file-descriptor duplication such as `2>&1`: it writes no file, and its `&` ends no command.
 /// `>&` followed by anything but a descriptor number is a redirect into a file and is not matched.
@@ -38,6 +43,9 @@ fn deny(reason: &str) -> i32 {
     )
 }
 
+const UNANSWERED: &str =
+    "a question goes to the human unanswered; call AskUserQuestion without `answers`";
+
 /// How to take back what a shell command wrote. Reverting the whole file to HEAD would also drop
 /// the human's own uncommitted edits in it.
 const UNDO: &str =
@@ -48,22 +56,132 @@ fn block(reason: &str) -> i32 {
     emit(json!({"decision": "block", "reason": format!("lmc-sdlc: {reason}")}))
 }
 
-/// The file a tool names, relative to the project, and whether it lies in the feature's own
-/// worktree rather than in the session's checkout. `None` for a file outside both.
-fn locate(ctx: &Ctx, p: &str) -> Option<(String, bool)> {
+/// The path a tool names, absolute and with its links resolved.
+fn absolute(ctx: &Ctx, p: &str) -> PathBuf {
     let path = Path::new(p);
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         ctx.root.join(path)
     };
-    let abs = abs.canonicalize().unwrap_or_else(|_| {
-        // A file that does not exist yet: canonicalise its parent.
-        abs.parent()
-            .and_then(|d| d.canonicalize().ok())
-            .map(|d| d.join(abs.file_name().unwrap_or_default()))
-            .unwrap_or(abs.clone())
-    });
+    abs.canonicalize().unwrap_or_else(|_| {
+        // Not on disk yet: drop its `.` and `..` parts as the tools do, and resolve the folders that
+        // are there.
+        let mut plain = PathBuf::new();
+        for part in abs.components() {
+            match part {
+                Component::ParentDir => {
+                    plain.pop();
+                }
+                Component::CurDir => {}
+                part => plain.push(part),
+            }
+        }
+        let mut dir = plain.as_path();
+        while let Some(up) = dir.parent() {
+            dir = up;
+            if let Ok(real) = dir.canonicalize() {
+                return real.join(plain.strip_prefix(dir).unwrap_or(&plain));
+            }
+        }
+        plain
+    })
+}
+
+/// The file an Edit, Write or NotebookEdit names.
+fn edited(ti: &Value) -> Option<&str> {
+    ti["file_path"].as_str().or(ti["notebook_path"].as_str())
+}
+
+/// The feature a hook event is about when several are active (PS-3): the one a question, a file
+/// or a command names, then the one of the session. With it, why the edit the event carries is
+/// not this session's to make (PS-6).
+fn bind(ctx: Ctx, ev: &Value) -> (Ctx, Option<String>) {
+    if ctx.single() {
+        return (ctx, None);
+    }
+    let feats = ctx.active();
+    // A finished feature that lmc still asks about is named by its question or its command.
+    let watched = ctx.watching();
+    // The feature whose folder under `lmc/` or whose worktree the path is in.
+    let owner = |p: &str| {
+        let abs = absolute(&ctx, p);
+        let work = ctx.root.join(WORK);
+        let planned = abs.strip_prefix(work).ok().and_then(|r| r.iter().next());
+        let planned = feats
+            .iter()
+            .find(|f| planned.is_some_and(|s| s == f.1.slug.as_str()));
+        let housed = feats
+            .iter()
+            .filter(|f| {
+                abs.starts_with(f.0.tree.canonicalize().unwrap_or(f.0.tree.clone()))
+                    || crate::experiment::houses(&f.1, &abs)
+            })
+            .max_by_key(|f| f.0.tree.as_os_str().len());
+        planned.or(housed).map(|f| f.1.slug.clone())
+    };
+    let sid = ev["session_id"].as_str().filter(|s| !s.is_empty());
+    let mut bound = feats
+        .iter()
+        .filter(|f| sid.is_some() && f.1.session.as_deref() == sid);
+    let mine = match (bound.next(), bound.next()) {
+        (Some(f), None) => Some(f.1.slug.clone()),
+        _ => None,
+    };
+    let ti = &ev["tool_input"];
+    let mut foreign = None;
+    let named = match ev["tool_name"].as_str().unwrap_or("") {
+        "AskUserQuestion" => {
+            let asked = ti["questions"].to_string();
+            let asks = |st: &State| {
+                let tag = st.pending.as_ref().map(|p| format!("[lmc {}]", p.id));
+                tag.is_some_and(|t| asked.contains(&t))
+            };
+            let (desk, at_desk) = ctx.desk();
+            if asks(&at_desk) {
+                return (desk, None);
+            }
+            let mut all = feats.iter().chain(&watched);
+            all.find(|f| asks(&f.1)).map(|f| f.1.slug.clone())
+        }
+        "Edit" | "Write" | "NotebookEdit" => {
+            let path = edited(ti);
+            let theirs = path.and_then(owner);
+            if let (Some(p), Some(o), Some(m)) = (path, &theirs, &mine) {
+                foreign = (o != m).then(|| {
+                    format!("{p} belongs to the feature `{o}`, and this session works on `{m}`: a session writes only in its own feature")
+                });
+            }
+            theirs
+        }
+        "Bash" => named_feature(
+            ti["command"].as_str().unwrap_or(""),
+            &ctx.root.display().to_string(),
+        ),
+        _ => None,
+    };
+    let slug = named
+        .or(mine)
+        .or_else(|| ev["cwd"].as_str().and_then(owner))
+        .or_else(|| match &feats[..] {
+            [only] => Some(only.1.slug.clone()),
+            _ => None,
+        });
+    let mut all = feats.into_iter().chain(watched);
+    let found = all.find(|f| Some(&f.1.slug) == slug.as_ref());
+    (found.map_or(ctx, |f| f.0), foreign)
+}
+
+/// Why no tool writes `r`, a file under `.checkpoint/`.
+fn gate_owned(r: &str) -> Option<String> {
+    (r == GATE || r.starts_with(&format!("{GATE}/")))
+        .then(|| ".checkpoint/ is gate-owned; only lmc writes there".into())
+}
+
+/// The file a tool names, relative to the project, and whether it lies in the feature's own
+/// worktree rather than in the session's checkout. `None` for a file outside both.
+fn locate(ctx: &Ctx, p: &str) -> Option<(String, bool)> {
+    let abs = absolute(ctx, p);
     let under = |dir: &Path| {
         abs.strip_prefix(dir)
             .ok()
@@ -78,8 +196,9 @@ fn locate(ctx: &Ctx, p: &str) -> Option<(String, bool)> {
     under(&ctx.root).map(|r| (r, false))
 }
 
-/// The role of the agent a hook event names: `worker`, `reviewer` or `planner` for the plugin's
-/// agents (`lmc-sdlc:reviewer`), and empty for the coordinator, whose events name no agent.
+/// The role of the agent a hook event names: `worker`, `reviewer`, `planner`, `stretcher` or
+/// `griller` for the plugin's agents (`lmc-sdlc:reviewer`), and empty for the coordinator, whose
+/// events name no agent.
 fn role(ev: &Value) -> &str {
     ev["agent_type"]
         .as_str()
@@ -87,6 +206,27 @@ fn role(ev: &Value) -> &str {
         .rsplit(':')
         .next()
         .unwrap_or("")
+}
+
+/// A stretcher writes under `lmc/stretch/` and a griller under `lmc/specs/`, and nothing else
+/// (ST-2). Their events are about no feature (ST-1), so no other gate judges them. A connector's
+/// call is not judged: the agent reads with it where the project's hooks say so.
+fn confined(ctx: &Ctx, ev: &Value, dir: &str) -> i32 {
+    let own = ev["tool_input"]["file_path"]
+        .as_str()
+        .and_then(|p| locate(ctx, p))
+        .is_some_and(|(r, in_tree)| !in_tree && r.starts_with(&format!("{dir}/")));
+    if own
+        || ev["tool_name"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("mcp__"))
+    {
+        return 0;
+    }
+    deny(&format!(
+        "a {} writes under {dir}/ and nothing else",
+        role(ev)
+    ))
 }
 
 /// The tools a reviewer never gets. Its agent file withholds them (`disallowedTools`); this gate
@@ -100,6 +240,18 @@ fn lmc_call(seg: &str, root: &str) -> bool {
         || seg
             .strip_prefix(&format!("{root}/{GATE}/lmc"))
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+/// The feature a Bash command names: a lone call of lmc names one at its end. Words in any other
+/// command do not choose the feature whose gates judge it.
+fn named_feature(cmd: &str, root: &str) -> Option<String> {
+    let cmd = FD_DUP.replace_all(cmd.trim(), " $1");
+    let alone =
+        lmc_call(&cmd, root) && !SEGMENT.is_match(&cmd) && !cmd.contains(['`', '$', '(', '>']);
+    FEATURE
+        .captures(&cmd)
+        .filter(|_| alone)
+        .map(|m| m[1].to_string())
 }
 
 /// Why a Bash command may not run, if it may not.
@@ -139,9 +291,7 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
     let ti = &ev["tool_input"];
     if tool == "AskUserQuestion" {
         if crate::decide::prefilled(&st, ev) {
-            return Ok(deny(
-                "a question goes to the human unanswered; call AskUserQuestion without `answers`",
-            ));
+            return Ok(deny(UNANSWERED));
         }
         if let Some(id) = crate::decide::stale(&st, ev) {
             return Ok(deny(&format!(
@@ -357,7 +507,7 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
     }
     let restarted = std::mem::take(&mut st.restarted);
     st.human_turn = true;
-    if st.phase != "done" {
+    if st.phase != "done" || st.watch.is_some() {
         st.prompted = true;
     }
     if was != (st.idle, st.restarted, st.human_turn, st.prompted) {
@@ -388,7 +538,7 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
 /// Why Edit, Write or NotebookEdit may not write the file it names, if it may not, and the
 /// project-relative file when the reason is a code edit before approval.
 fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<String>)> {
-    let path = ti["file_path"].as_str().or(ti["notebook_path"].as_str())?;
+    let path = edited(ti)?;
     let found = locate(ctx, path);
     if found.is_none() {
         // Outside the project: only Worktrunk's own configuration is lmc's concern there.
@@ -396,6 +546,9 @@ fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<Str
             .map(|why| (why, None));
     }
     let (r, in_tree) = found?;
+    if let Some(why) = crate::experiment::misplaced(ctx, st, &r) {
+        return Some((why, None));
+    }
     let work = format!("{WORK}/{}/", st.slug);
     let before_approval = PRE_APPROVAL.contains(&st.phase.as_str());
     let no_code_yet = || {
@@ -430,11 +583,17 @@ fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<Str
         }
         return wt_config(&r);
     }
-    if r == GATE || r.starts_with(&format!("{GATE}/")) {
-        return Some((
-            ".checkpoint/ is gate-owned; only lmc writes there".into(),
-            None,
-        ));
+    if let Some(why) = gate_owned(&r) {
+        return Some((why, None));
+    }
+    let own = [
+        crate::keep::LEARNING,
+        crate::batch::RELEASE,
+        crate::batch::EJECTED,
+        crate::experiment::WINNER,
+    ];
+    if let Some(name) = own.iter().find(|f| r == format!("{work}{f}")) {
+        return Some((format!("{name} is lmc's record: only lmc writes it"), None));
     }
     if before_approval && !r.starts_with(&format!("{WORK}/")) {
         return Some((no_code_yet(), Some(r)));
@@ -484,6 +643,7 @@ fn irreversible_rule(
     let plain = FD_DUP.replace_all(cmd, " $1");
     let mut segments: Vec<&str> = SEGMENT
         .split(&plain)
+        .flat_map(|s| NESTED.split(s))
         .map(|s| s.trim_matches(|c: char| c.is_whitespace() || "(){}".contains(c)))
         .filter(|s| !s.is_empty() && !lmc_call(s, root))
         .collect();
@@ -544,7 +704,7 @@ fn post_edit(ctx: &Ctx, ev: &Value) -> Res<i32> {
         return Ok(0);
     }
     let ti = &ev["tool_input"];
-    let Some(path) = ti["file_path"].as_str().or(ti["notebook_path"].as_str()) else {
+    let Some(path) = edited(ti) else {
         return Ok(0);
     };
     let Some((r, in_tree)) = locate(ctx, path) else {
@@ -556,7 +716,7 @@ fn post_edit(ctx: &Ctx, ev: &Value) -> Res<i32> {
         return Ok(0);
     }
     let plan = load_plan(ctx, &st)?;
-    if !plan.tasks.iter().any(|t| t.files.contains(&r)) {
+    if !plan.lists(&r) {
         ctx.record(&st.slug, "plan-sync", "fail", &r, json!({}));
         return Ok(block(&format!(
             "{r} is not in any task's files. Revert it, or end with `BLOCKED: <id> needs {r}` so the human can replan."
@@ -774,7 +934,7 @@ fn post_run(ctx: &Ctx, ev: &Value) -> Res<i32> {
             return Ok(0);
         }
     }
-    changed.retain(|p| !plan.tasks.iter().any(|t| t.files.contains(p)));
+    changed.retain(|p| !plan.lists(p));
     if changed.is_empty() {
         return Ok(0);
     }
@@ -1274,8 +1434,9 @@ fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
         )
     };
     Ok(block(&format!(
-        "{head} If the human asked to stop, run `{CLI} pause` instead: it records the pause, and the {work} \
-         goes on when they run `{resume}`. Show its `message` in one line, then end your turn."
+        "{head} If the human asked to stop, run `{pause}` instead: it records the pause, and the {work} \
+         goes on when they run `{resume}`. Show its `message` in one line, then end your turn.",
+        pause = cli(&st, "pause")
     )))
 }
 
@@ -1283,9 +1444,16 @@ fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
 /// session id) has no agent of the process before: they died with it. The session is no longer
 /// idle, so the next message from the human writes an `interrupt` row, which says `why: restart`,
 /// and a task in progress starts again. A compaction or a `/clear` keeps the process and its
-/// agents. Prints nothing.
+/// agents. Prints one line when tasks on the impossible list are worth another run.
 fn session_start(ctx: &Ctx, ev: &Value) -> Res<i32> {
     if matches!(ev["source"].as_str(), Some("startup" | "resume")) {
+        let lines = [crate::impossible::due(ctx), crate::streams::owed(ctx)];
+        for line in lines.into_iter().flatten() {
+            println!("{line}");
+        }
+        if !ctx.has_state() {
+            return Ok(0);
+        }
         let mut st = ctx.state()?;
         if st.idle || !st.restarted {
             st.idle = false;
@@ -1302,7 +1470,7 @@ pub fn run(name: &str) -> i32 {
     // With the project named in the environment the payload cannot change where the state is,
     // so a project without a feature skips parsing it (a Write payload can be megabytes).
     let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty());
-    if (set("LMC_ROOT") || set("CLAUDE_PROJECT_DIR")) && !Ctx::discover().has_state() {
+    if (set("LMC_ROOT") || set("CLAUDE_PROJECT_DIR")) && !Ctx::discover().in_use() {
         return 0;
     }
     let ev: Value = serde_json::from_str(&input).unwrap_or(json!({}));
@@ -1312,8 +1480,58 @@ pub fn run(name: &str) -> i32 {
         }
     }
     let ctx = Ctx::discover();
-    if !ctx.has_state() {
+    if !ctx.in_use() {
         return 0;
+    }
+    let own = match role(&ev) {
+        "stretcher" => Some(crate::stretch::DIR),
+        "griller" => Some(crate::spec::DIR),
+        _ => None,
+    };
+    if let Some(dir) = own {
+        return match name {
+            "pre-tool" => confined(&ctx, &ev, dir),
+            "post-edit" | "post-mcp" if dir == crate::spec::DIR => {
+                crate::spec::graphed(&ctx, &ev);
+                0
+            }
+            _ => 0,
+        };
+    }
+    // A spec session's questions are about no feature: its own record takes the answers.
+    if name == "pre-tool" {
+        if let Some(open) = crate::spec::asking(&ctx, &ev) {
+            return if crate::decide::filled(&ev["tool_input"]) {
+                deny(UNANSWERED)
+            } else if open {
+                0
+            } else {
+                deny(
+                    "a call with a `[lmc spec-<n>]` question asks only the questions a spec session waits on: no \
+                     other answer could be recorded. Run `lmc spec <slug>` and ask exactly what it returns.",
+                )
+            };
+        }
+    }
+    if name == "post-ask" {
+        match crate::spec::record(&ctx, &ev) {
+            Ok(false) => {}
+            Ok(true) => return 0,
+            Err(b) => return closed(&b),
+        }
+    }
+    let (ctx, foreign) = bind(ctx, &ev);
+    if let Some(why) = foreign.filter(|_| name == "pre-tool") {
+        return deny(&why);
+    }
+    let ctx = crate::experiment::rebind(ctx, &ev);
+    if !ctx.has_state() && name != "session-start" {
+        // No feature, and the ladder is still lmc's: `lmc ladder set` changes it, no tool does.
+        let why = edited(&ev["tool_input"])
+            .filter(|_| name == "pre-tool")
+            .and_then(|p| locate(&ctx, p))
+            .and_then(|(r, _)| gate_owned(&r));
+        return why.map_or(0, |w| deny(&w));
     }
     if !["pre-tool", "post-ask"].contains(&name) && ctx.broken_seal().is_some() {
         return 0; // `lmc next` reports the broken seal to the human; gates record nothing on top of it
@@ -1334,10 +1552,12 @@ pub fn run(name: &str) -> i32 {
     };
     match r {
         Ok(code) => code,
-        Err(b) => {
-            // Fail closed: a gate that cannot read its state blocks (exit 2 feeds stderr back).
-            eprintln!("lmc-sdlc gate error: {}", b.reason);
-            2
-        }
+        Err(b) => closed(&b),
     }
+}
+
+/// Fail closed: a gate that cannot read its state blocks (exit 2 feeds stderr back).
+fn closed(b: &Blocked) -> i32 {
+    eprintln!("lmc-sdlc gate error: {}", b.reason);
+    2
 }

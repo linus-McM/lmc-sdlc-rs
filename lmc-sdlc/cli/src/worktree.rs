@@ -248,64 +248,12 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
-/// `lmc init`: the worktree the feature is built in. lmc makes it with `wt switch --create` from
-/// the integration branch and runs its setup hooks, or enters the one its branch already has.
-/// Nothing of lmc's is written before this returns, so a refusal leaves no feature behind.
-pub fn prepare(ctx: &Ctx, slug: &str, spec: &Path, args: &[String]) -> Res<Prepared> {
-    let sw = switch();
-    let none = |why: String| -> Res<Prepared> {
-        Ok(Prepared {
-            worktree: None,
-            report: json!({"used": false, "why": why}),
-        })
-    };
-    if sw == Switch::Off || args.iter().any(|a| a == "--no-worktree") {
-        return none("switched off (`--no-worktree` or LMC_WORKTREE=off)".into());
-    }
-    // `auto` builds in the session's checkout where no worktree can be made; `on` refuses.
-    let cannot = |why: String| -> Res<Prepared> {
-        if sw == Switch::On {
-            fail(format!("LMC_WORKTREE=on, but {why}"))
-        } else {
-            none(why)
-        }
-    };
+/// Enter the worktree of `branch`, made from `base` when the branch is new, and run its setup
+/// hooks. True when the branch was there already.
+fn enter(ctx: &Ctx, branch: String, base: String) -> Res<(Worktree, bool)> {
     let git = |a: &[&str]| ctx.git(a).map(|s| s.trim().to_string());
-    let Some(top) = git(&["rev-parse", "--show-toplevel"]) else {
-        return cannot("this folder is not a git repository".into());
-    };
-    if git(&["rev-parse", "--verify", "--quiet", "HEAD"]).is_none() {
-        return cannot("the repository has no commit yet".into());
-    }
-    if !installed() {
-        return cannot(format!("`{}` (Worktrunk) is not installed", wt()));
-    }
+    let top = git(&["rev-parse", "--show-toplevel"]).unwrap_or_default();
     let prefix = git(&["rev-parse", "--show-prefix"]).unwrap_or_default();
-    let base = base_of(ctx);
-    if linked(ctx) {
-        let w = Worktree {
-            path: top,
-            dir: ctx.root.display().to_string(),
-            branch: git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default(),
-            base,
-            here: true,
-            listed: false,
-        };
-        let (gate, said) = preview(ctx, &w);
-        let message = format!(
-            "This checkout is already a git worktree (branch {}): the feature is built here.{said}",
-            w.branch
-        );
-        return Ok(Prepared {
-            report: json!({"used": true, "here": true, "path": w.path, "branch": w.branch, "base": w.base,
-                           "gate": gate, "message": message}),
-            worktree: Some(w),
-        });
-    }
-    approved(ctx, &top)?;
-    let branch = flag(args, "--branch")
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("feat/{slug}"));
     let exists = git(&[
         "rev-parse",
         "--verify",
@@ -368,6 +316,74 @@ pub fn prepare(ctx: &Ctx, slug: &str, spec: &Path, args: &[String]) -> Res<Prepa
         base,
         listed: false,
     };
+    Ok((w, exists))
+}
+
+/// One more worktree of the feature, on `branch` from `base`: a variant of an experiment.
+pub fn extra(ctx: &Ctx, branch: &str, base: &str) -> Res<Worktree> {
+    let (mut w, _) = enter(ctx, branch.into(), base.into())?;
+    list(ctx, &mut w)?;
+    Ok(w)
+}
+
+/// `lmc init`: the worktree the feature is built in. lmc makes it with `wt switch --create` from
+/// the integration branch and runs its setup hooks, or enters the one its branch already has.
+/// Nothing of lmc's is written before this returns, so a refusal leaves no feature behind.
+pub fn prepare(ctx: &Ctx, slug: &str, spec: &Path, args: &[String]) -> Res<Prepared> {
+    let sw = switch();
+    let none = |why: String| -> Res<Prepared> {
+        Ok(Prepared {
+            worktree: None,
+            report: json!({"used": false, "why": why}),
+        })
+    };
+    if sw == Switch::Off || args.iter().any(|a| a == "--no-worktree") {
+        return none("switched off (`--no-worktree` or LMC_WORKTREE=off)".into());
+    }
+    // `auto` builds in the session's checkout where no worktree can be made; `on` refuses.
+    let cannot = |why: String| -> Res<Prepared> {
+        if sw == Switch::On {
+            fail(format!("LMC_WORKTREE=on, but {why}"))
+        } else {
+            none(why)
+        }
+    };
+    let git = |a: &[&str]| ctx.git(a).map(|s| s.trim().to_string());
+    let Some(top) = git(&["rev-parse", "--show-toplevel"]) else {
+        return cannot("this folder is not a git repository".into());
+    };
+    if git(&["rev-parse", "--verify", "--quiet", "HEAD"]).is_none() {
+        return cannot("the repository has no commit yet".into());
+    }
+    if !installed() {
+        return cannot(format!("`{}` (Worktrunk) is not installed", wt()));
+    }
+    let base = base_of(ctx);
+    if linked(ctx) {
+        let w = Worktree {
+            path: top,
+            dir: ctx.root.display().to_string(),
+            branch: git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default(),
+            base,
+            here: true,
+            listed: false,
+        };
+        let (gate, said) = preview(ctx, &w);
+        let message = format!(
+            "This checkout is already a git worktree (branch {}): the feature is built here.{said}",
+            w.branch
+        );
+        return Ok(Prepared {
+            report: json!({"used": true, "here": true, "path": w.path, "branch": w.branch, "base": w.base,
+                           "gate": gate, "message": message}),
+            worktree: Some(w),
+        });
+    }
+    approved(ctx, &top)?;
+    let branch = flag(args, "--branch")
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("feat/{slug}"));
+    let (w, exists) = enter(ctx, branch, base)?;
     let spec = ctx.rel(spec);
     let left: Vec<String> = ctx
         .dirty_in(&ctx.root)
@@ -417,10 +433,23 @@ pub fn list(ctx: &Ctx, w: &mut Worktree) -> Res<()> {
     Ok(())
 }
 
-/// The feature ended: lmc takes the folder back out of the settings, if it put it there. The
-/// worktree itself stays, because the human commits in it.
+/// The feature ended: lmc takes its folder, and the folder of every variant of its experiment,
+/// back out of the settings, if it put them there. The worktrees stay, because the human commits
+/// in them.
 pub fn release(ctx: &Ctx, st: &mut State) {
-    if let Some(w) = st.worktree.as_mut().filter(|w| w.listed) {
+    let variants = st
+        .exp
+        .iter_mut()
+        .flat_map(|e| e.trees.values_mut())
+        .map(|t| &mut t.worktree);
+    for w in st.worktree.iter_mut().chain(variants) {
+        unlist(ctx, w);
+    }
+}
+
+/// Take `w` back out of the settings, if lmc put it there.
+pub fn unlist(ctx: &Ctx, w: &mut Worktree) {
+    if w.listed {
         let _ = crate::settings::remove(&ctx.root, &[("additionalDirectories", w.path.clone())]);
         w.listed = false;
     }

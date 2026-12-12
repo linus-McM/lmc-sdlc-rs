@@ -1,5 +1,6 @@
 //! Project root, the gate-owned state file, the append-only ledger, and small shared helpers.
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -200,6 +201,9 @@ pub struct State {
     /// brief: a later sign-off question points at it instead of carrying it again.
     #[serde(default)]
     pub briefed: bool,
+    /// The `human` requirements the human passed at this sign-off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub judged: Vec<String>,
     /// The name of a signer lmc refused because that person had signed already. The next sign-off
     /// question says so.
     #[serde(default)]
@@ -294,6 +298,42 @@ pub struct State {
     /// restart of Claude Code after that row cut the reviewer off.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub review_mark: BTreeMap<String, u64>,
+    /// A revert the human reported with `lmc revert`, until its `revert` row is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revert: Option<Reverting>,
+    /// Entries for the impossible list, taken when the human withdrew the approval with tasks at
+    /// the return cap: each is kept when the new plan drops or changes its task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capped: Vec<crate::impossible::Entry>,
+    /// What the human chose with `lmc init --kind`, when it is not a plain feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// What a question of the desk is about: the spec of an `lmc init`, or a change of the ladder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memo: Option<String>,
+    /// The `integration` row the human answered `Continue` to: the build goes on past it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrated: Option<u64>,
+    /// The tasks a batch ejected, or of the variants an experiment cut: the plan goes on without
+    /// them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ejected: Vec<String>,
+    /// An experiment: its variants' worktrees, and where the funnel stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<crate::experiment::Exp>,
+    /// The feature is finished and its keep rule is not decided yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<Watch>,
+    /// The feature was killed, and the human has not said yet what it taught.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub learn: bool,
+    /// `lmc next` without a name finds another feature: the commands lmc names carry
+    /// `--feature <slug>`.
+    #[serde(skip)]
+    pub named: bool,
+    /// A create-spec session wrote the spec, and it is as written: its decisions are answered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grilled: bool,
     /// This `lmc next` is the first since the human wrote, in the turn their message began.
     #[serde(skip)]
     pub human_now: bool,
@@ -301,6 +341,31 @@ pub struct State {
     /// kind again, it keeps this id, so a repeated `lmc next` re-issues the same question.
     #[serde(skip)]
     pub reask: Option<Pending>,
+}
+
+impl State {
+    /// Finished, and lmc still asks about it: the keep rule is open, or the lesson of the kill is.
+    pub fn lingers(&self) -> bool {
+        self.phase == "done" && (self.watch.is_some() || self.learn)
+    }
+}
+
+/// A finished feature under its keep rule (spec 04, section 12).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Watch {
+    pub decide_by: String,
+    /// The human asked for the decision before `decide_by` (`lmc decide`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub early: bool,
+    /// The kill verdict: the reading that missed the threshold, or that there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    /// The removal tasks are being built.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removing: bool,
+    /// The human chose the removal by `decide_by` plus the grace days.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_time: bool,
 }
 
 /// One irreversible action of the approved plan and the rule the human or the spec set for it.
@@ -315,6 +380,15 @@ pub struct ActiveRule {
     /// lmc added the rule to `.claude/settings.json` and removes it when the feature ends.
     #[serde(default)]
     pub installed: bool,
+}
+
+/// A finished feature the human says was reverted. `confirmed` once they answered the question
+/// that asks whether to record it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Reverting {
+    pub slug: String,
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -351,6 +425,30 @@ pub struct Ctx {
     pub gate: PathBuf,
     /// Where the feature's code is: the worktree of the feature in the state, or `root`.
     pub tree: PathBuf,
+    /// The state of the feature this call is about: `state.json`, or the file of a stream.
+    file: PathBuf,
+}
+
+/// The state file of the first active feature. A feature that begins while it is active is a
+/// stream, with its state in `streams/<slug>.json`.
+const MAIN: &str = "state.json";
+const STREAMS: &str = "streams";
+/// The state of the questions that are about the repository, not about one feature.
+const DESK: &str = "desk.json";
+pub const LADDER: &str = "ladder.json";
+/// The job of the desk's ledger rows. No feature has this slug.
+pub const DESK_JOB: &str = "desk";
+
+fn load(file: &Path) -> Option<State> {
+    serde_json::from_str(&fs::read_to_string(file).ok()?).ok()
+}
+
+/// Where the code of a feature is: its worktree, or `root`.
+fn tree_of(st: Option<&State>, root: &Path) -> PathBuf {
+    st.and_then(|st| st.worktree.as_ref())
+        .map(|w| PathBuf::from(&w.dir))
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| root.to_path_buf())
 }
 
 impl Ctx {
@@ -379,14 +477,170 @@ impl Ctx {
     pub fn at(root: PathBuf) -> Ctx {
         let root = root.canonicalize().unwrap_or(root);
         let gate = root.join(GATE);
+        let file = gate.join(MAIN);
         // A feature that is built in a worktree: its code is there, lmc's own files stay here.
-        let tree = fs::read_to_string(gate.join("state.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v["worktree"]["dir"].as_str().map(PathBuf::from))
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(|| root.clone());
-        Ctx { root, gate, tree }
+        Ctx {
+            tree: tree_of(load(&file).as_ref(), &root),
+            root,
+            gate,
+            file,
+        }
+    }
+
+    /// The same project, for the feature whose state is in `file`.
+    fn bound(&self, file: PathBuf) -> Ctx {
+        let st = load(&file);
+        self.bound_to(file, st.as_ref())
+    }
+
+    /// `bound`, with the state of `file` already read.
+    fn bound_to(&self, file: PathBuf, st: Option<&State>) -> Ctx {
+        Ctx {
+            root: self.root.clone(),
+            gate: self.gate.clone(),
+            tree: tree_of(st, &self.root),
+            file,
+        }
+    }
+
+    fn main_path(&self) -> PathBuf {
+        self.gate.join(MAIN)
+    }
+
+    /// Where a feature that begins now keeps its state: `state.json` when no feature is active
+    /// there, else a file of its own.
+    pub fn slot(&self, slug: &str) -> Ctx {
+        let free = load(&self.main_path()).map_or(true, |st| st.phase == "done");
+        self.bound(if free {
+            self.main_path()
+        } else {
+            self.gate.join(STREAMS).join(format!("{slug}.json"))
+        })
+    }
+
+    /// The desk and its state: the questions about the repository, not about one feature.
+    pub fn desk(&self) -> (Ctx, State) {
+        let desk = self.bound(self.gate.join(DESK));
+        let st = load(&desk.file).unwrap_or_else(|| State {
+            slug: DESK_JOB.into(),
+            ..State::default()
+        });
+        (desk, st)
+    }
+
+    fn streams(&self) -> Vec<PathBuf> {
+        let mut all: Vec<PathBuf> = fs::read_dir(self.gate.join(STREAMS))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        all.sort();
+        all
+    }
+
+    /// lmc keeps something here: a feature, the desk's question, the ladder, a stretch brief, or
+    /// a spec session.
+    pub fn in_use(&self) -> bool {
+        [
+            MAIN,
+            DESK,
+            LADDER,
+            crate::stretch::STATE,
+            crate::spec::STATE,
+        ]
+        .iter()
+        .any(|f| self.gate.join(f).exists())
+    }
+
+    /// One feature at most, and no question of the desk: every hook event is about `state.json`.
+    pub fn single(&self) -> bool {
+        self.streams().is_empty() && !self.gate.join(DESK).exists()
+    }
+
+    /// Every feature with a state here: the one in `state.json` first, then the streams by slug.
+    pub fn features(&self) -> Vec<(Ctx, State)> {
+        let mut files = vec![self.main_path()];
+        files.extend(self.streams());
+        files
+            .into_iter()
+            .filter_map(|f| load(&f).map(|st| (self.bound_to(f, Some(&st)), st)))
+            .collect()
+    }
+
+    pub fn active(&self) -> Vec<(Ctx, State)> {
+        let mut all = self.features();
+        all.retain(|(_, st)| st.phase != "done");
+        all
+    }
+
+    /// The finished features lmc still asks about: the keep rule is open, or the kill's lesson
+    /// is. They hold no stream slot and no claim.
+    pub fn watching(&self) -> Vec<(Ctx, State)> {
+        let mut all = self.features();
+        all.retain(|(_, st)| st.lingers());
+        all
+    }
+
+    /// A finished feature that lmc still asks about leaves `state.json` to the next feature and
+    /// keeps a state file of its own.
+    pub fn park(&self) -> Res<()> {
+        match load(&self.main_path()) {
+            Some(st) if st.lingers() => self
+                .bound_to(
+                    self.gate.join(STREAMS).join(format!("{}.json", st.slug)),
+                    Some(&st),
+                )
+                .save(&st),
+            _ => Ok(()),
+        }
+    }
+
+    /// The feature a command is about: the one `slug` names, or the only active one. Several
+    /// active features and no name is a refusal that lists them.
+    pub fn resolve(&self, slug: Option<&str>) -> Res<Ctx> {
+        let mut active = self.active();
+        let slugs: Vec<String> = active.iter().map(|(_, st)| st.slug.clone()).collect();
+        match slug {
+            // An active feature first: a finished one may have had the same slug.
+            Some(s) => match active
+                .into_iter()
+                .chain(self.features())
+                .find(|(_, st)| st.slug == s)
+            {
+                Some((c, _)) => Ok(c),
+                None => fail_with(
+                    format!("no feature `{s}` here; active: {}", slugs.join(", ")),
+                    json!({"features": slugs}),
+                ),
+            },
+            None if active.len() > 1 => fail_with(
+                format!(
+                    "{} features are active: {}. Name one at the end of the command: `--feature <slug>`",
+                    active.len(),
+                    slugs.join(", ")
+                ),
+                json!({"features": slugs}),
+            ),
+            None => Ok(active
+                .pop()
+                .map_or_else(|| self.bound(self.main_path()), |f| f.0)),
+        }
+    }
+
+    /// Remove the state file of a stream, as lmc's own write. The feature in `state.json` keeps
+    /// its file: the next one takes it over.
+    pub fn forget(&self) {
+        if self.file == self.main_path() {
+            return;
+        }
+        let _lock = self.lock();
+        let intact = self.hold_seal();
+        let _ = fs::remove_file(&self.file);
+        if intact {
+            self.reseal();
+        }
     }
 
     /// The same project with its code in `tree`: `lmc init` begins a feature whose worktree
@@ -396,11 +650,12 @@ impl Ctx {
             root: self.root.clone(),
             gate: self.gate.clone(),
             tree,
+            file: self.file.clone(),
         }
     }
 
     fn state_path(&self) -> PathBuf {
-        self.gate.join("state.json")
+        self.file.clone()
     }
 
     pub fn ledger_path(&self) -> PathBuf {
@@ -419,29 +674,63 @@ impl Ctx {
             "read .checkpoint/state.json",
             fs::read_to_string(self.state_path()),
         )?;
-        io(
+        let mut st: State = io(
             ".checkpoint/state.json is not valid",
             serde_json::from_str(&text),
-        )
+        )?;
+        // One feature at most is the one in `state.json`: no command needs its name.
+        st.named = !self.single() && self.resolve(None).map_or(true, |c| c.file != self.file);
+        Ok(st)
     }
 
     pub fn save(&self, st: &State) -> Res<()> {
-        io("create .checkpoint", fs::create_dir_all(&self.gate))?;
+        let body = serde_json::to_string_pretty(st).expect("state serialises") + "\n";
+        self.write_own(&self.file, &body)
+    }
+
+    /// Write the gate-owned `file` as lmc's own write: under the lock, with the seal kept.
+    pub fn write_own(&self, file: &Path, body: &str) -> Res<()> {
+        io(
+            "create .checkpoint",
+            fs::create_dir_all(file.parent().unwrap_or(&self.gate)),
+        )?;
         let _lock = self.lock();
         let intact = self.hold_seal();
-        let tmp = self.gate.join("state.json.tmp");
-        let body = serde_json::to_string_pretty(st).expect("state serialises") + "\n";
+        let tmp = PathBuf::from(format!("{}.tmp", file.display()));
         io("write state", fs::write(&tmp, body))?;
-        io("replace state", fs::rename(&tmp, self.state_path()))?;
+        io("replace state", fs::rename(&tmp, file))?;
         if intact {
             self.reseal();
         }
         Ok(())
     }
 
+    /// A state file of lmc's own in `.checkpoint/`, and its default when it is not there yet. A
+    /// file lmc cannot read is an error: saving over it would drop what it holds.
+    pub fn load_own<T: DeserializeOwned + Default>(&self, name: &str) -> Res<T> {
+        match fs::read_to_string(self.gate.join(name)) {
+            Ok(text) => serde_json::from_str(&text).or_else(|e| {
+                fail(format!(
+                    ".checkpoint/{name} is not what lmc wrote ({e}): repair it, or delete it to drop what it holds"
+                ))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+            Err(e) => io(&format!("read .checkpoint/{name}"), Err(e)),
+        }
+    }
+
+    pub fn save_own<T: Serialize>(&self, name: &str, value: &T) -> Res<()> {
+        let body = serde_json::to_string_pretty(value).expect("lmc's own state serialises") + "\n";
+        self.write_own(&self.gate.join(name), &body)
+    }
+
     /// Where a running `lmc verify` says that it runs: `{pid, started, done, total}`.
     fn verify_path(&self) -> PathBuf {
-        self.gate.join("verify.run")
+        if self.file == self.main_path() {
+            self.gate.join("verify.run")
+        } else {
+            self.file.with_extension("run")
+        }
     }
 
     /// The `lmc verify` that runs now, if one does. Claude Code moves a command that outlives its
@@ -507,12 +796,26 @@ impl Ctx {
 
     /// Append one row `{ts, job, gate, result, detail, seq, ...extra}` and return its seq.
     pub fn record(&self, job: &str, gate: &str, result: &str, detail: &str, extra: Value) -> u64 {
+        self.record_with(job, gate, result, detail, |_| extra)
+    }
+
+    /// `record`, with the extra keys made from the rows that are there. The rows are read under
+    /// the lock of the append, so no other row comes between.
+    pub fn record_with(
+        &self,
+        job: &str,
+        gate: &str,
+        result: &str,
+        detail: &str,
+        extra: impl FnOnce(&[Value]) -> Value,
+    ) -> u64 {
         let _ = fs::create_dir_all(&self.gate);
         let _lock = self.lock();
         let intact = self.hold_seal();
-        let seq = self.ledger().len() as u64;
+        let led = self.ledger();
+        let seq = led.len() as u64;
         let mut row = json!({"ts": now(), "job": job, "gate": gate, "result": result, "detail": detail, "seq": seq});
-        if let (Value::Object(r), Value::Object(e)) = (&mut row, extra) {
+        if let (Value::Object(r), Value::Object(e)) = (&mut row, extra(&led)) {
             for (k, v) in e {
                 if !v.is_null() {
                     r.insert(k, v);
@@ -545,10 +848,25 @@ impl Ctx {
 
     fn digest(&self) -> String {
         let mut h = Sha256::new();
-        h.update(fs::read(self.state_path()).unwrap_or_default());
+        h.update(fs::read(self.main_path()).unwrap_or_default());
         h.update([0u8]);
         h.update(fs::read(self.ledger_path()).unwrap_or_default());
+        for p in self.sealed() {
+            h.update([0u8]);
+            h.update(self.rel(&p).as_bytes());
+            h.update([0u8]);
+            h.update(fs::read(&p).unwrap_or_default());
+        }
         hex(&h.finalize())
+    }
+
+    /// The files the seal covers besides `state.json` and the ledger, where they exist: the
+    /// streams, the desk and the ladder.
+    fn sealed(&self) -> Vec<PathBuf> {
+        let mut all = self.streams();
+        all.extend([DESK, LADDER].map(|f| self.gate.join(f)));
+        all.retain(|p| p.exists());
+        all
     }
 
     /// Record the current state and ledger as lmc's own writes. The seal holds the digest of
@@ -561,7 +879,7 @@ impl Ctx {
         }
         let mut seal = vec![
             self.digest(),
-            sha_file(&self.state_path()).unwrap_or_default(),
+            sha_file(&self.main_path()).unwrap_or_default(),
         ];
         let ledger = fs::read_to_string(self.ledger_path()).unwrap_or_default();
         seal.extend(ledger.lines().map(sha_str));
@@ -594,7 +912,7 @@ impl Ctx {
     }
 
     fn seal_problem(&self) -> Option<String> {
-        if !self.has_state() {
+        if !self.main_path().exists() && self.sealed().is_empty() {
             return None;
         }
         let seal = match fs::read_to_string(self.seal_path()) {
@@ -623,7 +941,7 @@ impl Ctx {
     /// rows added at the end or rows removed.
     fn seal_diff(&self, state: &str, rows: Vec<&str>) -> String {
         let mut what = vec![];
-        if sha_file(&self.state_path()).as_deref() != Some(state) {
+        if sha_file(&self.main_path()).as_deref() != Some(state) {
             what.push("state.json was edited".to_string());
         }
         let ledger = fs::read_to_string(self.ledger_path()).unwrap_or_default();
@@ -909,6 +1227,23 @@ pub fn iso(secs: i64) -> String {
     )
 }
 
+/// The seconds since the Unix epoch of a timestamp `now` wrote, or of a date `YYYY-MM-DD`.
+pub fn secs(ts: &str) -> Option<i64> {
+    let n = |at: usize, len: usize| ts.get(at..at + len)?.parse::<i64>().ok();
+    let (y, m, d) = (n(0, 4)?, n(5, 2)?, n(8, 2)?);
+    let clock = if ts.len() > 10 {
+        n(11, 2)? * 3600 + n(14, 2)? * 60 + n(17, 2)?
+    } else {
+        0
+    };
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some((era * 146_097 + doe - 719_468) * 86_400 + clock)
+}
+
 /// Kill every process of the group `pgid`: the shell and whatever it started.
 #[cfg(unix)]
 fn kill_group(pgid: u32) {
@@ -925,6 +1260,18 @@ fn kill_group(pgid: u32) {
 
 #[cfg(not(unix))]
 fn kill_group(_pgid: u32) {}
+
+/// The number `command` prints, or why there is none.
+pub fn read_number(dir: &Path, command: &str) -> Result<f64, String> {
+    let (code, out) = run_shell(dir, command, 600);
+    let value = out.trim().parse().ok().filter(|_| code == 0);
+    value.ok_or_else(|| {
+        format!(
+            "`{command}` printed no number (exit {code}): {}",
+            tail(&out, 3)
+        )
+    })
+}
 
 /// Run a shell command in the project root with a timeout; returns (exit code, combined output).
 ///
@@ -1013,4 +1360,18 @@ pub fn run_shell(root: &Path, command: &str, timeout_s: u64) -> (i32, String) {
         text.push_str(&format!("\ntimed out after {timeout_s}s"));
     }
     (code, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secs_reads_what_iso_writes() {
+        for at in [0, 951_782_400, 1_709_251_199, 1_797_033_600, 4_102_444_799] {
+            assert_eq!(secs(&iso(at)), Some(at), "{}", iso(at));
+        }
+        assert_eq!(secs("2026-03-02"), secs("2026-03-02T00:00:00Z"));
+        assert_eq!(secs("soon"), None);
+    }
 }

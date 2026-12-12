@@ -1,0 +1,461 @@
+//! The impossible list: the tasks no run finished.
+//!
+//! A task that reached the return cap and then left the plan unfinished is an entry under
+//! `lmc/impossible/`, with what a later run needs to try it again: the task as its worker read it,
+//! the spec, the check and what the reviews returned. `lmc/IMPOSSIBLE.md` lists the entries. A
+//! feature whose slug is an entry's id is a new run of that entry.
+
+use crate::ctx::*;
+use crate::flow::{self, CLI};
+use crate::plan::{Plan, DEFAULT_EFFORT, DEFAULT_MODEL};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::PathBuf;
+
+/// The folder of the entries under `lmc/`: no feature has this slug.
+pub const DIR: &str = "impossible";
+const LIST: &str = "IMPOSSIBLE.md";
+/// What the human may name as the cause, and what each means.
+const CAUSES: [(&str, &str); 3] = [
+    ("Vague goal", "The task did not say what done means"),
+    (
+        "Missing check",
+        "No check told a good result from a bad one",
+    ),
+    (
+        "Model limit",
+        "The goal and the check were clear; the model could not do it",
+    ),
+];
+
+/// One feature that tried the task.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Run {
+    date: String,
+    model: String,
+    lmc: String,
+    /// `stuck` or `solved`.
+    result: String,
+    /// For a solved run, what differed from the run before: `input`, `check`, both or `neither`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changed: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Entry {
+    id: String,
+    /// `open` or `solved`.
+    state: String,
+    #[serde(default)]
+    cause: Option<String>,
+    feature: String,
+    /// The task as its worker read it: the output of `lmc task show`.
+    task: Value,
+    requirements: Vec<String>,
+    spec: String,
+    spec_sha: String,
+    #[serde(default)]
+    commit: Option<String>,
+    model: String,
+    effort: String,
+    lmc: String,
+    /// The check's command and its last run: exit code and the end of its output.
+    check: Value,
+    /// What the reviews that returned the task found.
+    findings: Vec<Value>,
+    returns: usize,
+    /// What the human typed as better input for the next run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input: Option<String>,
+    runs: Vec<Run>,
+}
+
+impl Entry {
+    pub fn task_id(&self) -> &str {
+        self.task["task"]["id"].as_str().unwrap_or_default()
+    }
+
+    fn title(&self) -> &str {
+        self.task["task"]["title"].as_str().unwrap_or_default()
+    }
+
+    fn command(&self) -> &str {
+        self.check["command"].as_str().unwrap_or_default()
+    }
+}
+
+fn run(model: String, result: &str, changed: Option<String>) -> Run {
+    Run {
+        date: now()[..10].to_string(),
+        model,
+        lmc: crate::VERSION.into(),
+        result: result.into(),
+        changed,
+    }
+}
+
+fn dir(ctx: &Ctx) -> PathBuf {
+    ctx.root.join(WORK).join(DIR)
+}
+
+fn entries(ctx: &Ctx) -> Vec<Entry> {
+    let mut all: Vec<Entry> = fs::read_dir(dir(ctx))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|f| f.path().extension().is_some_and(|x| x == "json"))
+        // An entry is the file lmc wrote under its id. A file that names another id is not an
+        // entry, so no path comes from an id that a file made up.
+        .filter_map(|f| {
+            let e: Entry = serde_json::from_str(&fs::read_to_string(f.path()).ok()?).ok()?;
+            (f.path().file_stem()? == e.id.as_str()).then_some(e)
+        })
+        .collect();
+    all.sort_by(|a, b| a.id.cmp(&b.id));
+    all
+}
+
+fn find(ctx: &Ctx, id: &str) -> Res<Entry> {
+    match entries(ctx).into_iter().find(|e| e.id == id) {
+        Some(e) => Ok(e),
+        None => fail(format!(
+            "the impossible list has no entry {id}; see `{CLI} impossible`"
+        )),
+    }
+}
+
+/// Write the entry, then the list of every entry, and the `impossible` row that says why.
+fn save(ctx: &Ctx, st: &State, e: &Entry, result: &str, detail: &str) {
+    let _ = fs::create_dir_all(dir(ctx));
+    let body = serde_json::to_string_pretty(e).unwrap_or_default();
+    let _ = fs::write(dir(ctx).join(format!("{}.json", e.id)), body);
+    let _ = fs::write(ctx.root.join(WORK).join(LIST), render(&entries(ctx)));
+    ctx.record(
+        &st.slug,
+        "impossible",
+        result,
+        detail,
+        json!({"entry": e.id, "state": e.state, "cause": e.cause, "runs": e.runs.len()}),
+    );
+}
+
+fn run_line(r: &Run) -> String {
+    let changed = r
+        .changed
+        .as_ref()
+        .map_or(String::new(), |c| format!(" (changed: {c})"));
+    format!(
+        "{} {} lmc {}: {}{changed}",
+        r.date, r.model, r.lmc, r.result
+    )
+}
+
+fn render(all: &[Entry]) -> String {
+    let mut s = format!(
+        "# Impossible list\n\nGenerated by lmc from {WORK}/{DIR}/ — do not edit. Try an entry again with \
+         `{CLI} impossible rerun <id>`.\n"
+    );
+    for e in all {
+        s += &format!(
+            "\n## {} — {}\n\n- Task: {} {} of {}\n- Cause: {}\n- Returned {}. Check: `{}`\n- Runs:\n",
+            e.id,
+            e.state,
+            e.task_id(),
+            e.title(),
+            e.feature,
+            e.cause.as_deref().unwrap_or("not asked yet"),
+            flow::n(e.returns, "time"),
+            e.command(),
+        );
+        for r in &e.runs {
+            s += &format!("  - {}\n", run_line(r));
+        }
+    }
+    s
+}
+
+fn model_of(plan: &Plan) -> String {
+    plan.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into())
+}
+
+/// The id of the entry of `task` in the feature `slug`.
+fn entry_id(slug: &str, task: &str) -> String {
+    let room = 47usize.saturating_sub(task.len());
+    slugify(&format!("{}-{task}", slugify(slug, room)), 48)
+}
+
+/// An entry for each task of the approved plan that sits at the return cap now.
+pub fn stuck(ctx: &Ctx, st: &State, plan: &Plan) -> Vec<Entry> {
+    let led = ctx.ledger_of(&st.slug);
+    let approved = st.approved.as_ref();
+    let spec = approved
+        .and_then(|a| a.spec_text.clone())
+        .unwrap_or_default();
+    st.tasks
+        .iter()
+        .filter(|(_, s)| {
+            s.status == "escalated" || (s.status == "parked" && s.returns >= RETURNS_CAP)
+        })
+        .filter_map(|(id, s)| Some((id, s, plan.task(id)?)))
+        .map(|(id, s, t)| Entry {
+            id: entry_id(&st.slug, id),
+            state: "open".into(),
+            cause: None,
+            feature: st.slug.clone(),
+            task: flow::task_json(ctx, st, plan, id),
+            requirements: plan
+                .requirements
+                .iter()
+                .filter(|r| t.req.contains(&r.id))
+                .map(|r| r.text.clone())
+                .collect(),
+            spec_sha: sha_str(&spec),
+            spec: spec.clone(),
+            commit: approved.and_then(|a| a.head.clone()),
+            model: model_of(plan),
+            effort: plan.effort.clone().unwrap_or_else(|| DEFAULT_EFFORT.into()),
+            lmc: crate::VERSION.into(),
+            check: json!({"command": t.check,
+                          "last": last(&led, "task-check", id, None).map(flow::row_brief)}),
+            findings: flow::earlier_findings(&led, id),
+            returns: flow::returns_total(&led, id).max(s.returns as usize),
+            input: None,
+            runs: vec![run(model_of(plan), "stuck", None)],
+        })
+        .collect()
+}
+
+/// The stuck tasks left the plan unfinished: each is an entry now. In a feature that tried an
+/// entry again, the task is one more run of that entry.
+pub fn keep(ctx: &Ctx, st: &State, stuck: Vec<Entry>) {
+    let mut all = entries(ctx);
+    // A feature that tried an entry again adds one run to it, however many of its tasks are stuck.
+    let rerun = all.iter().any(|e| e.id == st.slug);
+    for new in stuck.into_iter().take(if rerun { 1 } else { usize::MAX }) {
+        let e = match all.iter_mut().find(|e| e.id == st.slug || e.id == new.id) {
+            Some(e) => {
+                e.state = "open".into();
+                e.runs.extend(new.runs);
+                e.clone()
+            }
+            None => new,
+        };
+        let detail = format!(
+            "{} reached the return cap and left the plan unfinished",
+            e.task_id()
+        );
+        save(ctx, st, &e, "fail", &detail);
+    }
+}
+
+/// The feature is done. When it tried an entry again, the entry is solved.
+pub fn solved(ctx: &Ctx, st: &State, plan: &Plan) {
+    let Some(mut e) = entries(ctx)
+        .into_iter()
+        .find(|e| e.id == st.slug && e.state == "open")
+    else {
+        return;
+    };
+    let same_check = plan.tasks.iter().any(|t| t.check == e.command());
+    let changed: Vec<&str> = [(e.input.is_some(), "input"), (!same_check, "check")]
+        .iter()
+        .filter_map(|(is, what)| is.then_some(*what))
+        .collect();
+    let changed = match changed.is_empty() {
+        true => "neither".to_string(),
+        false => changed.join(" and "),
+    };
+    e.state = "solved".into();
+    e.runs
+        .push(run(model_of(plan), "solved", Some(changed.clone())));
+    save(ctx, st, &e, "pass", &format!("solved; changed: {changed}"));
+}
+
+/// The question about the first entry that has no cause yet.
+pub fn cause_ask(ctx: &Ctx, st: &mut State) -> Option<Value> {
+    let e = entries(ctx).into_iter().find(|e| e.cause.is_none())?;
+    st.memo = Some(e.id.clone());
+    Some(crate::decide::ask(
+        ctx,
+        st,
+        "cause",
+        "Cause",
+        String::new(),
+        &format!(
+            "{} of {} ({}) was returned {} and left the plan unfinished. What stopped it?",
+            e.task_id(),
+            e.feature,
+            e.title(),
+            flow::n(e.returns, "time")
+        ),
+        &CAUSES,
+    ))
+}
+
+/// The human named the cause of the entry that `cause_ask` asked about.
+pub fn caused(ctx: &Ctx, st: &mut State, cause: &str) {
+    let asked = st.memo.take();
+    if let Some(mut e) = entries(ctx)
+        .into_iter()
+        .find(|e| Some(&e.id) == asked.as_ref())
+    {
+        e.cause = Some(cause.into());
+        save(ctx, st, &e, "pass", &format!("cause: {cause}"));
+    }
+}
+
+/// The human confirmed the export: the list goes to the project root, where git tracks it.
+pub fn export(ctx: &Ctx, st: &State) {
+    let copied = fs::copy(ctx.root.join(WORK).join(LIST), ctx.root.join(LIST)).is_ok();
+    ctx.record(
+        &st.slug,
+        "impossible",
+        if copied { "pass" } else { "fail" },
+        &format!("export to {LIST}"),
+        json!({}),
+    );
+}
+
+/// The list's path, when there is a list.
+pub fn list(ctx: &Ctx) -> Option<String> {
+    let p = ctx.root.join(WORK).join(LIST);
+    p.exists().then(|| ctx.rel(&p))
+}
+
+/// True when a run is worth another try: it used another model than today's default, or an
+/// older lmc.
+fn outdated(model: &str, lmc: &str) -> bool {
+    let parts = |v: &str| -> Vec<u32> { v.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
+    model != DEFAULT_MODEL || parts(lmc) < parts(crate::VERSION)
+}
+
+/// One line for the start of a session, when open entries last ran on what is now outdated.
+pub fn due(ctx: &Ctx) -> Option<String> {
+    let active = ctx
+        .state()
+        .ok()
+        .filter(|s| s.phase != "done")
+        .map(|s| s.slug);
+    let due = entries(ctx)
+        .iter()
+        .filter(|e| e.state == "open" && Some(&e.id) != active.as_ref())
+        .filter(|e| e.runs.last().is_some_and(|r| outdated(&r.model, &r.lmc)))
+        .count();
+    (due > 0).then(|| {
+        format!(
+            "lmc: {} on the impossible list last ran on another model or an older lmc. List them: \
+             `{CLI} impossible`.",
+            flow::n(due, "open task")
+        )
+    })
+}
+
+/// The spec of a new run: the requirements, the check, and what the human typed as better input.
+fn rerun_spec(e: &Entry) -> String {
+    let mut s = format!("# {}\n\n", e.title());
+    for r in &e.requirements {
+        s += &format!("- {r}\n");
+    }
+    s += &format!("\nCheck: `{}`\n", e.command());
+    if let Some(input) = &e.input {
+        s += &format!("\n{input}\n");
+    }
+    s + &format!(
+        "\nNo run finished this task before: {WORK}/{DIR}/{}.json holds the spec it came from, the check's \
+         output and what the reviews found.\n",
+        e.id
+    )
+}
+
+pub fn cmd_impossible(ctx: &Ctx, args: &[String]) -> Res<Value> {
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--json")
+        .collect();
+    match args.as_slice() {
+        [] => {
+            let all = entries(ctx);
+            let lines: Vec<String> = all
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{}  {}  {}  {}",
+                        e.id,
+                        e.state,
+                        e.cause.as_deref().unwrap_or("cause not asked"),
+                        e.runs.last().map(run_line).unwrap_or_default()
+                    )
+                })
+                .collect();
+            let message = match lines.is_empty() {
+                true => "The impossible list is empty.".to_string(),
+                false => lines.join("\n"),
+            };
+            Ok(json!({"ok": true, "message": message, "entries": all}))
+        }
+        ["show", id] => Ok(json!({"ok": true, "entry": find(ctx, id)?})),
+        ["export"] => {
+            if list(ctx).is_none() {
+                return fail("the impossible list is empty");
+            }
+            if let Some((_, active)) = ctx.active().first() {
+                return fail(format!(
+                    "{} is active: export the impossible list when no feature runs",
+                    active.title
+                ));
+            }
+            // The list belongs to no feature: the desk asks.
+            let (desk, mut st) = ctx.desk();
+            if st.pending.as_ref().is_some_and(|p| p.kind != "export") {
+                return fail("a decision is open: answer it first");
+            }
+            let a = flow::confirm_ask(&desk, &mut st, "export");
+            desk.save(&st)?;
+            Ok(json!({"ok": true, "actions": [a]}))
+        }
+        ["rerun", id, words @ ..] => {
+            let mut e = find(ctx, id)?;
+            if e.state != "open" {
+                return fail(format!("{id} is solved"));
+            }
+            e.input = Some(words.join(" ")).filter(|w| !w.is_empty());
+            let spec = dir(ctx).join(format!("{id}.md"));
+            io("write spec", fs::write(&spec, rerun_spec(&e)))?;
+            let init = [spec.display().to_string(), "--slug".into(), id.to_string()];
+            let v = flow::cmd_init(ctx, &init)?;
+            // `init` may ask first and start nothing: the run is recorded when the feature starts.
+            if let Some(slug) = v["slug"].as_str() {
+                let st = ctx.resolve(Some(slug))?.state()?;
+                save(ctx, &st, &e, "pass", "run again");
+            }
+            Ok(v)
+        }
+        _ => fail("usage: lmc impossible [show <id> | rerun <id> [better input] | export]"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_on_another_model_or_an_older_lmc_is_outdated() {
+        assert!(!outdated(DEFAULT_MODEL, crate::VERSION));
+        assert!(outdated("claude-opus-4", crate::VERSION));
+        assert!(outdated(DEFAULT_MODEL, "0.0.9"));
+        assert!(!outdated(DEFAULT_MODEL, "99.0.0"));
+    }
+
+    #[test]
+    fn an_entry_id_names_the_task_under_a_slug_of_any_length() {
+        assert_eq!(entry_id("add-greeting", "T1"), "add-greeting-t1");
+        let long = "a".repeat(48);
+        assert_eq!(entry_id(&long, "T1"), format!("{}-t1", "a".repeat(45)));
+        assert_eq!(
+            entry_id(&format!("{}-tail", "a".repeat(42)), "T12"),
+            format!("{}-t12", "a".repeat(42))
+        );
+    }
+}
