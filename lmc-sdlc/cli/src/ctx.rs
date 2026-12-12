@@ -1,5 +1,6 @@
 //! Project root, the gate-owned state file, the append-only ledger, and small shared helpers.
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -686,6 +687,25 @@ impl Ctx {
             self.reseal();
         }
         Ok(())
+    }
+
+    /// A state file of lmc's own in `.checkpoint/`, and its default when it is not there yet. A
+    /// file lmc cannot read is an error: saving over it would drop what it holds.
+    pub fn load_own<T: DeserializeOwned + Default>(&self, name: &str) -> Res<T> {
+        match fs::read_to_string(self.gate.join(name)) {
+            Ok(text) => serde_json::from_str(&text).or_else(|e| {
+                fail(format!(
+                    ".checkpoint/{name} is not what lmc wrote ({e}): repair it, or delete it to drop what it holds"
+                ))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+            Err(e) => io(&format!("read .checkpoint/{name}"), Err(e)),
+        }
+    }
+
+    pub fn save_own<T: Serialize>(&self, name: &str, value: &T) -> Res<()> {
+        let body = serde_json::to_string_pretty(value).expect("lmc's own state serialises") + "\n";
+        self.write_own(&self.gate.join(name), &body)
     }
 
     /// Where a running `lmc verify` says that it runs: `{pid, started, done, total}`.

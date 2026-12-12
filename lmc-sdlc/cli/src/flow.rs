@@ -735,7 +735,7 @@ fn replan_note(ctx: &Ctx, st: &State, plan: &Plan) -> String {
 pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
     let Some(spec_arg) = args.first().filter(|a| !a.starts_with("--")) else {
         return fail(
-            "usage: lmc init <spec-path> [--slug <slug>] [--branch <name>] [--no-worktree]",
+            "usage: lmc init <spec-path> [--kind <feature|batch|experiment>] [--slug <slug>] [--branch <name>] [--no-worktree]",
         );
     };
     let spec = {
@@ -873,9 +873,17 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
             stem
         }
     });
-    // `lmc/knowledge/` is the knowledge bundle, `lmc/impossible/` the impossible list and `desk`
-    // the job of the desk's rows: none is a feature.
-    let taken = [crate::knowledge::BUNDLE, crate::impossible::DIR, DESK_JOB];
+    // `lmc/knowledge/` is the knowledge bundle, `lmc/impossible/` the impossible list, `lmc/specs/`
+    // and `lmc/stretch/` the spec sessions and the stretch briefs, and `desk` the job of the desk's
+    // rows: none is a feature.
+    let own = |dir: &'static str| dir.strip_prefix("lmc/").unwrap_or(dir);
+    let taken = [
+        crate::knowledge::BUNDLE,
+        crate::impossible::DIR,
+        own(crate::spec::DIR),
+        own(crate::stretch::DIR),
+        DESK_JOB,
+    ];
     let slug = if taken.contains(&slug.as_str()) {
         format!("{slug}-feature")
     } else {
@@ -890,6 +898,7 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
             "the feature `{slug}` is active or watched: name this one with `--slug <slug>`"
         ));
     }
+    let grilled = crate::spec::settled(ctx, &spec);
     // The feature's worktree comes first: a refusal leaves nothing of the feature behind.
     let prepared = crate::worktree::prepare(ctx, &slug, &spec, args)?;
     let split = prepared.worktree.as_ref().is_some_and(|w| !w.here);
@@ -932,7 +941,7 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
         worktree: prepared.worktree.clone(),
         kind: Some(kind.to_string()).filter(|k| k != "feature"),
         named: !active.is_empty(),
-        grilled: crate::spec::settled(ctx, &text),
+        grilled,
         ..State::default()
     };
     // What was uncommitted before this feature began is not its work: the final report names

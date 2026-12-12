@@ -49,16 +49,12 @@ struct Brief {
 
 type Briefs = BTreeMap<String, Brief>;
 
-fn load(ctx: &Ctx) -> Briefs {
-    fs::read_to_string(ctx.gate.join(STATE))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+fn load(ctx: &Ctx) -> Res<Briefs> {
+    ctx.load_own(STATE)
 }
 
 fn save(ctx: &Ctx, all: &Briefs) -> Res<()> {
-    let body = serde_json::to_string_pretty(all).expect("briefs serialise") + "\n";
-    ctx.write_own(&ctx.gate.join(STATE), &body)
+    ctx.save_own(STATE, all)
 }
 
 fn stretcher(brief: &str, prompt: String) -> Value {
@@ -87,7 +83,7 @@ fn begin(ctx: &Ctx, input: &str) -> Res<Value> {
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
     let brief = format!("{DIR}/{}-{}.md", &now()[..10], slugify(&name, 40));
     io("create lmc/stretch", fs::create_dir_all(ctx.root.join(DIR)))?;
-    let mut all = load(ctx);
+    let mut all = load(ctx)?;
     all.insert(brief.clone(), Brief { items, sent: 0 });
     save(ctx, &all)?;
     let prompt = format!(
@@ -216,7 +212,7 @@ fn judge(text: &str, items: &[String]) -> (Vec<String>, Vec<String>) {
 }
 
 fn check(ctx: &Ctx, brief: &str) -> Res<Value> {
-    let mut all = load(ctx);
+    let mut all = load(ctx)?;
     let Some(b) = all.get_mut(brief) else {
         return fail(format!(
             "lmc knows no stretch brief `{brief}`: `lmc stretch <file>` begins one"

@@ -6,7 +6,7 @@ allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/scripts/lmc *), Bash(.checkpoint/lmc *
 Arguments: $ARGUMENTS
 
 - `status`: run `.checkpoint/lmc status` and show its `message`. Stop.
-- A spec path: run `"${CLAUDE_PLUGIN_ROOT}/scripts/lmc" init <spec-path>`, then the loop. Add `--no-worktree` or `--branch <name>` only when the human asked for it. When the verdict has `worktree.message`, show it verbatim before the loop. When it has `actions`, do them, then do what its `after` says.
+- A spec path: run `"${CLAUDE_PLUGIN_ROOT}/scripts/lmc" init <spec-path>`, then the loop. Add `--no-worktree`, `--branch <name>` or `--kind <batch|experiment>` only when the human asked for it. When the verdict has `worktree.message`, show it verbatim before the loop. When it has `actions`, do them, then do what its `after` says.
 - The slug of an active feature: the loop for that feature.
 - Nothing: the loop (it resumes the plan in progress).
 

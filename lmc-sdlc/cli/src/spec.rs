@@ -6,7 +6,7 @@
 //! answer from the PostToolUse hook, and sends the griller back to reshape the tree. When no
 //! decision is open and the human confirms, lmc writes the specification from its own record.
 
-use crate::ctx::{fail, fail_with, io, sha_str, slugify, Ctx, Res};
+use crate::ctx::{fail, fail_with, io, slugify, Ctx, Res};
 use crate::decide::{answers_of, tagged, TAG};
 use crate::flow::{n, ASK_MAX};
 use crate::plan::{HEADER_MAX, LABEL_MAX};
@@ -22,10 +22,8 @@ pub const DIR: &str = "lmc/specs";
 pub const STATE: &str = "specs.json";
 /// How often in a row the griller goes back to a tree.
 const SENDS: u32 = 3;
-/// The most lines of an option's sketch.
-const SKETCH: usize = 12;
 const RECOMMENDED: &str = " (Recommended)";
-/// The longest label of an option: the recommended one is shown with `RECOMMENDED` after it.
+/// The longest label of an option: the first one is shown with `RECOMMENDED` after it.
 const LABEL: usize = LABEL_MAX - RECOMMENDED.len();
 /// The answers that end a session: the first also starts the plan.
 const WRITE: [&str; 2] = ["Write spec, then plan", "Write spec only"];
@@ -35,41 +33,35 @@ pub const PLANNER: &str = "\nA create-spec session wrote this spec: each decisio
     silent, decide, and list the choice in `assumptions`. A question is for a contradiction in the spec, or for \
     what only the human can supply.\n";
 const FORMAT: &str = "\ntree.json is one JSON object:\n\
-    {\"turn\", \"title\", \"goal\", \"impact_by\": \"gortex\" | \"search\", \"facts\": [{\"fact\", \"source\": \"<path>:<line>\"}], \
-    \"terms\": [{\"term\", \"definition\", \"avoid\": []}], \"decisions\": [{\"id\": \"D1\", \"header\", \"question\", \
-    \"after\": [], \"adr\": false, \"options\": [{\"label\", \"recommended\": true, \"effect\", \"changes\": [], \"risk\", \
-    \"sketch\"}]}], \"requirements\": [{\"id\": \"R1\", \"text\", \"from\": [\"D1\"]}]}\n\
-    - A fact is what the code, the docs or the project's glossary (GLOSSARY.md) already answer: look it up and \
-    cite it; never leave one to the human. A decision is what only the human can choose. Where the idea, or an \
-    answer the human gave in their own words, contradicts the code, the contradiction is a fact and the way out \
-    is a decision.\n\
-    - Map the whole tree: every decision, and in `after` the decisions it hangs off. lmc asks the human only the \
+    {\"turn\", \"title\", \"goal\", \"facts\": [{\"fact\", \"source\": \"<path>:<line>\"}], \
+    \"terms\": [{\"term\", \"definition\", \"avoid\": []}], \"decisions\": [{\"id\", \"header\", \"question\", \
+    \"after\": [], \"adr\": false, \"options\": [{\"label\", \"effect\", \"changes\": [], \"risk\", \"sketch\"}]}], \
+    \"requirements\": []}\n\
+    - A fact is what the code, the docs or the glossary (GLOSSARY.md) already answer: look it up and cite it. A \
+    decision is what only the human can choose. Where the idea or an answer contradicts the code, the \
+    contradiction is a fact and the way out is a decision.\n\
+    - Map the whole tree: every decision, and in `after` the ids of the decisions it hangs off. lmc asks only the \
     decisions whose `after` are all answered. Try each decision against a concrete case at its edge: a case the \
-    tree does not settle is a decision.\n\
+    tree does not settle is a decision. Keep every decision the human answered, under its id.\n\
     - Before you write an option, read its impact with the `gortex-impact` skill on each symbol it would change: \
-    callers, dependents, contracts, tests. When no Gortex graph covers the repository, read it by search and set \
-    `impact_by` to `search`. What the impact shows and the human must choose how to handle (a caller that breaks, \
-    a contract that changes, a dependent no test covers) is a decision of its own.\n\
+    callers, dependents, contracts, tests. Without a Gortex graph of the repository, read it by search. What the \
+    impact shows and the human must choose how to handle is a decision of its own.\n\
     - An option says what its choice does to this code. `effect`: what the product then does, in the code's own \
     names. `changes`: each file by its path from the project's root, with its symbols (`src/a.rs: parse, \
-    Config`); a file the option adds is marked (`src/b.rs (new)`). `risk`: what can break, and which tests cover \
-    it. `sketch`: optional code, where code says it best.\n\
-    - At least one option of a decision names a file: a choice that changes no code is a fact or a requirement. \
-    A choice between terms changes the glossary.\n\
-    - `terms` are the project's own terms the idea uses, each defined in one or two sentences as the glossary or \
-    the code uses it: what the term is, with no implementation detail, and the words to `avoid`. A term the idea \
-    uses against them, or one word for two things, is a decision.\n\
+    Config`). `risk`: what can break, and which tests cover it. `sketch`: optional, a few lines of code where \
+    code says it best. The first option is the one you recommend. At least one option names a file: a choice \
+    that changes no code is a fact or a requirement.\n\
+    - `terms`: the project's own terms the idea uses, each defined in one or two sentences, with the words to \
+    `avoid`. One word for two things is a decision.\n\
     - `adr` is true only for a decision that is hard to reverse, surprising without its context, and a real \
     trade-off.\n\
-    - Keep the id and the question of every decision the human answered. A new decision takes a new id.\n\
-    - `requirements` stay empty while a decision is open. Then write them: each testable, in the terms above, \
-    with the decisions it comes `from`.\n";
+    - `requirements` stay empty while a decision is open. Then write them: each one testable sentence, \
+    without a number.\n";
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 struct Choice {
     label: String,
-    recommended: bool,
     effect: String,
     changes: Vec<String>,
     risk: String,
@@ -102,14 +94,6 @@ struct Term {
     avoid: Vec<String>,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct Requirement {
-    id: String,
-    text: String,
-    from: Vec<String>,
-}
-
 /// The griller's file. lmc reads the answers from its own record, never from here.
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -118,11 +102,10 @@ struct Tree {
     turn: u32,
     title: String,
     goal: String,
-    impact_by: String,
     facts: Vec<Fact>,
     terms: Vec<Term>,
     decisions: Vec<Decision>,
-    requirements: Vec<Requirement>,
+    requirements: Vec<String>,
 }
 
 /// A decision as the human saw it, and what they answered.
@@ -142,6 +125,7 @@ struct Session {
     /// The decisions of this round that are not asked yet.
     round: Vec<Decision>,
     rounds: u32,
+    /// Gortex answered a griller that then wrote this turn's tree: the PostToolUse hook saw both.
     by_graph: bool,
     /// A griller turn is owed: the griller has not seen the latest answers.
     news: bool,
@@ -149,46 +133,56 @@ struct Session {
     turn: u32,
     /// What the human said is still open, in their words.
     open: Option<String>,
+    /// How often the griller was sent in this turn; 0 once lmc has its tree.
     sent: u32,
     /// The tag number of the closing question, while it is open, and then its answer.
     confirm: Option<u32>,
     verdict: Option<String>,
-    /// The sha of the spec lmc wrote.
-    done: Option<String>,
+    /// lmc wrote the spec.
+    done: bool,
 }
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Book {
     seq: u32,
+    /// The grillers Gortex answered while a griller turn was out, by their agent id.
+    graphed: BTreeSet<String>,
     sessions: BTreeMap<String, Session>,
 }
 
-/// The sessions. A file lmc cannot read is an error: saving over it would drop every answer.
 fn load(ctx: &Ctx) -> Res<Book> {
-    match fs::read_to_string(ctx.gate.join(STATE)) {
-        Ok(text) => serde_json::from_str(&text).or_else(|e| {
-            fail(format!(
-                ".checkpoint/{STATE} is not what lmc wrote ({e}): repair it, or delete it to drop every spec session"
-            ))
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Book::default()),
-        Err(e) => io("read the spec sessions", Err(e)),
-    }
+    ctx.load_own(STATE)
 }
 
 fn save(ctx: &Ctx, book: &Book) -> Res<()> {
-    let body = serde_json::to_string_pretty(book).expect("sessions serialise") + "\n";
-    ctx.write_own(&ctx.gate.join(STATE), &body)
+    ctx.save_own(STATE, book)
 }
 
-/// True when `text` is a spec a session wrote, unchanged since.
-pub fn settled(ctx: &Ctx, text: &str) -> bool {
-    let sha = sha_str(text);
+/// The specification of a session, relative to the project.
+fn spec_of(slug: &str) -> String {
+    format!("{DIR}/{slug}/{slug}.md")
+}
+
+/// The design tree of a session, relative to the project.
+fn tree_of(slug: &str) -> String {
+    format!("{DIR}/{slug}/tree.json")
+}
+
+/// True when `spec` is the specification a session wrote: what the human edited in it since stands.
+pub fn settled(ctx: &Ctx, spec: &Path) -> bool {
+    let Ok(spec) = spec.canonicalize() else {
+        return false;
+    };
     load(ctx).is_ok_and(|book| {
-        book.sessions
-            .values()
-            .any(|s| s.done.as_deref() == Some(sha.as_str()))
+        book.sessions.iter().any(|(slug, s)| {
+            s.done
+                && ctx
+                    .root
+                    .join(spec_of(slug))
+                    .canonicalize()
+                    .is_ok_and(|p| p == spec)
+        })
     })
 }
 
@@ -217,6 +211,36 @@ pub fn asking(ctx: &Ctx, ev: &Value) -> Option<bool> {
             .any(|s| s.asked.contains_key(&n) || s.confirm == Some(n))
     };
     Some(tags.iter().all(|t| t.is_some_and(open)))
+}
+
+/// PostToolUse of a griller: Gortex answered a call of it, or it wrote a file. The tree a griller
+/// writes after Gortex answered it is the tree whose impact was read from the code graph.
+pub fn graphed(ctx: &Ctx, ev: &Value) {
+    let Some(agent) = ev["agent_id"].as_str() else {
+        return;
+    };
+    let Ok(mut book) = load(ctx) else {
+        return;
+    };
+    let Book {
+        graphed, sessions, ..
+    } = &mut book;
+    let mut out = sessions.iter_mut().filter(|(_, s)| s.sent > 0).peekable();
+    let gortex = |t: &str| t.starts_with("mcp__gortex__");
+    let seen = if ev["tool_name"].as_str().is_some_and(gortex) {
+        out.peek().is_some() && graphed.insert(agent.to_string())
+    } else {
+        let file = Path::new(ev["tool_input"]["file_path"].as_str().unwrap_or_default());
+        graphed.contains(agent)
+            && out
+                .find(|(slug, s)| !s.by_graph && file.ends_with(tree_of(slug)))
+                .map(|(_, s)| s.by_graph = true)
+                .is_some()
+    };
+    if seen {
+        // A record that is not written leaves the round saying the impact was read by search.
+        let _ = save(ctx, &book);
+    }
 }
 
 /// PostToolUse on AskUserQuestion: record the human's answers to spec questions. True when the
@@ -261,23 +285,36 @@ pub fn cmd_spec(ctx: &Ctx, args: &[String]) -> Res<Value> {
     if idea.is_empty() {
         return fail("usage: lmc spec <idea | idea-file | slug of a session>");
     }
-    // A session's slug is its own slug, so the slug continues the session.
     let title = idea.lines().next().unwrap_or_default();
-    let slug = slugify(title.trim_start_matches('#'), 40);
+    let base = slugify(title.trim_start_matches('#'), 40);
     let mut book = load(ctx)?;
+    // A session's slug continues it, and so does its idea. Another idea with the same first line
+    // begins a session of its own.
+    let slug = if book.sessions.contains_key(idea) {
+        idea.to_string()
+    } else {
+        let free = |slug: &String| book.sessions.get(slug).map_or(true, |s| s.idea == idea);
+        std::iter::once(base.clone())
+            .chain((2..).map(|i| format!("{base}-{i}")))
+            .find(free)
+            .expect("a slug no other idea has")
+    };
     if !book.sessions.contains_key(&slug) {
         io(
             "create the session's folder",
             fs::create_dir_all(ctx.root.join(DIR).join(&slug)),
         )?;
     }
-    let Book { seq, sessions } = &mut book;
+    let Book { seq, sessions, .. } = &mut book;
     let session = sessions.entry(slug.clone()).or_insert_with(|| Session {
         idea: idea.into(),
         news: true,
         ..Session::default()
     });
     let v = step(ctx, seq, &slug, session);
+    if book.sessions.values().all(|s| s.sent == 0) {
+        book.graphed.clear();
+    }
     save(ctx, &book)?;
     v
 }
@@ -290,9 +327,11 @@ fn turn(slug: &str, action: Value) -> Value {
 
 fn griller(slug: &str, s: &Session, lead: &str) -> Value {
     let mut p = format!(
-        "{lead}\nTree: {DIR}/{slug}/tree.json. Write it with `turn` set to {}, also when nothing else changes.\n\n\
+        "{lead}\nTree: {}. Write it with `turn` set to {}, also when nothing else changes.\n\n\
          Idea:\n{}\n",
-        s.turn, s.idea
+        tree_of(slug),
+        s.turn,
+        s.idea
     );
     if !s.settled.is_empty() {
         p += "\nThe human's answers:\n";
@@ -308,9 +347,8 @@ fn griller(slug: &str, s: &Session, lead: &str) -> Value {
     }
     p += FORMAT;
     p += &format!(
-        "- 2 to 4 options with different labels, exactly one `recommended`. A label has at most {LABEL} characters, a \
-         header at most {HEADER_MAX}, a sketch at most {SKETCH} lines.\nYour final message is the tree's path and \
-         nothing else."
+        "- A decision has 2 to 4 options with different labels of at most {LABEL} characters, and a header of at \
+         most {HEADER_MAX}.\nYour final message is the tree's path and nothing else."
     );
     crate::flow::agent("griller", &format!("design tree of {slug}"), p)
 }
@@ -342,7 +380,7 @@ fn back(slug: &str, s: &mut Session, file: &str, errors: Vec<String>) -> Res<Val
             format!("{file} fails its check:\n- {list}"),
         )
     };
-    if s.sent == SENDS {
+    if s.sent > SENDS {
         // The human starts the session again to send the griller three more times.
         s.sent = 0;
         return fail_with(reason, json!({"errors": errors}));
@@ -356,16 +394,16 @@ fn back(slug: &str, s: &mut Session, file: &str, errors: Vec<String>) -> Res<Val
 }
 
 fn step(ctx: &Ctx, seq: &mut u32, slug: &str, s: &mut Session) -> Res<Value> {
-    let spec = format!("{DIR}/{slug}/{slug}.md");
+    let spec = spec_of(slug);
     let plans = format!("`/lmc-sdlc:plan {spec}` plans it.");
-    if s.done.is_some() {
+    if s.done {
         if ctx.root.join(&spec).is_file() {
             return Ok(
                 json!({"ok": true, "spec": spec, "message": format!("Spec: {spec}. {plans}")}),
             );
         }
         // The spec is gone: the answers stand, and the griller maps the tree for them again.
-        s.done = None;
+        s.done = false;
         s.news = true;
     }
     if s.asked.is_empty() {
@@ -376,7 +414,7 @@ fn step(ctx: &Ctx, seq: &mut u32, slug: &str, s: &mut Session) -> Res<Value> {
         }
     }
     if !s.asked.is_empty() {
-        return Ok(turn(slug, ask(s)));
+        return Ok(turn(slug, ask(ctx, s)));
     }
     if s.verdict.as_deref().is_some_and(|v| !WRITE.contains(&v)) {
         s.open = s.verdict.take();
@@ -385,11 +423,12 @@ fn step(ctx: &Ctx, seq: &mut u32, slug: &str, s: &mut Session) -> Res<Value> {
     if s.news {
         s.news = false;
         s.turn += 1;
-        s.sent = 0;
+        s.sent = 1;
+        s.by_graph = false;
         return Ok(turn(slug, griller(slug, s, lead(s))));
     }
 
-    let file = format!("{DIR}/{slug}/tree.json");
+    let file = tree_of(slug);
     let text = fs::read_to_string(ctx.root.join(&file)).ok();
     let tree = match text.as_deref().map(serde_json::from_str::<Tree>) {
         Some(Ok(tree)) if tree.turn == s.turn => Ok(tree),
@@ -411,7 +450,6 @@ fn step(ctx: &Ctx, seq: &mut u32, slug: &str, s: &mut Session) -> Res<Value> {
     };
     s.sent = 0;
     s.open = None;
-    s.by_graph = tree.impact_by == "gortex";
 
     let frontier = frontier(&tree, s);
     if !frontier.is_empty() {
@@ -421,10 +459,13 @@ fn step(ctx: &Ctx, seq: &mut u32, slug: &str, s: &mut Session) -> Res<Value> {
         s.confirm = None;
         return step(ctx, seq, slug, s);
     }
+    let title = Some(tree.title.trim())
+        .filter(|t| !t.is_empty())
+        .unwrap_or(slug);
     if let Some(v) = s.verdict.take() {
-        let text = render(&tree, s);
-        io("write the spec", fs::write(ctx.root.join(&spec), &text))?;
-        s.done = Some(sha_str(&text));
+        let text = render(ctx, title, &tree, s);
+        io("write the spec", fs::write(ctx.root.join(&spec), text))?;
+        s.done = true;
         return Ok(if v == WRITE[0] {
             json!({"ok": true, "spec": spec, "message": format!("Spec: {spec}."),
                    "actions": [{"kind": "skill", "skill": "lmc-sdlc:plan", "args": spec}]})
@@ -436,15 +477,11 @@ fn step(ctx: &Ctx, seq: &mut u32, slug: &str, s: &mut Session) -> Res<Value> {
         *seq += 1;
         *seq
     });
-    let requires: String = tree
-        .requirements
+    let requires: String = requirements(&tree, s)
         .iter()
-        .map(|r| format!("\n- {}: {}", r.id, r.text.trim()))
+        .map(|r| format!("\n- {r}"))
         .collect();
-    let question = format!(
-        "Every decision of `{}` is answered. Write the spec?",
-        tree.title.trim()
-    );
+    let question = format!("Every decision of `{title}` is answered. Write the spec?");
     Ok(turn(
         slug,
         json!({"kind": "ask",
@@ -458,16 +495,54 @@ fn step(ctx: &Ctx, seq: &mut u32, slug: &str, s: &mut Session) -> Res<Value> {
     ))
 }
 
-/// The questions the human has before them: the recommended option first, and each option with
-/// what it does to the code.
-fn ask(s: &Session) -> Value {
+/// A file an option changes, and the symbols in it: `src/a.rs: parse, Config`.
+fn parts(change: &str) -> (&str, &str) {
+    let (path, symbols) = change.split_once(':').unwrap_or((change, ""));
+    (path.trim(), symbols.trim())
+}
+
+/// What a choice does to the code, on one line each: the product, the files, the risk. A file the
+/// project does not have is marked as new.
+fn impact(ctx: &Ctx, o: &Choice) -> [String; 3] {
+    let files: Vec<String> = o
+        .changes
+        .iter()
+        .map(|c| {
+            let (path, symbols) = parts(c);
+            let new = if ctx.root.join(path).exists() {
+                ""
+            } else {
+                " (new)"
+            };
+            if symbols.is_empty() {
+                format!("{path}{new}")
+            } else {
+                format!("{path}{new}: {symbols}")
+            }
+        })
+        .collect();
+    let changes = if files.is_empty() {
+        "Changes no code.".to_string()
+    } else {
+        format!("Changes: {}.", files.join("; "))
+    };
+    [
+        sentence(&o.effect),
+        changes,
+        format!("Risk: {}", sentence(&o.risk)),
+    ]
+}
+
+/// The questions the human has before them: each option with what it does to the code, the
+/// griller's recommendation first.
+fn ask(ctx: &Ctx, s: &Session) -> Value {
     let mut intro = format!(
         "Round {} of the spec session: the decisions whose prerequisites are answered. {}",
         s.rounds,
         if s.by_graph {
-            "Each option's impact was read from the Gortex code graph."
+            "The Gortex code graph answered the griller that wrote this tree."
         } else {
-            "No Gortex graph covers this repository, so each option's impact was read by search."
+            "The Gortex code graph did not answer the griller: each option's impact was read by search."
         }
     );
     if !s.round.is_empty() {
@@ -478,29 +553,26 @@ fn ask(s: &Session) -> Value {
     }
     let mut questions = Vec::new();
     for (tag, d) in &s.asked {
-        let mut options: Vec<&Choice> = d.options.iter().collect();
-        options.sort_by_key(|o| !o.recommended);
+        let header = Some(d.header.trim())
+            .filter(|h| !h.is_empty())
+            .unwrap_or(d.id.trim());
+        let header: String = header.chars().take(HEADER_MAX).collect();
+        let header = header.trim_end();
         let mut shown = Vec::new();
-        for o in options {
+        for (i, o) in d.options.iter().enumerate() {
             let label = o.label.trim();
             if !o.sketch.trim().is_empty() {
-                intro += &format!(
-                    "\n\n{} · {label}:\n```\n{}\n```",
-                    d.header.trim(),
-                    o.sketch.trim()
-                );
+                intro += &format!("\n\n{header} · {label}:\n```\n{}\n```", o.sketch.trim());
             }
-            let changes = if o.changes.is_empty() {
-                "Changes no code.".to_string()
-            } else {
-                format!("Changes: {}.", o.changes.join("; "))
-            };
-            let mark = if o.recommended { RECOMMENDED } else { "" };
-            shown.push(json!({"label": format!("{label}{mark}"),
-                "description": format!("{} {changes} Risk: {}", sentence(&o.effect), sentence(&o.risk))}));
+            let mark = if i == 0 { RECOMMENDED } else { "" };
+            shown.push(
+                json!({"label": format!("{label}{mark}"), "description": impact(ctx, o).join(" ")}),
+            );
         }
-        questions.push(json!({"header": d.header.trim(), "question": tagged(d.question.trim(), &format!("spec-{tag}")),
-            "multiSelect": false, "options": shown}));
+        questions.push(
+            json!({"header": header, "question": tagged(d.question.trim(), &format!("spec-{tag}")),
+            "multiSelect": false, "options": shown}),
+        );
     }
     json!({"kind": "ask", "intro": intro, "questions": questions})
 }
@@ -525,39 +597,27 @@ fn frontier(tree: &Tree, s: &Session) -> Vec<Decision> {
         .collect()
 }
 
-/// `D12`, `R3`.
-fn numbered(id: &str, letter: char) -> bool {
-    id.strip_prefix(letter)
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
 /// What is wrong with a tree.
 fn judge(ctx: &Ctx, tree: &Tree, s: &Session) -> Vec<String> {
     let mut e: Vec<String> = Vec::new();
     let blank = |t: &str| t.trim().is_empty();
-    // A path from the project's root that stays inside it, and such a path of a file that is there.
+    // A path from the project's root that stays inside it.
     let inside = |p: &str| {
         !blank(p)
             && Path::new(p)
                 .components()
                 .all(|c| matches!(c, Component::Normal(_)))
     };
-    let file = |p: &str| inside(p) && ctx.root.join(p).is_file();
-    for (name, text) in [("title", &tree.title), ("goal", &tree.goal)] {
-        if blank(text) {
-            e.push(format!("`{name}` is empty"));
-        }
-    }
-    if !["gortex", "search"].contains(&tree.impact_by.as_str()) {
-        e.push("`impact_by` is `gortex` or `search`: how each option's impact was read".into());
-    }
     for f in &tree.facts {
         let cited = f
             .source
             .trim()
             .rsplit_once(':')
             .is_some_and(|(path, line)| {
-                file(path) && !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit())
+                inside(path)
+                    && ctx.root.join(path).is_file()
+                    && !line.is_empty()
+                    && line.bytes().all(|b| b.is_ascii_digit())
             });
         if blank(&f.fact) || !cited {
             e.push(format!(
@@ -566,94 +626,49 @@ fn judge(ctx: &Ctx, tree: &Tree, s: &Session) -> Vec<String> {
             ));
         }
     }
-    for t in &tree.terms {
-        if blank(&t.term) || blank(&t.definition) {
-            e.push(format!("term `{}` needs a `definition`", t.term));
-        }
-    }
 
-    let answered: BTreeMap<&str, &str> = s
-        .settled
-        .iter()
-        .map(|a| (a.decision.id.as_str(), a.decision.question.as_str()))
-        .collect();
-    let known: BTreeSet<&str> = tree.decisions.iter().map(|d| d.id.as_str()).collect();
+    let answered: BTreeSet<&str> = s.settled.iter().map(|a| a.decision.id.as_str()).collect();
     let mut ids = BTreeSet::new();
-    let mut questions: BTreeSet<&str> = answered.values().map(|q| q.trim()).collect();
     let mut open = Vec::new();
     for d in &tree.decisions {
         let id = d.id.as_str();
-        if !numbered(id, 'D') || !ids.insert(id) {
+        if blank(id) || !ids.insert(id) {
             e.push(format!(
-                "decision id `{id}` is not `D<n>`, or two decisions have it"
+                "decision id `{id}` is empty, or two decisions have it"
             ));
+            continue;
         }
-        if let Some(q) = answered.get(id) {
-            if *q != d.question {
-                e.push(format!(
-                    "{id} is answered: keep its question, and give a new decision a new id"
-                ));
-            }
+        if answered.contains(id) {
             continue;
         }
         open.push(id);
-        if blank(&d.header) || d.header.trim().chars().count() > HEADER_MAX {
-            e.push(format!("{id}: `header` has 1 to {HEADER_MAX} characters"));
-        }
-        if blank(&d.question) || !questions.insert(d.question.trim()) {
-            e.push(format!(
-                "{id}: `question` is empty, or another decision asks the same"
-            ));
-        }
-        for a in &d.after {
-            let other =
-                a != id && (known.contains(a.as_str()) || answered.contains_key(a.as_str()));
-            if !other {
-                e.push(format!(
-                    "{id}: `after` names `{a}`, which is no other decision"
-                ));
-            }
-        }
-        if !(2..=4).contains(&d.options.len()) {
-            e.push(format!(
-                "{id} has {}: a decision has 2 to 4",
-                n(d.options.len(), "option")
-            ));
-        }
-        if d.options.iter().filter(|o| o.recommended).count() != 1 {
-            e.push(format!("{id}: exactly one option is `recommended`"));
+        if blank(&d.question) {
+            e.push(format!("{id}: `question` is empty"));
         }
         let mut labels = BTreeSet::new();
+        let label = |o: &Choice| (1..=LABEL).contains(&o.label.trim().chars().count());
+        if !(2..=4).contains(&d.options.len())
+            || !d
+                .options
+                .iter()
+                .all(|o| label(o) && labels.insert(o.label.trim()))
+        {
+            e.push(format!(
+                "{id}: a decision has 2 to 4 options, each with a `label` of 1 to {LABEL} characters that no \
+                 other option of it has"
+            ));
+        }
         for o in &d.options {
             let label = o.label.trim();
-            if label.is_empty() || label.chars().count() > LABEL || !labels.insert(label) {
-                e.push(format!(
-                    "{id} `{label}`: a label has 1 to {LABEL} characters, and no two options of a decision share one"
-                ));
-            }
             if blank(&o.effect) || blank(&o.risk) {
                 e.push(format!(
                     "{id} `{label}` needs `effect` (what the product then does) and `risk` (what can break)"
                 ));
             }
-            if o.sketch.trim().lines().count() > SKETCH {
+            for c in o.changes.iter().filter(|c| !inside(parts(c).0)) {
                 e.push(format!(
-                    "{id} `{label}`: `sketch` has at most {SKETCH} lines"
+                    "{id} `{label}`: `{c}` does not begin with a path from the project's root"
                 ));
-            }
-            for c in &o.changes {
-                let path = c.split_once(": ").map_or(c.as_str(), |p| p.0).trim();
-                let added = path.strip_suffix(" (new)");
-                if added.is_some_and(file) {
-                    e.push(format!(
-                        "{id} `{label}`: `{c}` names a file the project has: only a file the option adds is marked ` (new)`"
-                    ));
-                } else if !added.map_or(file(path), inside) {
-                    e.push(format!(
-                        "{id} `{label}`: `{c}` names no file of the project: write its path from the project's root, \
-                         and mark a file the option adds ` (new)`"
-                    ));
-                }
             }
         }
         if d.options.iter().all(|o| o.changes.is_empty()) {
@@ -663,71 +678,44 @@ fn judge(ctx: &Ctx, tree: &Tree, s: &Session) -> Vec<String> {
             ));
         }
     }
-    for id in answered.keys().filter(|id| !known.contains(*id)) {
+    for id in answered.iter().filter(|id| !ids.contains(*id)) {
+        e.push(format!("{id} is answered and the tree dropped it: keep it"));
+    }
+    if open.is_empty() {
+        if tree.requirements.iter().all(|r| blank(r)) {
+            e.push("no decision is open and `requirements` is empty: write them".into());
+        }
+    } else if !tree.requirements.is_empty() {
         e.push(format!(
-            "{id} is answered and the tree dropped it: keep its id and its question"
+            "`requirements` stay empty while a decision is open: {}",
+            open.join(", ")
         ));
-    }
-    if !open.is_empty() {
-        if e.is_empty() && frontier(tree, s).is_empty() {
-            e.push(format!(
-                "no open decision has every decision of its `after` answered: {} wait on each other",
-                open.join(", ")
-            ));
-        }
-        return e;
-    }
-
-    if tree.requirements.is_empty() {
-        e.push("no decision is open and `requirements` is empty: write them".into());
-    }
-    let mut ids = BTreeSet::new();
-    for r in &tree.requirements {
-        let id = r.id.as_str();
-        if !numbered(id, 'R') || !ids.insert(id) {
-            e.push(format!(
-                "requirement id `{id}` is not `R<n>`, or two requirements have it"
-            ));
-        }
-        if blank(&r.text) {
-            e.push(format!("{id}: `text` is empty"));
-        }
-        for f in r.from.iter().filter(|f| !answered.contains_key(f.as_str())) {
-            e.push(format!(
-                "{id}: `from` names `{f}`, which the human did not answer"
-            ));
-        }
+    } else if e.is_empty() && frontier(tree, s).is_empty() {
+        e.push(format!(
+            "no open decision can be asked: {} wait on each other, or on a decision the tree does not have",
+            open.join(", ")
+        ));
     }
     e
 }
 
-/// The specification: the tree's requirements, facts and terms, and the decisions as the human
-/// answered them. lmc writes nothing outside `lmc/`, so the glossary and the decision records are
-/// requirements of the build.
-fn render(tree: &Tree, s: &Session) -> String {
-    let mut t = format!(
-        "# {}\n\n{}\n\n## Requirements\n\n",
-        tree.title.trim(),
-        tree.goal.trim()
-    );
-    let mut last = 0;
-    for r in &tree.requirements {
-        last = last.max(r.id[1..].parse().unwrap_or(0));
-        let from = if r.from.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", r.from.join(", "))
-        };
-        t += &format!("- {}: {}{from}\n", r.id, r.text.trim());
-    }
-    let terms: Vec<&str> = tree.terms.iter().map(|x| x.term.trim()).collect();
+/// What the spec requires, numbered: the griller's requirements, then the glossary and the
+/// decision records. Those two are the build's to write: its checkout may be a worktree that this
+/// session does not have.
+fn requirements(tree: &Tree, s: &Session) -> Vec<String> {
+    let mut all: Vec<String> = tree
+        .requirements
+        .iter()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+    let terms: Vec<&str> = terms(tree).map(|x| x.term.trim()).collect();
     if !terms.is_empty() {
-        last += 1;
-        t += &format!(
-            "- R{last}: The project's glossary (`GLOSSARY.md` unless the project keeps it elsewhere) defines each of \
-             these terms as the Glossary below does: {}.\n",
+        all.push(format!(
+            "The project's glossary (`GLOSSARY.md` unless the project keeps it elsewhere) defines each of these \
+             terms as the Glossary below does: {}.",
             terms.join(", ")
-        );
+        ));
     }
     let records: Vec<&str> = s
         .settled
@@ -736,15 +724,36 @@ fn render(tree: &Tree, s: &Session) -> String {
         .map(|a| a.decision.id.as_str())
         .collect();
     if !records.is_empty() {
-        t += &format!(
-            "- R{}: The project's decision records (`docs/adr/` unless the project keeps them elsewhere) have one \
-             record, with the next free number, for each of these decisions, with its context and the options not \
-             chosen: {}.\n",
-            last + 1,
+        all.push(format!(
+            "The project's decision records (`docs/adr/` unless the project keeps them elsewhere) have one record, \
+             with the next free number, for each of these decisions, with its context and the options not chosen: {}.",
             records.join(", ")
-        );
+        ));
     }
+    all.iter()
+        .enumerate()
+        .map(|(i, r)| format!("R{}: {r}", i + 1))
+        .collect()
+}
 
+/// The terms that have a definition.
+fn terms(tree: &Tree) -> impl Iterator<Item = &Term> {
+    tree.terms
+        .iter()
+        .filter(|x| !x.term.trim().is_empty() && !x.definition.trim().is_empty())
+}
+
+/// The specification: the tree's requirements, facts and terms, and the decisions as the human
+/// answered them.
+fn render(ctx: &Ctx, title: &str, tree: &Tree, s: &Session) -> String {
+    let mut t = format!("# {title}\n\n");
+    if !tree.goal.trim().is_empty() {
+        t += &format!("{}\n\n", tree.goal.trim());
+    }
+    t += "## Requirements\n\n";
+    for r in requirements(tree, s) {
+        t += &format!("- {r}\n");
+    }
     if !s.settled.is_empty() {
         t += "\n## Decisions\n";
     }
@@ -755,19 +764,16 @@ fn render(tree: &Tree, s: &Session) -> String {
             d.options
                 .iter()
                 .filter(|o| o.label.trim() != skip)
-                .map(|o| format!("{} ({})", o.label.trim(), o.effect.trim()))
+                .map(|o| format!("{} ({})", o.label.trim(), sentence(&o.effect)))
                 .collect::<Vec<_>>()
                 .join("; ")
         };
         match d.options.iter().find(|o| o.label.trim() == a.answer) {
             Some(o) => {
-                t += &format!("- Answer: {}\n- Effect: {}\n", a.answer, o.effect.trim());
-                if !o.changes.is_empty() {
-                    t += &format!("- Changes: {}\n", o.changes.join("; "));
-                }
+                let [effect, changes, risk] = impact(ctx, o);
                 t += &format!(
-                    "- Risk: {}\n- Not chosen: {}\n",
-                    o.risk.trim(),
+                    "- Answer: {}\n- Effect: {effect}\n- {changes}\n- {risk}\n- Not chosen: {}\n",
+                    a.answer,
                     rest(&a.answer)
                 );
             }
@@ -786,15 +792,16 @@ fn render(tree: &Tree, s: &Session) -> String {
             t += &format!("- {} (`{}`)\n", f.fact.trim(), f.source.trim());
         }
     }
-    if !tree.terms.is_empty() {
+    let mut terms = terms(tree).peekable();
+    if terms.peek().is_some() {
         t += "\n## Glossary\n\n";
-        for x in &tree.terms {
-            t += &format!("- **{}**: {}", x.term.trim(), x.definition.trim());
-            if !x.avoid.is_empty() {
-                t += &format!(" _Avoid_: {}", x.avoid.join(", "));
-            }
-            t += "\n";
+    }
+    for x in terms {
+        t += &format!("- **{}**: {}", x.term.trim(), x.definition.trim());
+        if !x.avoid.is_empty() {
+            t += &format!(" _Avoid_: {}", x.avoid.join(", "));
         }
+        t += "\n";
     }
     t
 }

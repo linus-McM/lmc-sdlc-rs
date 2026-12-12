@@ -1472,10 +1472,13 @@ pub fn run(name: &str) -> i32 {
         _ => None,
     };
     if let Some(dir) = own {
-        return if name == "pre-tool" {
-            confined(&ctx, &ev, dir)
-        } else {
-            0
+        return match name {
+            "pre-tool" => confined(&ctx, &ev, dir),
+            "post-edit" | "post-mcp" if dir == crate::spec::DIR => {
+                crate::spec::graphed(&ctx, &ev);
+                0
+            }
+            _ => 0,
         };
     }
     // A spec session's questions are about no feature: its own record takes the answers.

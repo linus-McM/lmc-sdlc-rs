@@ -11945,6 +11945,21 @@ fn stretch_brief(grid: &str) -> String {
     )
 }
 
+/// `.checkpoint/<name>` holds what lmc did not write: each command says so, and nothing is saved
+/// over the file.
+fn not_overwritten(r: &Repo, name: &str, commands: &[&[&str]]) {
+    let file = r.root.join(".checkpoint").join(name);
+    let broken = fs::read_to_string(&file).unwrap() + "x";
+    fs::write(&file, &broken).unwrap();
+    for args in commands {
+        let v = r.lmc(args);
+        assert_eq!(v["ok"], false, "{v}");
+        let said = format!(".checkpoint/{name} is not what lmc wrote");
+        assert!(v["reason"].as_str().unwrap().starts_with(&said), "{v}");
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), broken);
+}
+
 /// `lmc stretch roadmap.md`: the stretcher is sent, and the brief's path comes back.
 fn stretch(r: &Repo) -> String {
     r.write("roadmap.md", ROADMAP);
@@ -12089,26 +12104,28 @@ fn a_stretcher_writes_only_under_lmc_stretch() {
 
 const SPEC_TREE: &str = "lmc/specs/greet-in-french/tree.json";
 const SPEC_FILE: &str = "lmc/specs/greet-in-french/greet-in-french.md";
+const BY_GRAPH: &str = "The Gortex code graph answered the griller that wrote this tree.";
+const BY_SEARCH: &str =
+    "The Gortex code graph did not answer the griller: each option's impact was read by search.";
 
 /// A design tree for the idea "Greet in French", as the griller's first turn writes it: D2 hangs
-/// off D1.
+/// off D1, and the first option of each is the one the griller recommends.
 fn tree(over: Value) -> String {
     let mut t = json!({
-        "turn": 1, "title": "Greet in French", "goal": "The greeting can be French.", "impact_by": "search",
+        "turn": 1, "title": "Greet in French", "goal": "The greeting can be French.",
         "facts": [{"fact": "The greeting is English only.", "source": "spec.md:3"}],
         "terms": [{"term": "Greeting", "definition": "The line greet.sh prints.", "avoid": ["salute"]}],
         "decisions": [
-            {"id": "D1", "header": "Language", "question": "How is the language chosen?", "adr": true, "options": [
+            {"id": "D1", "question": "How is the language chosen?", "adr": true, "options": [
+                {"label": "Flag --lang", "effect": "greet.sh takes\n--lang fr",
+                 "changes": ["spec.md: greeting", "greet.sh: main"], "risk": "None: no caller passes a flag.",
+                 "sketch": "greet.sh --lang fr"},
                 {"label": "Env LANG", "effect": "greet.sh reads LANG.", "changes": ["spec.md: greeting"],
-                 "risk": "Every caller with LANG=fr changes."},
-                {"label": "Flag --lang", "recommended": true, "effect": "greet.sh takes\n--lang fr",
-                 "changes": ["spec.md: greeting", "greet.sh (new): main"], "risk": "None: no caller passes a flag.",
-                 "sketch": "greet.sh --lang fr"}]},
-            {"id": "D2", "header": "Fallback", "question": "What is printed for an unknown language?", "after": ["D1"],
-             "options": [
-                {"label": "English", "recommended": true, "effect": "Prints hello.", "changes": ["greet.sh (new)"],
-                 "risk": "None."},
-                {"label": "An error", "effect": "Exits 2.", "changes": ["greet.sh (new)"],
+                 "risk": "Every caller with LANG=fr changes."}]},
+            {"id": "D2", "header": "Fallback language", "question": "What is printed for an unknown language?",
+             "after": ["D1"], "options": [
+                {"label": "English", "effect": "Prints hello.", "changes": ["greet.sh"], "risk": "None."},
+                {"label": "An error", "effect": "Exits 2.", "changes": ["greet.sh"],
                  "risk": "Scripts that ignore the exit code."}]}],
     });
     for (k, v) in over.as_object().unwrap() {
@@ -12128,6 +12145,32 @@ fn spec_session(r: &Repo) -> Value {
 
 fn spec_next(r: &Repo) -> Value {
     r.lmc(&["spec", "greet-in-french"])
+}
+
+/// A session run to its end: the human took each recommendation and had the spec written.
+fn spec_written(r: &Repo) {
+    spec_session(r);
+    r.answer(&spec_next(r), "Flag --lang (Recommended)");
+    spec_next(r);
+    r.write(SPEC_TREE, &tree(json!({"turn": 2})));
+    r.answer(&spec_next(r), "English (Recommended)");
+    spec_next(r);
+    let done = json!({"turn": 3, "requirements": ["greet.sh --lang fr prints bonjour"]});
+    r.write(SPEC_TREE, &tree(done));
+    r.answer(&spec_next(r), "Write spec only");
+    assert_eq!(spec_next(r)["spec"], SPEC_FILE);
+}
+
+/// A hook event of the griller `agent`.
+fn griller(r: &Repo, agent: &str, event: &str, tool: &str, input: Value) -> Value {
+    r.hook(
+        event,
+        json!({"agent_type": "lmc-sdlc:griller", "agent_id": agent, "tool_name": tool, "tool_input": input}),
+    )
+}
+
+fn intro(v: &Value) -> &str {
+    action(v, "ask")["intro"].as_str().unwrap()
 }
 
 fn ask_gate(r: &Repo, input: Value) -> Value {
@@ -12155,7 +12198,7 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
     );
     assert!(p.contains("`gortex-impact` skill"), "{p}");
     assert!(
-        p.contains("at most 26 characters, a header at most 12, a sketch at most 12 lines"),
+        p.contains("labels of at most 26 characters, and a header of at most 12."),
         "{p}"
     );
     assert_eq!(
@@ -12166,7 +12209,8 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
     assert_eq!(spec_next(&r), first);
     r.write(SPEC_TREE, &tree(json!({})));
 
-    // Round 1: D2 hangs off D1, so D1 alone is asked, the recommended option first.
+    // Round 1: D2 hangs off D1, so D1 alone is asked. The first option is the recommended one, and
+    // lmc marks the file the project does not have.
     let v = spec_next(&r);
     let ask = action(&v, "ask");
     let qs = ask["questions"].as_array().unwrap();
@@ -12175,7 +12219,7 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
         qs[0]["question"],
         "How is the language chosen? [lmc spec-1]"
     );
-    assert_eq!(qs[0]["header"], "Language");
+    assert_eq!(qs[0]["header"], "D1");
     assert_eq!(qs[0]["options"][0]["label"], "Flag --lang (Recommended)");
     assert_eq!(
         qs[0]["options"][0]["description"],
@@ -12184,9 +12228,9 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
     assert_eq!(qs[0]["options"][1]["label"], "Env LANG");
     let intro = ask["intro"].as_str().unwrap();
     assert!(intro.starts_with("Round 1 of the spec session"), "{intro}");
-    assert!(intro.contains("read by search"), "{intro}");
+    assert!(intro.contains(BY_SEARCH), "{intro}");
     assert!(
-        intro.ends_with("Language · Flag --lang:\n```\ngreet.sh --lang fr\n```"),
+        intro.ends_with("D1 · Flag --lang:\n```\ngreet.sh --lang fr\n```"),
         "{intro}"
     );
     // Asked again before the answer, it is the same question with the same tag.
@@ -12210,16 +12254,16 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
     assert_eq!(spec_next(&r), reshape);
     r.write(SPEC_TREE, &tree(json!({"turn": 2})));
 
-    // Round 2: D2 is free now. The human answers in their own words.
+    // Round 2: D2 is free now, under a header cut to what the pop-up shows. The human answers in
+    // their own words.
     let v = spec_next(&r);
     assert_eq!(
         question(&v),
         "What is printed for an unknown language? [lmc spec-2]"
     );
-    assert!(action(&v, "ask")["intro"]
-        .as_str()
-        .unwrap()
-        .starts_with("Round 2"));
+    let ask = action(&v, "ask");
+    assert_eq!(ask["questions"][0]["header"], "Fallback lan");
+    assert!(ask["intro"].as_str().unwrap().starts_with("Round 2"));
     r.answer(&v, "Bonjour for everyone");
     assert!(prompt(&spec_next(&r)).contains("→ Bonjour for everyone\n"));
 
@@ -12233,9 +12277,10 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
     );
     assert!(prompt(&v).starts_with("The tree fails its check."));
     let requirements = json!([
-        {"id": "R1", "text": "greet.sh --lang fr prints bonjour", "from": ["D1"]},
-        {"id": "R2", "text": "An unknown language prints bonjour", "from": ["D2"]}]);
-    // An answered decision stays in the tree, and is not asked under a new id.
+        "greet.sh --lang fr prints bonjour",
+        "An unknown language prints bonjour"
+    ]);
+    // An answered decision stays in the tree: under a new id it is an open one.
     let mut renamed: Value =
         serde_json::from_str(&tree(json!({"turn": 3, "requirements": requirements}))).unwrap();
     renamed["decisions"][0]["id"] = json!("D9");
@@ -12243,8 +12288,8 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
     assert_eq!(
         spec_next(&r)["errors"],
         json!([
-            "D9: `question` is empty, or another decision asks the same",
-            "D1 is answered and the tree dropped it: keep its id and its question"
+            "D1 is answered and the tree dropped it: keep it",
+            "`requirements` stay empty while a decision is open: D9"
         ])
     );
     r.write(
@@ -12259,7 +12304,8 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
     let intro = action(&v, "ask")["intro"].as_str().unwrap();
     assert!(
         intro.starts_with(
-            "2 decisions answered, none open. The spec requires:\n- R1: greet.sh --lang fr prints bonjour\n"
+            "2 decisions answered, none open. The spec requires:\n- R1: greet.sh --lang fr prints bonjour\n\
+             - R2: An unknown language prints bonjour\n- R3: The project's glossary"
         ),
         "{intro}"
     );
@@ -12287,10 +12333,10 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
 
     let spec = fs::read_to_string(r.root.join(SPEC_FILE)).unwrap();
     for part in [
-        "# Greet in French\n\nThe greeting can be French.\n\n## Requirements\n\n- R1: greet.sh --lang fr prints bonjour (D1)\n",
+        "# Greet in French\n\nThe greeting can be French.\n\n## Requirements\n\n- R1: greet.sh --lang fr prints bonjour\n",
         "- R3: The project's glossary (`GLOSSARY.md` unless the project keeps it elsewhere) defines each of these terms as the Glossary below does: Greeting.\n",
         "- R4: The project's decision records (`docs/adr/` unless the project keeps them elsewhere) have one record, with the next free number, for each of these decisions, with its context and the options not chosen: D1.\n",
-        "### D1: How is the language chosen?\n\n- Answer: Flag --lang\n- Effect: greet.sh takes\n--lang fr\n- Changes: spec.md: greeting; greet.sh (new): main\n- Risk: None: no caller passes a flag.\n- Not chosen: Env LANG (greet.sh reads LANG.)\n",
+        "### D1: How is the language chosen?\n\n- Answer: Flag --lang\n- Effect: greet.sh takes --lang fr.\n- Changes: spec.md: greeting; greet.sh (new): main.\n- Risk: None: no caller passes a flag.\n- Not chosen: Env LANG (greet.sh reads LANG.)\n",
         "### D2: What is printed for an unknown language?\n\n- Answer, in the human's words: Bonjour for everyone\n- Offered: English (Prints hello.); An error (Exits 2.)\n",
         "## Facts\n\n- The greeting is English only. (`spec.md:3`)\n",
         "## Glossary\n\n- **Greeting**: The line greet.sh prints. _Avoid_: salute\n",
@@ -12305,7 +12351,11 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
         format!("Spec: {SPEC_FILE}. `/lmc-sdlc:plan {SPEC_FILE}` plans it.")
     );
 
-    // The planner is told the spec is settled, while the file is as lmc wrote it.
+    // The planner is told the spec is settled, also after the human edited it.
+    r.write(
+        SPEC_FILE,
+        &format!("{spec}\nThe greeting ends with a full stop.\n"),
+    );
     let settled = "A create-spec session wrote this spec";
     assert_eq!(r.lmc(&["init", SPEC_FILE])["ok"], true);
     assert!(prompt(&r.lmc(&["next"])).contains(settled));
@@ -12335,21 +12385,18 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
 fn a_tree_without_code_impact_goes_back_to_the_griller() {
     let r = Repo::new();
     spec_session(&r);
+    let yes = json!({"label": "Yes", "effect": "Says bonjour.", "risk": "None.", "changes": ["/etc/greet.sh"]});
     r.write(
         SPEC_TREE,
         &tree(json!({
-            "title": " ", "impact_by": "guess",
             "facts": [{"fact": "Greets twice.", "source": "missing.rs:1"}, {"fact": "No line.", "source": "spec.md"},
                       {"fact": "Outside.", "source": "/etc/hosts:1"}, {"fact": "A folder.", "source": "lmc:1"}],
-            "terms": [{"term": "Greeting"}],
             "decisions": [
-                {"id": "D1", "header": "Language of it", "question": "How?", "after": ["D9"], "options": [
-                    {"label": "A label that is far too long to show", "risk": "None.", "changes": ["nope.rs: f"],
-                     "sketch": "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13"}]},
-                {"id": "D2", "header": "Tone", "question": "Formal?", "options": [
-                    {"label": "Yes", "recommended": true, "effect": "Says bonjour.", "risk": "None.",
-                     "changes": ["../elsewhere.sh (new)"]},
-                    {"label": "No", "effect": "Says salut.", "risk": "None.", "changes": ["spec.md (new): greeting"]}]}]
+                {"id": "D1", "question": " ", "options": [
+                    {"label": "A label that is far too long to show", "risk": "None.", "changes": ["../nope.rs: f"]}]},
+                {"id": "D2", "question": "Formal?", "options": [yes, yes]},
+                {"id": "D2", "question": "Again?"}],
+            "requirements": ["Greets."]
         })),
     );
     let v = spec_next(&r);
@@ -12363,28 +12410,24 @@ fn a_tree_without_code_impact_goes_back_to_the_griller() {
     assert_eq!(
         errors,
         [
-            "`title` is empty",
-            "`impact_by` is `gortex` or `search`: how each option's impact was read",
             "fact `Greets twice.`: `source` is `<path>:<line>` in a file of the project, and `missing.rs:1` is not",
             "fact `No line.`: `source` is `<path>:<line>` in a file of the project, and `spec.md` is not",
             "fact `Outside.`: `source` is `<path>:<line>` in a file of the project, and `/etc/hosts:1` is not",
             "fact `A folder.`: `source` is `<path>:<line>` in a file of the project, and `lmc:1` is not",
-            "term `Greeting` needs a `definition`",
-            "D1: `header` has 1 to 12 characters",
-            "D1: `after` names `D9`, which is no other decision",
-            "D1 has 1 option: a decision has 2 to 4",
-            "D1: exactly one option is `recommended`",
-            "D1 `A label that is far too long to show`: a label has 1 to 26 characters, and no two options of a decision share one",
+            "D1: `question` is empty",
+            "D1: a decision has 2 to 4 options, each with a `label` of 1 to 26 characters that no other option of it has",
             "D1 `A label that is far too long to show` needs `effect` (what the product then does) and `risk` (what can break)",
-            "D1 `A label that is far too long to show`: `sketch` has at most 12 lines",
-            "D1 `A label that is far too long to show`: `nope.rs: f` names no file of the project: write its path from the project's root, and mark a file the option adds ` (new)`",
-            "D2 `Yes`: `../elsewhere.sh (new)` names no file of the project: write its path from the project's root, and mark a file the option adds ` (new)`",
-            "D2 `No`: `spec.md (new): greeting` names a file the project has: only a file the option adds is marked ` (new)`",
+            "D1 `A label that is far too long to show`: `../nope.rs: f` does not begin with a path from the project's root",
+            "D2: a decision has 2 to 4 options, each with a `label` of 1 to 26 characters that no other option of it has",
+            "D2 `Yes`: `/etc/greet.sh` does not begin with a path from the project's root",
+            "D2 `Yes`: `/etc/greet.sh` does not begin with a path from the project's root",
+            "decision id `D2` is empty, or two decisions have it",
+            "`requirements` stay empty while a decision is open: D1, D2",
         ]
     );
     let p = prompt(&v);
     assert!(
-        p.starts_with("The tree fails its check. Fix every error below and change nothing else.\n\nErrors:\n- `title` is empty\n"),
+        p.starts_with("The tree fails its check. Fix every error below and change nothing else.\n\nErrors:\n- fact `Greets twice.`"),
         "{p}"
     );
     assert_eq!(kinds(&spec_next(&r)), ["agent"]);
@@ -12393,10 +12436,9 @@ fn a_tree_without_code_impact_goes_back_to_the_griller() {
     assert_eq!(v["ok"], false, "{v}");
     assert!(v.get("actions").is_none(), "{v}");
     assert!(
-        v["reason"]
-            .as_str()
-            .unwrap()
-            .starts_with(&format!("{SPEC_TREE} fails its check:\n- `title` is empty")),
+        v["reason"].as_str().unwrap().starts_with(&format!(
+            "{SPEC_TREE} fails its check:\n- fact `Greets twice.`"
+        )),
         "{v}"
     );
     // The human starts the session again: the griller gets the errors again.
@@ -12420,7 +12462,7 @@ fn a_tree_without_code_impact_goes_back_to_the_griller() {
     ring["decisions"][0]["after"] = json!(["D2"]);
     assert_eq!(
         only(ring.to_string()),
-        json!(["no open decision has every decision of its `after` answered: D1, D2 wait on each other"])
+        json!(["no open decision can be asked: D1, D2 wait on each other, or on a decision the tree does not have"])
     );
 
     // A griller that never writes its turn is not sent for ever.
@@ -12444,16 +12486,9 @@ fn a_griller_writes_only_under_lmc_specs_and_its_session_asks_beside_a_feature()
     let r = Repo::new();
     r.lmc(&["init", "spec.md"]);
     spec_session(&r);
-    let tool = |tool: &str, input: Value| {
-        r.hook(
-            "pre-tool",
-            json!({"agent_type": "lmc-sdlc:griller", "agent_id": "g1", "tool_name": tool, "tool_input": input}),
-        )
-    };
-    assert_eq!(
-        tool("Write", json!({"file_path": r.path(SPEC_TREE)})),
-        json!({})
-    );
+    let tool = |tool: &str, input: Value| griller(&r, "g1", "pre-tool", tool, input);
+    let tree_file = json!({"file_path": r.path(SPEC_TREE)});
+    assert_eq!(tool("Write", tree_file.clone()), json!({}));
     assert_eq!(
         tool(
             "Write",
@@ -12485,7 +12520,19 @@ fn a_griller_writes_only_under_lmc_specs_and_its_session_asks_beside_a_feature()
         );
     }
 
+    // Gortex answered this griller before it wrote the tree, and the round says so. The call
+    // alone, which Gortex may refuse, says nothing.
+    let book = r.root.join(".checkpoint/specs.json");
+    let gortex = "mcp__gortex__change";
+    assert_eq!(tool(gortex, json!({})), json!({}));
+    assert!(!fs::read_to_string(&book).unwrap().contains("g1"));
+    assert_eq!(griller(&r, "g1", "post-mcp", gortex, json!({})), json!({}));
+    assert_eq!(
+        griller(&r, "g1", "post-edit", "Write", tree_file.clone()),
+        json!({})
+    );
     let v = spec_next(&r);
+    assert!(intro(&v).contains(BY_GRAPH), "{v}");
     let qs = action(&v, "ask")["questions"].clone();
     assert_eq!(ask_gate(&r, json!({"questions": qs})), json!({}));
     let filled = ask_gate(&r, json!({"questions": qs, "answers": {"q": "Env LANG"}}));
@@ -12511,20 +12558,113 @@ fn a_griller_writes_only_under_lmc_specs_and_its_session_asks_beside_a_feature()
     assert_eq!(ledger(&r).len(), rows);
     assert!(prompt(&spec_next(&r)).contains("→ Env LANG\n"));
     assert_eq!(kinds(&r.lmc(&["next"])), ["agent"]);
+    // An answer of an earlier turn counts for none, and neither does one outside a griller's turn.
+    r.write(SPEC_TREE, &tree(json!({"turn": 2})));
+    griller(&r, "g1", "post-edit", "Write", tree_file.clone());
+    let v = spec_next(&r);
+    assert!(intro(&v).contains(BY_SEARCH), "{v}");
+    griller(&r, "g2", "post-mcp", gortex, json!({}));
+    griller(&r, "g2", "post-edit", "Write", tree_file);
+    assert_eq!(spec_next(&r), v);
 
     // A session file lmc cannot read stops the session: nothing is saved over it.
-    let book = r.root.join(".checkpoint/specs.json");
-    let broken = fs::read_to_string(&book).unwrap() + "x";
-    fs::write(&book, &broken).unwrap();
-    let v = spec_next(&r);
-    assert_eq!(v["ok"], false, "{v}");
+    not_overwritten(&r, "specs.json", &[&["spec", "greet-in-french"]]);
+    assert!(deny_reason(&ask_gate(&r, json!({"questions": qs}))).contains(other));
+}
+
+/// With a griller out for each of two sessions, Gortex's answer counts for the tree that its
+/// griller wrote, and for no other.
+#[test]
+fn a_gortex_answer_counts_for_the_tree_its_griller_wrote() {
+    let r = Repo::new();
+    spec_session(&r);
+    let other = r.lmc(&["spec", "Greet in Spanish"]);
+    assert_eq!(other["session"], "greet-in-spanish", "{other}");
+    let other_tree = "lmc/specs/greet-in-spanish/tree.json";
+    r.write(other_tree, &tree(json!({})));
+    griller(&r, "g1", "post-mcp", "mcp__gortex__explore", json!({}));
+    for (agent, file) in [("g2", SPEC_TREE), ("g1", other_tree)] {
+        let input = json!({"file_path": r.path(file)});
+        griller(&r, agent, "post-edit", "Write", input);
+    }
+    assert!(intro(&spec_next(&r)).contains(BY_SEARCH));
+    assert!(intro(&r.lmc(&["spec", "greet-in-spanish"])).contains(BY_GRAPH));
+}
+
+/// The same idea continues its session, and so does the session's slug. Another idea with the
+/// same first line begins a session of its own.
+#[test]
+fn another_idea_with_the_same_first_line_begins_its_own_session() {
+    let r = Repo::new();
+    let first = r.lmc(&["spec", "Greet in French"]);
+    assert_eq!(first["session"], "greet-in-french", "{first}");
+    assert_eq!(r.lmc(&["spec", "Greet in French"]), first);
+    let other = r.lmc(&["spec", "Greet in French\n\nFormally."]);
+    assert_eq!(other["session"], "greet-in-french-2", "{other}");
+    let p = prompt(&other);
     assert!(
-        v["reason"]
-            .as_str()
-            .unwrap()
-            .starts_with(".checkpoint/specs.json is not what lmc wrote"),
+        p.contains("Tree: lmc/specs/greet-in-french-2/tree.json.") && p.contains("\nFormally.\n"),
+        "{p}"
+    );
+    assert_eq!(r.lmc(&["spec", "Greet in French\n\nFormally."]), other);
+    assert_eq!(r.lmc(&["spec", "greet-in-french-2"]), other);
+    let v = r.lmc(&["spec", " "]);
+    assert_eq!(
+        v["reason"], "usage: lmc spec <idea | idea-file | slug of a session>",
         "{v}"
     );
-    assert!(deny_reason(&ask_gate(&r, json!({"questions": qs}))).contains(other));
-    assert_eq!(fs::read_to_string(&book).unwrap(), broken);
+}
+
+/// With worktrees on, the session's spec stays in the session's checkout as lmc's own file, and
+/// the feature planned from it is built in its worktree.
+#[test]
+fn a_session_spec_is_planned_into_a_worktree() {
+    let r = Repo::with_worktree();
+    spec_written(&r);
+    let v = r.lmc(&["init", SPEC_FILE]);
+    assert_eq!(v["ok"], true, "{v}");
+    let w = &v["worktree"];
+    assert_eq!(w["used"], true, "{v}");
+    assert_eq!(w["branch"], "feat/greet-in-french", "{v}");
+    assert_eq!(w["left_behind"], json!(["spec.md"]), "{v}");
+    assert!(r.root.join("lmc/greet-in-french/spec.md").is_file());
+    assert!(r.root.join(SPEC_FILE).is_file());
+    assert!(prompt(&r.lmc(&["next"])).contains("A create-spec session wrote this spec"));
+}
+
+/// The Stop hook is the feature's: a spec session alone holds no turn, and beside a feature the
+/// turn is held for the feature as it is without a session.
+#[test]
+fn a_spec_session_does_not_change_the_stop_hook() {
+    let r = Repo::new();
+    spec_session(&r);
+    spec_next(&r);
+    assert_eq!(r.hook("stop", json!({"session_id": "s1"})), json!({}));
+
+    let plain = Repo::new();
+    for repo in [&r, &plain] {
+        repo.approved(json!({}));
+    }
+    let held = plain.hook("stop", json!({"session_id": "s1"}));
+    assert_eq!(held["decision"], "block", "{held}");
+    assert_eq!(r.hook("stop", json!({"session_id": "s1"})), held);
+}
+
+/// `lmc/specs/` and `lmc/stretch/` are lmc's: a feature does not take their names.
+#[test]
+fn the_slugs_specs_and_stretch_are_lmcs() {
+    for slug in ["specs", "stretch"] {
+        let r = Repo::new();
+        let v = r.lmc(&["init", "spec.md", "--slug", slug]);
+        assert_eq!(v["slug"], format!("{slug}-feature"), "{v}");
+        assert!(!r.root.join("lmc").join(slug).exists());
+    }
+}
+
+/// A brief list lmc cannot read stops `lmc stretch`: nothing is saved over it.
+#[test]
+fn a_stretch_list_lmc_cannot_read_is_not_overwritten() {
+    let r = Repo::new();
+    stretch(&r);
+    not_overwritten(&r, "stretch.json", &[&["stretch", "roadmap.md"]]);
 }
