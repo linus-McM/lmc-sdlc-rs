@@ -3,7 +3,7 @@
 
 use crate::ctx::{epoch, fail, secs, Ctx, Res, Reverting, State};
 use crate::decide;
-use crate::flow::{n, verdict};
+use crate::flow::n;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -133,7 +133,9 @@ fn features(led: &[Value]) -> Vec<Feature> {
                 .filter(|c| !(c.files.is_empty() || c.head.is_empty() || c.base.is_empty()))
             }
             "verify" => {
-                f.verified = ts.filter(|_| pass);
+                // An experiment's variants passed their checks: its funnel comes next, and the
+                // human's signature is not owed yet.
+                f.verified = ts.filter(|_| pass && r.get("variants").is_none());
                 f.gated |= r["id"] == "GATE";
             }
             "wt-gate" => f.gated = pass,
@@ -463,7 +465,8 @@ pub fn cmd_revert(ctx: &Ctx, args: &[String]) -> Res<Value> {
     if !ctx.has_state() {
         return fail("no feature has run here, so there is none to revert");
     }
-    let mut st = ctx.state()?;
+    // A revert is about the repository, not about the feature that runs now: the desk asks.
+    let (desk, mut st) = ctx.desk();
     if st.pending.is_some() {
         return fail("a decision is open: answer it first");
     }
@@ -479,9 +482,9 @@ pub fn cmd_revert(ctx: &Ctx, args: &[String]) -> Res<Value> {
         slug: slug.clone(),
         confirmed: false,
     });
-    let a = revert_ask(ctx, &mut st).expect("the revert was just set");
-    ctx.save(&st)?;
-    Ok(verdict(&st, vec![a]))
+    let a = revert_ask(&desk, &mut st).expect("the revert was just set");
+    desk.save(&st)?;
+    Ok(json!({"ok": true, "actions": [a]}))
 }
 
 /// The open question of `lmc revert`: first whether to record it, then what would have caught it.

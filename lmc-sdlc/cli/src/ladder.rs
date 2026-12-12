@@ -62,8 +62,15 @@ pub struct Ladder {
 }
 
 impl Ladder {
+    /// The ladder, or why lmc cannot read it. A ladder lmc cannot read is not an empty one: its
+    /// guards and limits would be gone.
+    pub fn read(ctx: &Ctx) -> Res<Ladder> {
+        ctx.load_own(LADDER)
+    }
+
+    /// The ladder of a command, which `main` let run because `read` passed.
     pub fn load(ctx: &Ctx) -> Ladder {
-        ctx.load_own(LADDER).unwrap_or_default()
+        Ladder::read(ctx).unwrap_or_default()
     }
 
     pub fn limit(&self, key: &str) -> f64 {
@@ -358,7 +365,7 @@ pub fn cmd_ladder(ctx: &Ctx, args: &[String]) -> Res<Value> {
 pub fn confirm(ctx: &Ctx, st: &mut State) -> Res<()> {
     let memo = st.memo.take().unwrap_or_default();
     let (key, value) = memo.split_once(' ').unwrap_or_default();
-    let mut ladder = Ladder::load(ctx);
+    let mut ladder = Ladder::read(ctx)?;
     ladder.change(key, value)?;
     ctx.save_own(LADDER, &ladder)?;
     ctx.record(

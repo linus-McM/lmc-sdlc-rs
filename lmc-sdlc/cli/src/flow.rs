@@ -1194,9 +1194,11 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
         ctx.save(&st)?;
         return Ok(verdict(&st, vec![a]));
     }
-    if let Some(a) = crate::signals::revert_ask(ctx, &mut st)
-        .or_else(|| crate::impossible::cause_ask(ctx, &mut st))
-    {
+    if let Some(a) = desk_ask(ctx)? {
+        ctx.save(&st)?;
+        return Ok(verdict(&st, vec![a]));
+    }
+    if let Some(a) = crate::impossible::cause_ask(ctx, &mut st) {
         ctx.save(&st)?;
         return Ok(verdict(&st, vec![a]));
     }
@@ -2609,7 +2611,11 @@ fn record_irreversible(ctx: &Ctx, st: &State, led: &[Value], id: &str, human: bo
         let confirmed = led
             .iter()
             .rev()
-            .find(|r| r["gate"] == "human" && r["kind"] == "manual" && r["detail"] == "Done")
+            .find(|r| {
+                r["gate"] == "human"
+                    && (r["kind"] == "manual" || r["kind"] == "lead")
+                    && r["detail"] == "Done"
+            })
             .filter(|_| human)
             .map(|r| r["seq"].clone());
         let question = plan::rule_question(&a.action);
@@ -4578,11 +4584,18 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<Option<Stri
                         words => words.to_string(),
                     };
                     let said = format!("The human judged {} as not met: {said}", r.id);
-                    for t in plan.tasks.iter().filter(|t| t.req.contains(&r.id)) {
+                    let cited = plan.tasks.iter().filter(|t| t.req.contains(&r.id));
+                    for t in cited.clone() {
                         bounce(ctx, st, &t.id, &said);
                         st.tasks.get_mut(&t.id).unwrap().decision = Some(said.clone());
                     }
-                    st.phase = "building".into();
+                    if cited.count() > 0 {
+                        st.phase = "building".into();
+                    } else {
+                        // No task cites a global requirement: the human's words change the plan.
+                        withdraw(ctx, st);
+                        add_change(ctx, st, &said);
+                    }
                 }
                 None => {}
             }
@@ -5140,6 +5153,21 @@ const CONFIRM: [(&str, &str, &str, &str); 3] = [
         "Write IMPOSSIBLE.md",
     ),
 ];
+
+/// The desk's open question about a revert or the impossible list, asked again with the next
+/// step of any feature. The questions of `lmc ladder set` and `lmc init` come from those commands.
+fn desk_ask(ctx: &Ctx) -> Res<Option<Value>> {
+    let (desk, mut st) = ctx.desk();
+    let a = match st.pending.as_ref().map(|p| p.kind.as_str()) {
+        Some("export") => Some(confirm_ask(&desk, &mut st, "export")),
+        Some("revert" | "caught") | None => crate::signals::revert_ask(&desk, &mut st),
+        Some(_) => None,
+    };
+    if a.is_some() {
+        desk.save(&st)?;
+    }
+    Ok(a)
+}
 
 pub(crate) fn confirm_ask(ctx: &Ctx, st: &mut State, kind: &str) -> Value {
     let (_, prompt, yes, does) = CONFIRM

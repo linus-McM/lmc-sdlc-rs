@@ -210,7 +210,9 @@ fn main() {
                         // Several features and no name: `lmc status` says what each waits on.
                         let all = name == "status" && feature.is_none() && ctx.active().len() > 1;
                         let f = if all { streams::cmd_waiting } else { *f };
-                        bound(ctx, name, feature.as_deref()).and_then(|ctx| f(&ctx, &rest))
+                        ladder::Ladder::read(&ctx)
+                            .and_then(|_| bound(ctx, name, feature.as_deref()))
+                            .and_then(|ctx| f(&ctx, &rest))
                     }
                     .unwrap_or_else(|b| {
                         let mut v = json!({"ok": false, "reason": b.reason});

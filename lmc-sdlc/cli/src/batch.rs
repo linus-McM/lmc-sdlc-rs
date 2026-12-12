@@ -2,7 +2,7 @@
 //! requirement and one task. An item that reaches the return cap is parked, and the human ships
 //! without it, retries it or replans.
 
-use crate::ctx::{io, last, Ctx, Res, State};
+use crate::ctx::{fail, io, last, Ctx, Res, State};
 use crate::decide;
 use crate::flow::n;
 use crate::plan::{Out, Plan, Task};
@@ -297,24 +297,32 @@ fn restore(ctx: &Ctx, st: &State, led: &[Value], gone: &[&str], file: &str) -> R
         // work, which stays as it is.
         (None, _) if st.earlier.iter().any(|f| f == file) => return Ok(()),
         (None, None) => return Ok(()),
-        (None, Some(head)) => Some(format!("{head}:{file}")),
-    };
-    let bytes = object.and_then(|o| {
-        let got = Command::new("git")
-            .args(["cat-file", "blob", &o])
-            .current_dir(&ctx.tree)
-            .output()
-            .ok()?;
-        got.status.success().then_some(got.stdout)
-    });
-    let path = ctx.tree.join(file);
-    match bytes {
-        Some(b) => io(&format!("restore {file}"), fs::write(path, b)),
-        None => {
-            let _ = fs::remove_file(path);
-            Ok(())
+        // `file` is relative to the project's folder, which may sit below the top of the
+        // repository. When git cannot say whether the commit has the file, the file stays.
+        (None, Some(head)) => {
+            let listed = ["ls-tree", "--name-only", head, "--", file];
+            let Some(found) = ctx.git_in(&ctx.tree, &listed) else {
+                return Ok(());
+            };
+            (!found.trim().is_empty()).then(|| format!("{head}:./{file}"))
         }
+    };
+    let path = ctx.tree.join(file);
+    let Some(object) = object else {
+        let _ = fs::remove_file(path);
+        return Ok(());
+    };
+    let got = io(
+        "run git",
+        Command::new("git")
+            .args(["cat-file", "blob", &object])
+            .current_dir(&ctx.tree)
+            .output(),
+    )?;
+    if !got.status.success() {
+        return fail(format!("git has no {object}: {file} is not restored"));
     }
+    io(&format!("restore {file}"), fs::write(path, got.stdout))
 }
 
 /// `Ship without them` (BT-9): each parked item leaves the batch and goes on the impossible list

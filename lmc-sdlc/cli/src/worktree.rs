@@ -433,10 +433,16 @@ pub fn list(ctx: &Ctx, w: &mut Worktree) -> Res<()> {
     Ok(())
 }
 
-/// The feature ended: lmc takes the folder back out of the settings, if it put it there. The
-/// worktree itself stays, because the human commits in it.
+/// The feature ended: lmc takes its folder, and the folder of every variant of its experiment,
+/// back out of the settings, if it put them there. The worktrees stay, because the human commits
+/// in them.
 pub fn release(ctx: &Ctx, st: &mut State) {
-    if let Some(w) = st.worktree.as_mut() {
+    let variants = st
+        .exp
+        .iter_mut()
+        .flat_map(|e| e.trees.values_mut())
+        .map(|t| &mut t.worktree);
+    for w in st.worktree.iter_mut().chain(variants) {
         unlist(ctx, w);
     }
 }

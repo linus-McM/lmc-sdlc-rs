@@ -174,6 +174,12 @@ fn model_of(plan: &Plan) -> String {
     plan.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into())
 }
 
+/// The id of the entry of `task` in the feature `slug`.
+fn entry_id(slug: &str, task: &str) -> String {
+    let room = 47usize.saturating_sub(task.len());
+    slugify(&format!("{}-{task}", slugify(slug, room)), 48)
+}
+
 /// An entry for each task of the approved plan that sits at the return cap now.
 pub fn stuck(ctx: &Ctx, st: &State, plan: &Plan) -> Vec<Entry> {
     let led = ctx.ledger_of(&st.slug);
@@ -188,7 +194,7 @@ pub fn stuck(ctx: &Ctx, st: &State, plan: &Plan) -> Vec<Entry> {
         })
         .filter_map(|(id, s)| Some((id, s, plan.task(id)?)))
         .map(|(id, s, t)| Entry {
-            id: slugify(&format!("{}-{id}", st.slug), 48),
+            id: entry_id(&st.slug, id),
             state: "open".into(),
             cause: None,
             feature: st.slug.clone(),
@@ -219,7 +225,9 @@ pub fn stuck(ctx: &Ctx, st: &State, plan: &Plan) -> Vec<Entry> {
 /// entry again, the task is one more run of that entry.
 pub fn keep(ctx: &Ctx, st: &State, stuck: Vec<Entry>) {
     let mut all = entries(ctx);
-    for new in stuck {
+    // A feature that tried an entry again adds one run to it, however many of its tasks are stuck.
+    let rerun = all.iter().any(|e| e.id == st.slug);
+    for new in stuck.into_iter().take(if rerun { 1 } else { usize::MAX }) {
         let e = match all.iter_mut().find(|e| e.id == st.slug || e.id == new.id) {
             Some(e) => {
                 e.state = "open".into();
@@ -262,6 +270,7 @@ pub fn solved(ctx: &Ctx, st: &State, plan: &Plan) {
 /// The question about the first entry that has no cause yet.
 pub fn cause_ask(ctx: &Ctx, st: &mut State) -> Option<Value> {
     let e = entries(ctx).into_iter().find(|e| e.cause.is_none())?;
+    st.memo = Some(e.id.clone());
     Some(crate::decide::ask(
         ctx,
         st,
@@ -280,8 +289,12 @@ pub fn cause_ask(ctx: &Ctx, st: &mut State) -> Option<Value> {
 }
 
 /// The human named the cause of the entry that `cause_ask` asked about.
-pub fn caused(ctx: &Ctx, st: &State, cause: &str) {
-    if let Some(mut e) = entries(ctx).into_iter().find(|e| e.cause.is_none()) {
+pub fn caused(ctx: &Ctx, st: &mut State, cause: &str) {
+    let asked = st.memo.take();
+    if let Some(mut e) = entries(ctx)
+        .into_iter()
+        .find(|e| Some(&e.id) == asked.as_ref())
+    {
         e.cause = Some(cause.into());
         save(ctx, st, &e, "pass", &format!("cause: {cause}"));
     }
@@ -379,18 +392,23 @@ pub fn cmd_impossible(ctx: &Ctx, args: &[String]) -> Res<Value> {
         }
         ["show", id] => Ok(json!({"ok": true, "entry": find(ctx, id)?})),
         ["export"] => {
-            let Some(mut st) = ctx.state().ok().filter(|_| list(ctx).is_some()) else {
+            if list(ctx).is_none() {
                 return fail("the impossible list is empty");
-            };
-            if st.phase != "done" {
+            }
+            if let Some((_, active)) = ctx.active().first() {
                 return fail(format!(
                     "{} is active: export the impossible list when no feature runs",
-                    st.title
+                    active.title
                 ));
             }
-            let a = flow::confirm_ask(ctx, &mut st, "export");
-            ctx.save(&st)?;
-            Ok(flow::verdict(&st, vec![a]))
+            // The list belongs to no feature: the desk asks.
+            let (desk, mut st) = ctx.desk();
+            if st.pending.as_ref().is_some_and(|p| p.kind != "export") {
+                return fail("a decision is open: answer it first");
+            }
+            let a = flow::confirm_ask(&desk, &mut st, "export");
+            desk.save(&st)?;
+            Ok(json!({"ok": true, "actions": [a]}))
         }
         ["rerun", id, words @ ..] => {
             let mut e = find(ctx, id)?;
@@ -402,8 +420,11 @@ pub fn cmd_impossible(ctx: &Ctx, args: &[String]) -> Res<Value> {
             io("write spec", fs::write(&spec, rerun_spec(&e)))?;
             let init = [spec.display().to_string(), "--slug".into(), id.to_string()];
             let v = flow::cmd_init(ctx, &init)?;
-            let st = ctx.state()?;
-            save(ctx, &st, &e, "pass", "run again");
+            // `init` may ask first and start nothing: the run is recorded when the feature starts.
+            if let Some(slug) = v["slug"].as_str() {
+                let st = ctx.resolve(Some(slug))?.state()?;
+                save(ctx, &st, &e, "pass", "run again");
+            }
             Ok(v)
         }
         _ => fail("usage: lmc impossible [show <id> | rerun <id> [better input] | export]"),
@@ -420,5 +441,16 @@ mod tests {
         assert!(outdated("claude-opus-4", crate::VERSION));
         assert!(outdated(DEFAULT_MODEL, "0.0.9"));
         assert!(!outdated(DEFAULT_MODEL, "99.0.0"));
+    }
+
+    #[test]
+    fn an_entry_id_names_the_task_under_a_slug_of_any_length() {
+        assert_eq!(entry_id("add-greeting", "T1"), "add-greeting-t1");
+        let long = "a".repeat(48);
+        assert_eq!(entry_id(&long, "T1"), format!("{}-t1", "a".repeat(45)));
+        assert_eq!(
+            entry_id(&format!("{}-tail", "a".repeat(42)), "T12"),
+            format!("{}-t12", "a".repeat(42))
+        );
     }
 }

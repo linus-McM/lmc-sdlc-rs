@@ -7109,7 +7109,12 @@ fn session_start_builds_then_passes_the_event_on() {
     Command::new("chmod").arg("755").arg(&b).status().unwrap();
     let piped = format!("printf '%s' '{{\"source\":\"resume\"}}' | {{ {cmd}; }}");
     let (code, out, _) = p.run(&["sh", "-c", &piped], &p.project);
-    assert_eq!((code, out.as_str()), (0, ""), "{cmd}");
+    // What the hook prints is for the session: the lines of the impossible list and the streams.
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "stand-in hook session-start\n"),
+        "{cmd}"
+    );
     assert_eq!(fs::read_to_string(&got).unwrap(), "{\"source\":\"resume\"}");
     assert!(!p.calls().contains("cargo"), "a fresh binary is not built");
 }
@@ -11347,16 +11352,12 @@ fn a_batch_plan_accounts_for_every_item_of_the_spec() {
     assert!(p.contains("a batch has no `irreversible` entry"), "{p}");
 }
 
-/// AT-BT2, AT-BT3, AT-BT4, BT-6 to BT-10: an item at the return cap is parked with what builds on
-/// it and no question is asked while other items run; `Ship without them` puts its files back,
-/// and the release note lists what shipped.
-#[test]
-fn a_batch_parks_an_item_at_the_return_cap_and_ships_without_it() {
+/// A batch of six items, built until T2 and T4 are parked and lmc asks how to go on.
+fn two_parked(r: &Repo) -> Value {
     let items = ["one", "two", "three", "four", "five", "six"];
-    let r = Repo::new();
     r.write("f2.sh", "echo old\n");
-    commit_all(&r);
-    batch(&r, &items);
+    commit_all(r);
+    batch(r, &items);
     let out = json!([{"item": "six", "reason": "vague", "quadrant": "human-time"}]);
     let mut plan = batch_plan(&items, 5, out);
     plan["tier"] = json!(1);
@@ -11373,7 +11374,7 @@ fn a_batch_parks_an_item_at_the_return_cap_and_ships_without_it() {
         ),
         "{q}"
     );
-    let md = work_file(&r, "plan.md");
+    let md = work_file(r, "plan.md");
     assert!(md.contains("\n- Item: - two\n"), "{md}");
     assert!(
         md.contains("\n## Left out\n\n- six (vague, human-time)\n"),
@@ -11393,7 +11394,7 @@ fn a_batch_parks_an_item_at_the_return_cap_and_ships_without_it() {
             assert_eq!(r.lmc(&["task", "check", t])["ok"], true);
         }
         r.lmc(&["next"]);
-        fail_review(&r, "T2", finding.clone());
+        fail_review(r, "T2", finding.clone());
         if let Some(t) = beside {
             r.review(t, "PASS", &[]);
         }
@@ -11401,7 +11402,7 @@ fn a_batch_parks_an_item_at_the_return_cap_and_ships_without_it() {
     }
     // T5 is still in review: the batch goes on, and nobody is asked.
     assert!(!is_decision(&v), "{v}");
-    let led = ledger(&r);
+    let led = ledger(r);
     let parks = rows(&led, "item-park");
     assert_eq!(parks.len(), 2, "{led:?}");
     assert_eq!(parks[0]["task"], "T2", "{led:?}");
@@ -11419,6 +11420,16 @@ fn a_batch_parks_an_item_at_the_return_cap_and_ships_without_it() {
         ),
         "{q}"
     );
+    v
+}
+
+/// AT-BT2, AT-BT3, AT-BT4, BT-6 to BT-10: an item at the return cap is parked with what builds on
+/// it and no question is asked while other items run; `Ship without them` puts its files back,
+/// and the release note lists what shipped.
+#[test]
+fn a_batch_parks_an_item_at_the_return_cap_and_ships_without_it() {
+    let r = Repo::new();
+    let v = two_parked(&r);
     r.answer(&v, "Ship without them");
     assert_eq!(
         fs::read_to_string(r.root.join("f2.sh")).unwrap(),
@@ -12667,4 +12678,290 @@ fn a_stretch_list_lmc_cannot_read_is_not_overwritten() {
     let r = Repo::new();
     stretch(&r);
     not_overwritten(&r, "stretch.json", &[&["stretch", "roadmap.md"]]);
+}
+
+/// The cause goes to the entry the question named, whatever the list holds when the answer comes.
+#[test]
+fn a_cause_goes_to_the_entry_the_question_named() {
+    let r = Repo::new();
+    let v = to_return_cap(&r, json!({}));
+    r.answer(&v, "Abandon");
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains("[lmc cause-"), "{v}");
+    // Another entry arrives before the answer, and sorts first.
+    let mut earlier = entry(&r);
+    earlier["id"] = json!("a-earlier-t1");
+    fs::write(
+        r.root.join("lmc/impossible/a-earlier-t1.json"),
+        earlier.to_string(),
+    )
+    .unwrap();
+    r.answer(&v, "Vague goal");
+    assert_eq!(entry(&r)["cause"], "Vague goal");
+    let earlier = r.lmc(&["impossible", "show", "a-earlier-t1"]);
+    assert_eq!(earlier["entry"]["cause"], json!(null), "{earlier}");
+}
+
+/// The questions of `lmc revert` belong to no feature: with several features active they are
+/// asked, and the second one comes with the next step of any feature.
+#[test]
+fn a_revert_is_reported_while_several_features_run() {
+    let r = Repo::with_worktree();
+    two_streams(&r);
+    let v = r.lmc(&["revert", "f0"]);
+    assert!(question(&v).contains("[lmc revert-"), "{v}");
+    r.answer(&v, "Reverted");
+    let v = r.lmc(&["next", "--stage", "plan", "--feature", "other"]);
+    assert!(question(&v).contains("[lmc caught-"), "{v}");
+    r.answer(&v, "No check");
+    let led = ledger(&r);
+    let reverts = rows(&led, "revert");
+    assert_eq!(reverts.len(), 1, "{reverts:?}");
+    assert_eq!(reverts[0]["job"], "f0");
+    assert_eq!(reverts[0]["how"], "human");
+    let v = r.lmc(&["next", "--stage", "plan", "--feature", "other"]);
+    assert!(!v.to_string().contains("[lmc caught-"), "{v}");
+}
+
+/// The impossible list is exported when no feature runs, whichever state file the active one has.
+#[test]
+fn the_impossible_list_is_not_exported_while_a_stream_runs() {
+    let r = Repo::with_worktree();
+    on_rung_5(&r);
+    let v = to_return_cap(&r, json!({}));
+    r.write("other.md", "# Other\n\nGreet too.\n");
+    let other = r.lmc(&["init", "other.md"]);
+    assert_eq!(other["slug"], "other", "{other}");
+    r.answer(&v, "Abandon");
+    let v = r.lmc(&["impossible", "export"]);
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(
+        v["reason"].as_str().unwrap().contains("Other is active"),
+        "{v}"
+    );
+}
+
+/// A ladder lmc cannot read is not an empty ladder: its guards and limits would be gone.
+#[test]
+fn a_ladder_lmc_cannot_read_stops_every_command() {
+    let r = Repo::new();
+    ladder_set(&r, "ci", "yes");
+    fs::write(r.root.join(".checkpoint/ladder.json"), "{ not json").unwrap();
+    for call in [&["init", "spec.md"][..], &["status"], &["next"]] {
+        let v = r.lmc(call);
+        assert_eq!(v["ok"], false, "{call:?}: {v}");
+        assert!(
+            v["reason"]
+                .as_str()
+                .unwrap()
+                .contains(".checkpoint/ladder.json is not what lmc wrote"),
+            "{call:?}: {v}"
+        );
+    }
+    assert!(!r.root.join("lmc/add-greeting").exists());
+}
+
+/// No task cites a global requirement: when the human judges it as not met, their words change
+/// the plan.
+#[test]
+fn a_global_requirement_judged_as_not_met_changes_the_plan() {
+    let r = Repo::new();
+    r.approved(json!({"requirements": [
+        {"id": "R1", "text": "greet reads well", "verify": "human", "global": true,
+         "judged_by": "Run greet.sh: the greeting is one friendly line."},
+        {"id": "R2", "text": "greet exits 0"}],
+        "tasks": [{"id": "T1", "title": "write greet", "req": ["R2"], "files": ["greet.sh"], "check": "test -f greet.sh"}],
+        "exposure": exposure("sh greet.sh off"), "keep": keep(None)}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains("[lmc judge-"), "{v}");
+    r.answer(&v, "the greeting shouts");
+    assert_eq!(r.lmc(&["status"])["phase"], "planning");
+    let led = ledger(&r);
+    let change = rows(&led, "change");
+    assert_eq!(change.len(), 1, "{change:?}");
+    assert_eq!(
+        change[0]["detail"],
+        "The human judged R1 as not met: the greeting shouts"
+    );
+}
+
+/// `lmc impossible rerun` records the run when the feature starts, and for that feature.
+#[test]
+fn a_rerun_that_waits_on_the_inventory_question_records_no_run() {
+    let r = Repo::new();
+    write_ledger(
+        &r,
+        &[
+            row("08:00:00", "f0", "init", "pass", json!({})),
+            row("09:00:00", "f0", "verify", "pass", json!({})),
+        ],
+    );
+    let v = r.lmc(&["init", "spec.md"]);
+    r.answer(&v, "Start");
+    let v = to_return_cap(&r, json!({}));
+    r.answer(&v, "Abandon");
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "Vague goal");
+    let again = || -> Vec<Value> {
+        ledger(&r)
+            .iter()
+            .filter(|l| l["gate"] == "impossible" && l["detail"] == "run again")
+            .map(|l| l["job"].clone())
+            .collect()
+    };
+    let rerun = ["impossible", "rerun", ENTRY, "Print hello with echo."];
+    let v = r.lmc(&rerun);
+    assert!(question(&v).contains("[lmc start-"), "{v}");
+    assert!(again().is_empty(), "{:?}", again());
+    r.answer(&v, "Start");
+    let v = r.lmc(&rerun);
+    assert_eq!(v["slug"], ENTRY, "{v}");
+    assert_eq!(again(), [json!(ENTRY)]);
+}
+
+/// A feature that tried an entry again and got stuck is one more run of that entry, however many
+/// of its tasks are stuck.
+#[test]
+fn a_rerun_with_two_stuck_tasks_is_one_more_run_of_its_entry() {
+    let r = Repo::new();
+    let v = to_return_cap(&r, json!({}));
+    r.answer(&v, "Abandon");
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "Vague goal");
+    r.lmc(&["impossible", "rerun", ENTRY]);
+    let mut plan = json!({
+        "title": "two files", "tier": 1,
+        "requirements": [{"id": "R1", "text": "a is there"}, {"id": "R2", "text": "b is there"}],
+        "tasks": [
+            {"id": "T1", "title": "write a", "req": ["R1"], "files": ["a.sh"], "check": "test -f a.sh"},
+            {"id": "T2", "title": "write b", "req": ["R2"], "files": ["b.sh"], "check": "test -f b.sh"}
+        ],
+        "checks": ["test -f a.sh"], "questions": []
+    });
+    complete(&mut plan);
+    fs::write(
+        r.root.join("lmc").join(ENTRY).join("plan.json"),
+        plan.to_string(),
+    )
+    .unwrap();
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    r.write("a.sh", "x\n");
+    r.write("b.sh", "x\n");
+    r.lmc(&["next"]);
+    let mut v = json!(null);
+    for _ in 0..3 {
+        for t in ["T1", "T2"] {
+            r.lmc(&["task", "check", t]);
+        }
+        r.lmc(&["next"]);
+        for (t, f) in [("T1", "a.sh"), ("T2", "b.sh")] {
+            fail_review(
+                &r,
+                t,
+                json!([{"severity": "important", "problem": "The file says nothing.", "path": f, "line": 1}]),
+            );
+        }
+        v = r.lmc(&["next"]);
+    }
+    assert!(question(&v).starts_with("2 tasks are stuck:"), "{v}");
+    r.answer(&v, "Abandon");
+    let e = entry(&r);
+    assert_eq!(e["runs"].as_array().unwrap().len(), 2, "{e}");
+}
+
+/// An abandoned experiment takes its variants' worktrees back out of the settings.
+#[test]
+fn an_abandoned_experiment_unlists_the_worktrees_of_its_variants() {
+    let r = experiment();
+    r.plan(experiment_plan(&["V1", "V2"], funnel(false, None)));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    r.lmc(&["next"]);
+    let listed = || listed_folders(&r).to_string();
+    assert!(listed().contains("exp-add-greeting-V1"), "{}", listed());
+    let v = r.lmc(&["abandon"]);
+    r.answer(&v, "Abandon");
+    assert!(!listed().contains("exp-add-greeting-"), "{}", listed());
+}
+
+/// The project is a folder below the top of its repository: an ejected item's file goes back to
+/// the approved commit, as the project's folder names it.
+#[test]
+fn an_ejected_file_goes_back_in_a_project_below_the_top_of_its_repository() {
+    let r = Repo::new();
+    fs::remove_dir_all(r.root.join(".git")).unwrap();
+    Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&r._tmp.0)
+        .status()
+        .unwrap();
+    let v = two_parked(&r);
+    r.answer(&v, "Ship without them");
+    assert_eq!(
+        fs::read_to_string(r.root.join("f2.sh")).unwrap(),
+        "echo old\n"
+    );
+}
+
+/// An experiment whose variants passed their checks is in its funnel: nobody owes it a signature.
+#[test]
+fn an_experiment_in_its_funnel_is_not_waiting_for_a_signature() {
+    let r = Repo::new();
+    write_ledger(
+        &r,
+        &[
+            row("08:00:00", "f0", "init", "pass", json!({})),
+            row(
+                "09:00:00",
+                "f0",
+                "verify",
+                "pass",
+                json!({"variants": ["V1", "V2"]}),
+            ),
+        ],
+    );
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(v["slug"], "add-greeting", "{v}");
+}
+
+/// The row of an irreversible action names the human's "Done", for a lead step too.
+#[test]
+fn an_irreversible_lead_step_names_the_humans_confirmation() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let mut plan = lead_plan();
+    plan["tier"] = json!(2);
+    plan["irreversible"] =
+        json!([{"action": "fetch the key", "rule": "deny Bash(sh fetch-key.sh:*)", "task": "T3"}]);
+    r.plan(plan);
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert!(question(&v).contains("[lmc lead-"), "{v}");
+    r.write("key.txt", "k\n");
+    r.answer(&v, "Done");
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["task", "check", "T3"])["ok"], true);
+    r.lmc(&["next"]);
+    r.review("T3", "PASS", &[]);
+    r.lmc(&["next"]);
+    let led = ledger(&r);
+    let done = rows(&led, "irreversible");
+    assert_eq!(done.len(), 1, "{led:?}");
+    let confirmed = led
+        .iter()
+        .rev()
+        .find(|l| l["gate"] == "human" && l["kind"] == "lead")
+        .unwrap();
+    assert_eq!(done[0]["confirmed"], confirmed["seq"], "{done:?}");
 }

@@ -879,11 +879,7 @@ fn conclude(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<()> {
         );
         io("write winner-spec.md", fs::write(work.join(WINNER), text))?;
     }
-    let e = exp(st);
-    e.winner = winner.map(|w| w.id);
-    for t in e.trees.values_mut() {
-        crate::worktree::unlist(ctx, &mut t.worktree);
-    }
+    exp(st).winner = winner.map(|w| w.id);
     crate::flow::finish(ctx, st);
     Ok(())
 }
