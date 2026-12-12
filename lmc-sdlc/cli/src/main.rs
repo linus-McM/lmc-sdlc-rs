@@ -4,6 +4,7 @@
 //! returns the exact actions to perform (spawn an agent, invoke a skill, ask the human, run a
 //! command, wait for the human, or done). `lmc hook <event>` runs the Claude Code gates.
 
+mod batch;
 mod ctx;
 mod decide;
 mod diagram;

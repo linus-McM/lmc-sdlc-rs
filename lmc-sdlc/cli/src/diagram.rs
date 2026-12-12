@@ -21,11 +21,12 @@ const PHASES: [(&str, &str); 8] = [
 /// How a file laid out by lmc starts. Any other drawing was made by the drawio skill or by hand.
 pub const LMC_HOST: &str = r#"<mxfile host="lmc">"#;
 
-const STATUS: [(&str, &str, &str); 5] = [
+const STATUS: [(&str, &str, &str); 6] = [
     ("pending", "#f5f5f5", "#666666"),
     ("in_progress", "#dae8fc", "#6c8ebf"),
     ("passed", "#d5e8d4", "#82b366"),
     ("escalated", "#ffe6cc", "#d79b00"),
+    ("parked", "#ffe6cc", "#d79b00"),
     ("blocked", "#f8cecc", "#b85450"),
 ];
 

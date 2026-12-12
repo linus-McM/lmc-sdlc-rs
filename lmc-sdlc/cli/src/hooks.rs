@@ -526,11 +526,13 @@ fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<Str
     if let Some(why) = gate_owned(&r) {
         return Some((why, None));
     }
-    if r == format!("{work}{}", crate::keep::LEARNING) {
-        return Some((
-            "learning.md holds the human's words: only lmc writes it".into(),
-            None,
-        ));
+    let own = [
+        crate::keep::LEARNING,
+        crate::batch::RELEASE,
+        crate::batch::EJECTED,
+    ];
+    if let Some(name) = own.iter().find(|f| r == format!("{work}{f}")) {
+        return Some((format!("{name} is lmc's record: only lmc writes it"), None));
     }
     if before_approval && !r.starts_with(&format!("{WORK}/")) {
         return Some((no_code_yet(), Some(r)));

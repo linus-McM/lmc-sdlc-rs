@@ -74,6 +74,9 @@ pub struct Task {
     /// Files the check writes, such as a screenshot or a report. A passing check must leave each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
+    /// A batch task builds one item: its line of the spec's list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
 }
 
 impl Task {
@@ -346,6 +349,26 @@ pub struct Plan {
     pub exposure: Option<Exposure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep: Option<Keep>,
+    /// A batch: the items of the spec that the plan leaves out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage: Option<Triage>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Triage {
+    #[serde(default)]
+    pub out: Vec<Out>,
+}
+
+/// An item a batch leaves out: its line of the spec, why, and its quadrant of the routing grid.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Out {
+    #[serde(default)]
+    pub item: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub quadrant: String,
 }
 
 /// How the change reaches its first users. lmc runs the two checks at verify (`X1`, `X2`) and
@@ -421,6 +444,21 @@ pub struct BaselineCheck {
 impl Plan {
     pub fn task(&self, id: &str) -> Option<&Task> {
         self.tasks.iter().find(|t| t.id == id)
+    }
+
+    pub fn is_batch(&self) -> bool {
+        self.kind.as_deref() == Some("batch")
+    }
+
+    /// The plan without the tasks a batch ejected, and without the requirements only they cite.
+    pub fn without(mut self, ids: &[String]) -> Plan {
+        if !ids.is_empty() {
+            self.tasks.retain(|t| !ids.contains(&t.id));
+            let tasks = &self.tasks;
+            self.requirements
+                .retain(|r| r.global || tasks.iter().any(|t| t.req.contains(&r.id)));
+        }
+        self
     }
 
     pub fn tier(&self) -> i64 {
@@ -1520,6 +1558,9 @@ pub fn render_md(p: &Plan, title: &str, answers: &BTreeMap<String, Answer>) -> S
     for t in &p.tasks {
         l.extend([format!("### {} {}", t.id, t.title), String::new()]);
         l.push(format!("- Requirements: {}", t.req.join(", ")));
+        if let Some(item) = &t.item {
+            l.push(format!("- Item: {item}"));
+        }
         if t.by_human() {
             l.push(
                 "- Done by: you. No agent is sent: lmc asks you to do the step, then runs the check."
@@ -1550,6 +1591,12 @@ pub fn render_md(p: &Plan, title: &str, answers: &BTreeMap<String, Answer>) -> S
         }
         l.extend(["- Check:".into(), String::new()]);
         l.extend(fenced(&t.check));
+    }
+    if let Some(t) = p.triage.as_ref().filter(|t| !t.out.is_empty()) {
+        l.extend(["## Left out".into(), String::new()]);
+        let line = |o: &Out| format!("- {} ({}, {})", o.item, o.reason, o.quadrant);
+        l.extend(t.out.iter().map(line));
+        l.push(String::new());
     }
     l.extend(["## Final checks".into(), String::new()]);
     for (i, c) in p.checks.iter().enumerate() {

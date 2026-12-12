@@ -183,7 +183,9 @@ pub fn stuck(ctx: &Ctx, st: &State, plan: &Plan) -> Vec<Entry> {
         .unwrap_or_default();
     st.tasks
         .iter()
-        .filter(|(_, s)| s.status == "escalated")
+        .filter(|(_, s)| {
+            s.status == "escalated" || (s.status == "parked" && s.returns >= RETURNS_CAP)
+        })
         .filter_map(|(id, s)| Some((id, s, plan.task(id)?)))
         .map(|(id, s, t)| Entry {
             id: slugify(&format!("{}-{id}", st.slug), 48),

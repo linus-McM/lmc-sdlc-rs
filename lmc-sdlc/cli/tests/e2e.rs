@@ -11261,3 +11261,217 @@ fn a_removal_is_signed_off_as_its_tier_asks() {
     assert_eq!(kill[0]["on_time"], true, "{led:?}");
     assert_eq!(rows(&led, "approve").len(), 1, "{led:?}");
 }
+
+// ---------------------------------------------------------------- spec 04, increment 7
+
+/// A project on rung 10 and a batch spec of `items`, begun as a batch.
+fn batch(r: &Repo, items: &[&str]) {
+    write_ledger(r, &finished("f0"));
+    for key in ["ci", "preview", "flags", "criteria"] {
+        ladder_set(r, key, "yes");
+    }
+    ladder_set(r, "guard.contract", "sh contract.sh");
+    r.write("contract.sh", "exit 0\n");
+    let list: String = items.iter().map(|i| format!("- {i}\n")).collect();
+    r.write("spec.md", &format!("# Add greeting\n\n{list}"));
+    let v = r.lmc(&["init", "spec.md", "--kind", "batch"]);
+    assert_eq!(v["ok"], true, "{v}");
+}
+
+/// A batch plan that builds the first `built` items, item k in `f<k>.sh`, and leaves `out` out.
+fn batch_plan(items: &[&str], built: usize, out: Value) -> Value {
+    let ids = 1..=built;
+    let reqs: Vec<Value> = ids
+        .clone()
+        .map(|k| json!({"id": format!("R{k}"), "text": format!("Shipped: {}", items[k - 1])}))
+        .collect();
+    let tasks: Vec<Value> = ids
+        .map(|k| {
+            json!({"id": format!("T{k}"), "title": format!("item {k}"), "req": [format!("R{k}")],
+                   "item": format!("- {}", items[k - 1]), "files": [format!("f{k}.sh")],
+                   "check": format!("grep -q new f{k}.sh")})
+        })
+        .collect();
+    json!({"kind": "batch", "requirements": reqs, "tasks": tasks, "checks": ["sh contract.sh"],
+           "triage": {"out": out}})
+}
+
+/// AT-BT1, BT-2, BT-4: every item of the spec's list is built once or triaged out with a reason.
+#[test]
+fn a_batch_plan_accounts_for_every_item_of_the_spec() {
+    let items = ["one", "two", "three", "four", "five", "six"];
+    let r = Repo::new();
+    batch(&r, &items);
+    let out = json!([{"item": "five", "reason": "vague", "quadrant": "human-time"}]);
+    assert!(prompt(&r.lmc(&["next"])).contains("\nKind: batch. "));
+    r.plan(batch_plan(&items, 4, out));
+    let p = prompt(&r.lmc(&["next"]));
+    assert!(
+        p.contains("item 6 is neither built nor triaged out: six"),
+        "{p}"
+    );
+    assert!(!p.contains("item 5"), "{p}");
+
+    let r = Repo::new();
+    batch(&r, &items[..2]);
+    let out = json!([{"item": "two", "reason": "boring", "quadrant": "batch"},
+                     {"item": "seven", "reason": "vague", "quadrant": "batch"}]);
+    r.plan(batch_plan(&items, 2, out));
+    let p = prompt(&r.lmc(&["next"]));
+    assert!(p.contains("item 2 appears 2 times in the plan: two"), "{p}");
+    assert!(
+        p.contains("triage.out \"two\": `reason` is one of hard-to-verify, high-risk"),
+        "{p}"
+    );
+    assert!(
+        p.contains("triage.out: \"seven\" is not an item of spec.md's list"),
+        "{p}"
+    );
+
+    // BT-5: a batch is routine work that a check proves, with no step for the human.
+    let r = Repo::new();
+    batch(&r, &items[..2]);
+    let mut plan = batch_plan(&items, 2, json!([]));
+    plan["requirements"][0]["verify"] = json!("signal");
+    plan["tasks"][1]["by"] = json!("human");
+    plan["tasks"][1]["notes"] = json!("Run `sh two.sh`.");
+    plan["irreversible"] =
+        json!([{"action": "email the customer", "rule": "ask Bash(mail *)", "task": null}]);
+    r.plan(plan);
+    let p = prompt(&r.lmc(&["next"]));
+    assert!(
+        p.contains("R1: a check proves every requirement of a batch"),
+        "{p}"
+    );
+    assert!(p.contains("T2: a batch has no step for the human"), "{p}");
+    assert!(p.contains("a batch has no `irreversible` entry"), "{p}");
+}
+
+/// AT-BT2, AT-BT3, AT-BT4, BT-6 to BT-10: an item at the return cap is parked with what builds on
+/// it and no question is asked while other items run; `Ship without them` puts its files back,
+/// and the release note lists what shipped.
+#[test]
+fn a_batch_parks_an_item_at_the_return_cap_and_ships_without_it() {
+    let items = ["one", "two", "three", "four", "five", "six"];
+    let r = Repo::new();
+    r.write("f2.sh", "echo old\n");
+    commit_all(&r);
+    batch(&r, &items);
+    let out = json!([{"item": "six", "reason": "vague", "quadrant": "human-time"}]);
+    let mut plan = batch_plan(&items, 5, out);
+    plan["tier"] = json!(1);
+    for (task, on) in [(2, "T1"), (3, "T2"), (4, "T3")] {
+        plan["tasks"][task]["depends_on"] = json!([on]);
+    }
+    r.plan(plan);
+    let v = r.to_ready();
+    let q = question(&v);
+    assert!(
+        q.starts_with(
+            "Approve this plan, or type what to change? 5 items built, 1 left out (1 vague); the full list is \
+             in lmc/add-greeting/plan.md. Add greeting (tier 1,"
+        ),
+        "{q}"
+    );
+    let md = work_file(&r, "plan.md");
+    assert!(md.contains("\n- Item: - two\n"), "{md}");
+    assert!(
+        md.contains("\n## Left out\n\n- six (vague, human-time)\n"),
+        "{md}"
+    );
+    r.answer(&v, "Approve");
+
+    for k in 1..=5 {
+        r.write(&format!("f{k}.sh"), "echo new\n");
+    }
+    r.lmc(&["next"]);
+    let finding = json!([{"severity": "important", "problem": "f2.sh prints the wrong word.", "path": "f2.sh", "line": 1}]);
+    // Each round returns T2, and passes the item that runs beside it: T1, then T3.
+    let mut v = json!(null);
+    for beside in [Some("T1"), Some("T3"), None] {
+        for t in [Some("T2"), beside.or(Some("T5"))].into_iter().flatten() {
+            assert_eq!(r.lmc(&["task", "check", t])["ok"], true);
+        }
+        r.lmc(&["next"]);
+        fail_review(&r, "T2", finding.clone());
+        if let Some(t) = beside {
+            r.review(t, "PASS", &[]);
+        }
+        v = r.lmc(&["next"]);
+    }
+    // T5 is still in review: the batch goes on, and nobody is asked.
+    assert!(!is_decision(&v), "{v}");
+    let led = ledger(&r);
+    let parks = rows(&led, "item-park");
+    assert_eq!(parks.len(), 2, "{led:?}");
+    assert_eq!(parks[0]["task"], "T2", "{led:?}");
+    assert_eq!(parks[0]["detail"], "returned 3 times", "{led:?}");
+    assert_eq!(parks[1]["item"], "four", "{led:?}");
+    assert_eq!(parks[1]["detail"], "it builds on T2, which is parked");
+
+    r.review("T5", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    assert!(
+        q.starts_with(
+            "2 items are parked:\n- T2 two: returned 3 times\n- T4 four: it builds on T2, which is parked\n\
+             How should the batch go on? [lmc parked-"
+        ),
+        "{q}"
+    );
+    r.answer(&v, "Ship without them");
+    assert_eq!(
+        fs::read_to_string(r.root.join("f2.sh")).unwrap(),
+        "echo old\n"
+    );
+    assert_eq!(
+        fs::read_to_string(r.root.join("f1.sh")).unwrap(),
+        "echo new\n"
+    );
+    assert_eq!(
+        fs::read_to_string(r.root.join("f4.sh")).unwrap(),
+        "echo new\n"
+    );
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "item-eject").len(), 2, "{led:?}");
+    assert_eq!(rows(&led, "impossible").len(), 1, "{led:?}");
+    let entry = r.lmc(&["impossible", "show", "add-greeting-t2"]);
+    assert_eq!(entry["entry"]["returns"], 3, "{entry}");
+    let ejected = work_file(&r, "ejected.md");
+    assert!(
+        ejected.ends_with("\n- two: returned 3 times\n- four: it builds on T2, which is parked\n"),
+        "{ejected}"
+    );
+    let h = r.hook(
+        "pre-tool",
+        json!({"tool_name": "Write", "tool_input": {"file_path": r.path("lmc/add-greeting/ejected.md")}}),
+    );
+    assert_eq!(deny_of(&h), "deny", "{h}");
+
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains("[lmc cause-"), "{v}");
+    r.answer(&v, "Missing check");
+    r.lmc(&["next"]);
+    let v = r.lmc(&["verify"]);
+    assert_eq!(v["ok"], true, "{v}");
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    // BT-11: one sign-off, on a brief with the counts and the ejected items.
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    assert!(
+        q.contains(" Batch: 3 items built, 1 left out (1 vague), 2 ejected (two; four)."),
+        "{q}"
+    );
+    r.answer(&v, "Dana O'Neill");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["done"], "{v}");
+    assert_eq!(
+        work_file(&r, "release.md"),
+        "# Add greeting\n\n- Shipped: one\n- Shipped: three\n- Shipped: five\n"
+    );
+    let report = &action(&v, "done")["report"];
+    assert_eq!(report["release"], "lmc/add-greeting/release.md", "{v}");
+    assert_eq!(report["ejected"], "lmc/add-greeting/ejected.md", "{v}");
+    assert_eq!(report["tasks"].as_array().unwrap().len(), 3, "{v}");
+}

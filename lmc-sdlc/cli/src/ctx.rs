@@ -313,6 +313,9 @@ pub struct State {
     /// The `integration` row the human answered `Continue` to: the build goes on past it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrated: Option<u64>,
+    /// The tasks a batch ejected: the plan goes on without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ejected: Vec<String>,
     /// The feature is finished and its keep rule is not decided yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<Watch>,

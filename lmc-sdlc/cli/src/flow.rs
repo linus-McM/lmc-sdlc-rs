@@ -67,6 +67,7 @@ pub fn load_plan(ctx: &Ctx, st: &State) -> Res<Plan> {
     let removing = st.watch.as_ref().is_some_and(|w| w.removing);
     read_plan(ctx, st)
         .map(|(p, _)| if removing { p.removal() } else { p })
+        .map(|p| p.without(&st.ejected))
         .or_else(|e| fail(e.join("; ")))
 }
 
@@ -250,6 +251,11 @@ pub fn next_cmd(st: &State) -> String {
 fn triage(ctx: &Ctx, st: &State, plan: &Plan) -> (Vec<String>, Vec<Question>, Vec<Question>) {
     let (mut errors, open, pending) = plan::triage(plan, &st.answers);
     errors.extend(crate::ladder::guard_errors(ctx, &plan.checks));
+    if plan.is_batch() {
+        let spec = fs::read_to_string(ctx.work(st).join("spec.md")).unwrap_or_default();
+        let max = crate::ladder::Ladder::load(ctx).limit("batch.max") as usize;
+        errors.extend(crate::batch::errors(plan, &spec, max));
+    }
     // The rung allowed the kind `lmc init` was given, and no other (SG-13).
     let (planned, begun) = (plan.kind.as_deref(), st.kind.as_deref());
     if planned.unwrap_or("feature") != begun.unwrap_or("feature") {
@@ -357,6 +363,9 @@ fn planner_action(
             "\n{list} lists the tasks no run finished. Read the open entries that touch the spec's files, and \
              give such a task a check and notes that answer the recorded cause.\n"
         );
+    }
+    if st.kind.as_deref() == Some("batch") {
+        p += crate::batch::PLANNER;
     }
     p += &crate::worktree::note(st, "planner");
     p += &answers_block(st, mode == "write");
@@ -3061,6 +3070,7 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
         }
     }
     st.awaiting.retain(|id| left.contains(id));
+    crate::batch::park(ctx, st, plan);
     // The rows this call wrote count from here on: a task returned just now is a retry, and the
     // question about a stuck task quotes the review that made it stuck, not the one before.
     let led = ctx.ledger_of(&st.slug);
@@ -3121,6 +3131,9 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
     let mine = ready_human(plan, st);
     if !mine.is_empty() {
         let a = manual_ask(ctx, st, plan, &led, &mine, "manual");
+        return Ok(verdict(st, vec![a]));
+    }
+    if let Some(a) = crate::batch::ask(ctx, st, plan, &led) {
         return Ok(verdict(st, vec![a]));
     }
     let stuck: Vec<String> = st
@@ -3398,6 +3411,9 @@ fn signoff_brief(ctx: &Ctx, st: &State, plan: &Plan, shown: Option<usize>, full:
         s += &format!(" ({})", returned.join(", "));
     }
     s.push('.');
+    if plan.is_batch() {
+        s += &crate::batch::signed(ctx, st, plan);
+    }
     if let Some(b) = baseline_accepted(ctx, st) {
         s += &format!(" {b}");
     }
@@ -3709,6 +3725,7 @@ fn report(ctx: &Ctx, st: &State) -> Value {
     if let Some(b) = baseline_accepted(ctx, st) {
         v["baseline"] = json!(b);
     }
+    crate::batch::report(ctx, st, &mut v);
     v
 }
 
@@ -3911,7 +3928,16 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
     const TASKS: usize = 6;
     const FILES: usize = 4;
     // One name throughout: the spec's heading, as in the status, the sign-off and the report.
-    let mut s = format!(
+    // A batch gives its counts first (BT-6).
+    let mut s = match plan.is_batch() {
+        true => format!(
+            "{}; the full list is in {}. ",
+            crate::batch::counts(plan),
+            ctx.rel(&ctx.work(st).join("plan.md"))
+        ),
+        false => String::new(),
+    };
+    s += &format!(
         "{} (tier {}, {}, {}).",
         st.title,
         plan.tier(),
@@ -4398,7 +4424,11 @@ fn apply(ctx: &Ctx, st: &mut State, kind: &str, answer: &str) -> Res<Option<Stri
             add_change(ctx, st, typed.as_deref().unwrap_or_default());
         }
         (_, "Abandon") => abandon(ctx, st),
-        ("stuck", "Retry") => retry_stuck(ctx, st, None),
+        ("stuck", "Retry") | ("parked", "Retry them") => retry_stuck(ctx, st, None),
+        ("parked", "Ship without them") => {
+            let plan = load_plan(ctx, st)?;
+            crate::batch::eject(ctx, st, &plan)?;
+        }
         // The human fixed the project: the next `lmc next` runs the baseline step again.
         ("baseline", "Retry") if st.phase == "building" => st.baseline_run = None,
         // The human accepts the failure; their `human` row records it, and the build starts.
@@ -4515,6 +4545,7 @@ fn withdraw(ctx: &Ctx, st: &mut State) {
     }
     st.phase = "planning".into();
     st.approved = None;
+    st.ejected.clear();
     st.revise = true;
     st.held = true;
     st.diagram = DiagramState::default();
@@ -4557,7 +4588,7 @@ fn withdraw(ctx: &Ctx, st: &mut State) {
 /// the task to its next worker and reviewer; an earlier decision stays in force beside it.
 fn retry_stuck(ctx: &Ctx, st: &mut State, decision: Option<String>) {
     for (id, t) in st.tasks.iter_mut() {
-        if t.status == "escalated" || t.status == "blocked" {
+        if ["escalated", "blocked", "parked"].contains(&t.status.as_str()) {
             let said = match (t.decision.take(), &decision) {
                 (Some(old), Some(new)) => Some(format!("{old}\n{new}")),
                 (old, new) => new.clone().or(old),
@@ -4680,6 +4711,9 @@ fn finish(ctx: &Ctx, st: &mut State) {
             );
             if let Some(keep) = plan.as_ref().and_then(|p| p.keep.as_ref()) {
                 crate::keep::watch(ctx, st, keep);
+            }
+            if let Some(batch) = plan.as_ref().filter(|p| p.is_batch()) {
+                crate::batch::release(ctx, st, batch);
             }
         }
     }
@@ -5127,13 +5161,11 @@ pub fn cmd_task(ctx: &Ctx, args: &[String]) -> Res<Value> {
             } else if seen.trim().is_empty() {
                 seen = format!("the check printed nothing (exit {code})");
             }
-            ctx.record(
-                &st.slug,
-                "task-check",
-                result,
-                &seen,
-                json!({"task": id, "exit": code, "head": ctx.head(), "files_sha": files_hash(ctx, &t.files)}),
-            );
+            let mut extra = json!({"task": id, "exit": code, "head": ctx.head(), "files_sha": files_hash(ctx, &t.files)});
+            if passed && plan.is_batch() {
+                extra["blobs"] = crate::batch::blobs(ctx, &t.files);
+            }
+            ctx.record(&st.slug, "task-check", result, &seen, extra);
             if passed {
                 crate::streams::integrate(ctx, &st);
             }
