@@ -246,12 +246,17 @@ pub fn integrate(ctx: &Ctx, st: &State) {
 /// The conflict the build is stopped at: the `integration` row and its files, until the human
 /// answers `Continue` to it.
 pub fn conflict(ctx: &Ctx, st: &State) -> Option<(u64, Vec<String>)> {
+    conflict_now(ctx, st).filter(|(seq, _)| Some(*seq) > st.integrated)
+}
+
+/// The conflict with the tip of the base branch that the last test found, answered or not.
+pub fn conflict_now(ctx: &Ctx, st: &State) -> Option<(u64, Vec<String>)> {
     st.worktree.as_ref()?;
     let led = ctx.ledger_of(&st.slug);
     let row = led.iter().rev().find(|r| r["gate"] == "integration")?;
     let seq = row["seq"].as_u64()?;
     let files = row["files"].as_array()?;
-    (row["result"] == "fail" && Some(seq) > st.integrated).then(|| {
+    (row["result"] == "fail").then(|| {
         let files = files.iter().filter_map(Value::as_str).map(String::from);
         (seq, files.collect())
     })

@@ -710,7 +710,11 @@ fn features(ctx: &Ctx) -> Vec<Feature> {
                 tasks: plan
                     .iter()
                     .flat_map(|p| p.tasks.iter())
-                    .map(|t| (t.id.clone(), t.title.clone(), t.files.clone()))
+                    .map(|t| {
+                        // The files of a second repository are no module of this one.
+                        let here = t.files.iter().filter(|_| t.repo.is_none());
+                        (t.id.clone(), t.title.clone(), here.cloned().collect())
+                    })
                     .collect(),
                 signoffs,
                 done_at: done.map(|r| text_of(&r["ts"])),

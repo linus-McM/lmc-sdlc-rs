@@ -68,7 +68,21 @@ pub struct TaskState {
     /// reviewer get it with the task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<String>,
+    /// The finished task that was reopened for a fault this task reported in one of its files: this
+    /// task starts again once that one has passed (`faults::reopen_owners`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<String>,
 }
+
+impl TaskState {
+    /// Nothing is left to do: the task passed, or the human left their step open.
+    pub fn settled(&self) -> bool {
+        self.status == "passed" || self.status == SKIPPED
+    }
+}
+
+/// The status of a step the human left open: the build goes on, and the report lists it.
+pub const SKIPPED: &str = "skipped";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Answer {
@@ -169,6 +183,9 @@ pub struct State {
     /// The human decision lmc is waiting on (asked with AskUserQuestion).
     #[serde(default)]
     pub pending: Option<Pending>,
+    /// The other questions of the same pop-up, when it asks several. Empty without `pending`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beside: Vec<Pending>,
     /// The human said "not now": wait for them instead of asking again.
     #[serde(default)]
     pub held: bool,
@@ -215,10 +232,32 @@ pub struct State {
     /// the plan stage instead of refusing, so their own decision does not end in an error.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replanned: bool,
-    /// What the human typed in answer to the question about stuck tasks, until they say how lmc
-    /// uses it: as their decision for a retry, or as a change to the plan.
+    /// What the human typed in place of an option during the build, until they say how lmc uses it:
+    /// as their decision for a retry, as a change to the plan, or as a note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<String>,
+    /// The kinds of the questions `typed` answers: what "Retry with it" tries again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub typed_on: Vec<String>,
+    /// The steps of the human that they handed to an agent during the build.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub handed: BTreeSet<String>,
+    /// The worktree of each second repository a task names (`Task::repo`), by that name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repos: BTreeMap<String, crate::experiment::Tree>,
+    /// The tools the spec may need and their state, as the coordinator listed them before
+    /// planning. `None` until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<Vec<crate::access::Tool>>,
+    /// When Floorplan was sent to draw what the build changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_at: Option<i64>,
+    /// What `lmc deliver` committed, pushed and opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<crate::deliver::Delivery>,
+    /// `lmc next` has asked the coordinator for that list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub access_asked: bool,
     /// Why lmc paused the build by itself, such as a review that left no verdict. Every pause
     /// message says it until the pause ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -337,13 +376,25 @@ pub struct State {
     /// This `lmc next` is the first since the human wrote, in the turn their message began.
     #[serde(skip)]
     pub human_now: bool,
-    /// The open, unanswered decision while `lmc next` runs: if the state machine asks the same
-    /// kind again, it keeps this id, so a repeated `lmc next` re-issues the same question.
+    /// The open, unanswered decisions while `lmc next` runs: if the state machine asks the same
+    /// thing again, it keeps this id, so a repeated `lmc next` re-issues the same question.
     #[serde(skip)]
-    pub reask: Option<Pending>,
+    pub reask: Vec<Pending>,
 }
 
 impl State {
+    /// Every decision lmc waits on: one pop-up can ask several.
+    pub fn open(&self) -> impl Iterator<Item = &Pending> {
+        self.pending.iter().chain(&self.beside)
+    }
+
+    /// Take every open decision out: none is waited on any more.
+    pub fn close(&mut self) -> Vec<Pending> {
+        let mut all: Vec<Pending> = self.pending.take().into_iter().collect();
+        all.append(&mut self.beside);
+        all
+    }
+
     /// Finished, and lmc still asks about it: the keep rule is open, or the lesson of the kill is.
     pub fn lingers(&self) -> bool {
         self.phase == "done" && (self.watch.is_some() || self.learn)
@@ -396,6 +447,12 @@ pub struct Pending {
     pub id: String,
     pub kind: String,
     pub question: String,
+    /// The task the question is about, when several of one kind can be open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    /// The labels the human can pick: any other answer is their own words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
 }
 
 /// The git worktree of a feature (Worktrunk, `wt`).

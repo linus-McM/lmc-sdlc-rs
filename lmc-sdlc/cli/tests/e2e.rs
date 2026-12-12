@@ -19,6 +19,10 @@ struct Repo {
     /// The feature is built in the session's checkout unless a test is about its worktree
     /// (`Repo::with_worktree`): the machine may have Worktrunk installed, and no test runs it.
     worktree: bool,
+    /// `lmc next` asks for the session's tools before the planner (`LMC_ACCESS`).
+    access: bool,
+    /// lmc decides what it can by itself and delivers a pull request (`LMC_GATES`).
+    auto: bool,
 }
 
 struct TempDir(PathBuf);
@@ -70,6 +74,8 @@ impl Repo {
             root,
             knowledge: false,
             worktree: false,
+            access: false,
+            auto: false,
         }
     }
 
@@ -108,6 +114,11 @@ impl Repo {
             .env("HOME", self._tmp.0.join("home"))
             .env_remove("LMC_DIAGRAM")
             .env_remove("CLAUDE_PROJECT_DIR")
+            // The coordinator's list of tools is asked for only in a test that is about it.
+            .env("LMC_ACCESS", if self.access { "on" } else { "off" })
+            // Every question is asked unless a test is about a build that runs by itself.
+            .env("LMC_GATES", if self.auto { "auto" } else { "strict" })
+            .env("LMC_GH", self._tmp.0.join("bin").join("gh"))
             // Git reads only the project's own config: no system or XDG user.name leaks in.
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("XDG_CONFIG_HOME")
@@ -284,6 +295,14 @@ fn complete(plan: &mut Value) {
             .unwrap()
             .entry("verify")
             .or_insert(json!("check"));
+    }
+    for t in p["tasks"].as_array_mut().unwrap() {
+        if t["by"] == "human" {
+            t.as_object_mut()
+                .unwrap()
+                .entry("human_reason")
+                .or_insert(json!("personal-account"));
+        }
     }
 }
 
@@ -2932,7 +2951,7 @@ fn irreversible_plan() -> Value {
         "tasks": [
             {"id": "T1", "title": "write greet", "req": ["R1"], "files": ["greet.sh"], "check": "test -f greet.sh"},
             {"id": "T2", "title": "run the migration", "req": ["R2"], "files": ["data.db"], "depends_on": ["T1"],
-             "check": "test -f data.db", "by": "human", "notes": "Run `sh migrate.sh` once."}
+             "check": "test -f data.db", "by": "human", "human_reason": "denied", "notes": "Run `sh migrate.sh` once."}
         ],
         "irreversible": [
             {"action": "migrate the database", "rule": "deny Bash(sh migrate.sh:*)", "task": "T2"},
@@ -2976,7 +2995,9 @@ fn an_irreversible_rule_is_validated_installed_enforced_and_removed() {
     assert!(is_decision(&v), "{v}");
     let q = question(&v);
     assert!(
-        q.contains("T2 run the migration (your step, no agent): data.db"),
+        q.contains(
+            "T2 run the migration (your step, no agent: a rule denies it to every agent): data.db"
+        ),
         "{q}"
     );
     assert!(
@@ -3103,8 +3124,8 @@ fn a_human_step_is_asked_checked_by_lmc_and_sends_no_worker() {
     let q = question(&v);
     for part in [
         "This step is yours to do. The plan gives it to no agent:",
-        "\n- T2 run the migration (files: data.db; irreversible, rule `deny Bash(sh migrate.sh:*)`). Run `sh migrate.sh` once.",
-        "\nThe plan: lmc/add-greeting/plan.md. Do it now, then pick Done: lmc runs its check.",
+        "\n- T2 run the migration (a rule denies it to every agent)\n",
+        "\nThe full steps, with each command and check: lmc/add-greeting/your-steps.md. Do it now, then pick Done: lmc runs its check.",
         "[lmc manual-",
     ] {
         assert!(q.contains(part), "{part} missing in: {q}");
@@ -3115,7 +3136,18 @@ fn a_human_step_is_asked_checked_by_lmc_and_sends_no_worker() {
         .iter()
         .filter_map(|o| o["label"].as_str())
         .collect();
-    assert_eq!(labels, ["Done", "Not yet", "Replan"]);
+    assert_eq!(labels, ["Done", "Leave them open", "Not yet", "Replan"]);
+    // The file holds what the question leaves out: the rule, the files, the command, the check.
+    let md = work_file(&r, "your-steps.md");
+    for part in [
+        "\n- [ ] **T2** run the migration\n",
+        "migrate the database (rule `deny Bash(sh migrate.sh:*)`)",
+        "Files: `data.db`.",
+        "What to do: Run `sh migrate.sh` once.",
+        "Expected: this check exits 0.\n\n  ```sh\n  test -f data.db\n  ```",
+    ] {
+        assert!(md.contains(part), "{part} missing in: {md}");
+    }
     assert_eq!(
         r.hook("stop", json!({})),
         json!({}),
@@ -4095,16 +4127,32 @@ fn a_typed_answer_to_the_stuck_question_is_a_decision_for_the_retry() {
         .iter()
         .filter_map(|o| o["label"].as_str())
         .collect();
-    assert_eq!(labels, ["Retry with it", "Replan with it", "Not yet"]);
+    assert_eq!(
+        labels,
+        [
+            "Retry with it",
+            "Replan with it",
+            "Note it and go on",
+            "Pause"
+        ]
+    );
 
-    // "Not yet" pauses and drops the words: the question about the stuck task comes back.
-    r.answer(&v, "Not yet");
-    assert_eq!(kinds(&r.lmc(&["next"])), ["wait_human"]);
-    let v = r.lmc(&["resume"]);
-    assert!(question(&v).starts_with("1 task is stuck:"), "{v}");
-
-    r.answer(&v, SAID);
+    // "Pause" keeps the words: the pause says them, and the same question comes back.
+    r.answer(&v, "Pause");
     let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["wait_human"]);
+    assert!(
+        action(&v, "wait_human")["message"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("Paused: you wrote \"{SAID}\".")),
+        "{v}"
+    );
+    let v = r.lmc(&["resume"]);
+    assert!(
+        question(&v).starts_with(&format!("You typed: \"{SAID}\"")),
+        "{v}"
+    );
     r.answer(&v, "Retry with it");
     let v = r.lmc(&["next"]);
     let p = prompt(&v);
@@ -4141,8 +4189,7 @@ fn a_typed_answer_to_the_stuck_question_is_a_decision_for_the_retry() {
         human,
         [
             ("stuck", SAID),
-            ("typed", "Not yet"),
-            ("stuck", SAID),
+            ("typed", "Pause"),
             ("typed", "Retry with it")
         ]
     );
@@ -5063,23 +5110,28 @@ fn a_plan_put_back_by_hand_gets_a_passing_row() {
 }
 
 #[test]
-fn typed_words_for_the_stop_question_are_reported_unused() {
+fn typed_words_for_the_stop_question_are_kept_and_asked_about() {
     let r = Repo::new();
     r.approved(json!({}));
     let p = r.root.join("lmc/add-greeting/plan.json");
     let text = fs::read_to_string(&p).unwrap();
     fs::write(&p, text.replace("write greet", "write greeting")).unwrap();
     let v = r.lmc(&["next"]);
-    let out = r.answer(&v, "put the old title back please");
-    // I9-02: Claude is told the words were not used, instead of a silent pause.
-    assert_eq!(out["decision"], "block", "{out}");
+    r.answer(&v, "put the old title back please");
+    // I9-02: the words are never dropped. Nothing can be retried here, so that is not offered.
+    let v = r.lmc(&["next"]);
     assert!(
-        out["reason"]
-            .as_str()
-            .unwrap()
-            .contains("did not use the human's typed answer"),
-        "{out}"
+        question(&v).starts_with("You typed: \"put the old title back please\""),
+        "{v}"
     );
+    assert!(!action(&v, "ask").to_string().contains("Retry with it"));
+    r.answer(&v, "Note it and go on");
+    assert_eq!(
+        rows(&ledger(&r), "note")[0]["detail"],
+        "put the old title back please"
+    );
+    // The plan is still changed outside lmc, so its question comes again.
+    assert!(question(&r.lmc(&["next"])).starts_with("Restore the approved plan"));
 }
 
 #[test]
@@ -5263,7 +5315,7 @@ fn a_human_step_outside_the_repo_needs_no_files() {
     let v = r.lmc(&["next"]);
     let q = question(&v);
     assert!(
-        q.contains("\n- T2 run the migration (no repo file; irreversible, rule `deny Bash(sh migrate.sh:*)`)."),
+        q.contains("\n- T2 run the migration (a rule denies it to every agent)\n"),
         "{q}"
     );
     r.answer(&v, "Done");
@@ -6264,22 +6316,23 @@ fn the_baseline_runs_again_after_a_replan_only_before_any_task_started() {
     assert_eq!(baseline_rows(&r).len(), 2);
 }
 
-/// I7-04: typed words in place of an option are not used: the build stays paused.
+/// Typed words in place of an option start nothing by themselves: one question asks how to use them.
 #[test]
-fn typed_words_on_the_baseline_question_are_not_used() {
+fn typed_words_on_the_baseline_question_can_run_it_again() {
     let r = Repo::new();
     r.write("suite.sh", "exit 1\n");
     r.approved(json!({"baseline": {"check": "sh suite.sh"}}));
     let v = r.lmc(&["next"]);
-    let out = r.answer(&v, "just skip that test");
-    assert!(
-        out.to_string()
-            .contains("did not use the human's typed answer"),
-        "{out}"
-    );
+    r.answer(&v, "I fixed that test");
     let v = r.lmc(&["next"]);
-    assert!(kinds(&v).contains(&"wait_human".to_string()), "{v}");
+    assert_eq!(kinds(&v), ["ask"], "{v}");
+    assert!(question(&v).contains("[lmc typed-"), "{v}");
     assert_eq!(baseline_rows(&r).len(), 1);
+    r.write("suite.sh", "exit 0\n");
+    r.answer(&v, "Retry with it");
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+    assert_eq!(baseline_rows(&r).len(), 2);
 }
 
 /// A command that times out is killed with every process it started: `lmc next` does not wait
@@ -13017,4 +13070,1119 @@ fn a_command_does_not_choose_the_feature_whose_rules_judge_it() {
         pre(".checkpoint/lmc status --feature other 2>&1"),
         json!({})
     );
+}
+
+// ---------------------------------------------------------------- fewer stops (framework-changes.md)
+
+/// Every question of the pop-up in `v`, by the kind in its tag (`stuck`, `manual`, `still`).
+fn asked(v: &Value) -> Vec<(String, Value)> {
+    let qs = action(v, "ask")["questions"].as_array().unwrap().clone();
+    qs.into_iter()
+        .map(|q| {
+            let text = q["question"].as_str().unwrap();
+            let tag = text.rsplit("[lmc ").next().unwrap();
+            (tag.rsplit_once('-').unwrap().0.to_string(), q)
+        })
+        .collect()
+}
+
+fn asked_kinds(v: &Value) -> Vec<String> {
+    asked(v).into_iter().map(|(k, _)| k).collect()
+}
+
+fn labels(q: &Value) -> Vec<&str> {
+    let options = q["options"].as_array().unwrap();
+    options.iter().filter_map(|o| o["label"].as_str()).collect()
+}
+
+/// The worker of `task` ends with `line`: `TASK: T1`, or `BLOCKED: T1 <reason>`.
+fn worker_says(r: &Repo, line: &str) -> Value {
+    r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:worker", "agent_id": "w", "last_assistant_message": line}),
+    )
+}
+
+/// The worker of `task` passes its check and reports, and `lmc next` runs.
+fn works(r: &Repo, task: &str) -> Value {
+    assert_eq!(r.lmc(&["task", "check", task])["ok"], true, "{task}");
+    worker_says(r, &format!("TASK: {task}"));
+    r.lmc(&["next"])
+}
+
+fn passes(r: &Repo, task: &str) -> Value {
+    works(r, task);
+    r.review(task, "PASS", &[]);
+    r.lmc(&["next"])
+}
+
+/// One task for each `(id, file)`, all ready at once, and the requirements they cite.
+fn side_by_side(tasks: &[(&str, &str)]) -> Value {
+    let req = |i: usize| format!("R{}", i + 1);
+    let reqs: Vec<Value> = (0..tasks.len())
+        .map(|i| json!({"id": req(i), "text": format!("part {i} is there")}))
+        .collect();
+    let tasks: Vec<Value> = tasks
+        .iter()
+        .enumerate()
+        .map(|(i, (id, file))| {
+            json!({"id": id, "title": format!("build {file}"), "req": [req(i)], "files": [file],
+                   "check": format!("test -f {file}")})
+        })
+        .collect();
+    json!({"requirements": reqs, "tasks": tasks, "checks": ["true && test -d ."]})
+}
+
+/// Change 1: a step is the human's only for a stated reason, and an `ask` rule is none.
+#[test]
+fn a_human_step_states_why_no_agent_can_do_it() {
+    let ask = |reason: Value| {
+        let mut plan = irreversible_plan();
+        plan["tasks"][1]["human_reason"] = reason;
+        plan["irreversible"][0]["rule"] = json!("ask Bash(sh migrate.sh:*)");
+        plan
+    };
+    let p = rejected(ask(Value::Null));
+    assert!(p.contains("T2: `human_reason` is missing"), "{p}");
+    let p = rejected(ask(json!("denied")));
+    assert!(p.contains("T2: no rule denies the step to agents"), "{p}");
+    let p = rejected(ask(json!("too hard")));
+    assert!(
+        p.contains("T2: human_reason \"too hard\" is not one of denied, physical-device, personal-account, purchase, judgement"),
+        "{p}"
+    );
+
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(ask(json!("personal-account")));
+    let v = r.to_ready();
+    assert!(is_decision(&v), "{v}");
+    assert!(
+        question(&v).contains("(your step, no agent: it needs your own account)"),
+        "{v}"
+    );
+    let md = work_file(&r, "plan.md");
+    assert!(md.contains("- Why you: it needs your own account."), "{md}");
+    assert!(agent_file("planner.md").contains("`human_reason`"));
+}
+
+/// Change 2: a worker's task may change something outside every repository when a real check
+/// proves it.
+#[test]
+fn a_worker_task_with_external_effects_needs_no_file() {
+    let task = |check: &str, effects: Value| {
+        json!({"tasks": [{"id": "T1", "title": "clean up", "req": ["R1", "R2"], "files": [], "check": check,
+                          "effects": effects}], "checks": ["test -d ."]})
+    };
+    let p = rejected(task("true", json!("external")));
+    assert!(p.contains("T1: `true` is no real check"), "{p}");
+    let p = rejected(task("test ! -e old", json!("outside")));
+    assert!(p.contains("T1: `effects` is \"external\""), "{p}");
+
+    let r = Repo::new();
+    r.approved(task("test ! -e old", json!("external")));
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:worker", "{v}");
+    let v = works(&r, "T1");
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:reviewer", "{v}");
+}
+
+/// Change 2: a task of a second repository is built, checked and reviewed in a worktree there, and
+/// the gates judge an edit there as they judge one here.
+#[test]
+fn a_task_in_a_second_repository_is_built_in_a_worktree_there() {
+    let r = Repo::with_worktree();
+    let backend = r._tmp.0.join("backend");
+    fs::create_dir_all(&backend).unwrap();
+    fs::write(backend.join("api.sh"), "echo old\n").unwrap();
+    let in_backend = |args: &[&str]| {
+        let id = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        let ok = Command::new("git")
+            .args(id)
+            .args(args)
+            .current_dir(&backend)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    in_backend(&["init", "-q"]);
+    in_backend(&["add", "."]);
+    in_backend(&["commit", "-qm", "base"]);
+
+    let plan = |repo: &str| {
+        let mut plan = side_by_side(&[("T1", "greet.sh"), ("T2", "api.sh")]);
+        plan["tasks"][1]["repo"] = json!(repo);
+        plan["tasks"][1]["check"] = json!("grep -q new api.sh");
+        plan
+    };
+    r.lmc(&["init", "spec.md"]);
+    r.plan(plan("../nowhere"));
+    let p = prompt(&r.lmc(&["next"]));
+    assert!(p.contains("repo `../nowhere` is no git repository"), "{p}");
+    r.plan(plan("."));
+    let p = prompt(&r.lmc(&["next"]));
+    assert!(p.contains("repo `.` is this project"), "{p}");
+    r.plan(plan("../backend"));
+    let v = r.to_ready();
+    assert!(
+        question(&v).contains("T2 build api.sh (in ../backend): api.sh"),
+        "{v}"
+    );
+    let write = |path: PathBuf| {
+        r.hook(
+            "pre-tool",
+            json!({"tool_name": "Write", "tool_input": {"file_path": path}}),
+        )
+    };
+    let h = write(backend.join("api.sh"));
+    assert_eq!(deny_of(&h), "deny", "before approval: {h}");
+    r.answer(&v, "Approve");
+
+    let v = r.lmc(&["next"]);
+    let there = r._tmp.0.join("backend.feat-add-greeting");
+    let prompts: Vec<&str> = v["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["prompt"].as_str())
+        .collect();
+    assert_eq!(prompts.len(), 2, "{v}");
+    assert!(
+        prompts[1].contains(&format!("`{}`", there.display())),
+        "{v}"
+    );
+    assert!(
+        prompts[0].contains(&format!("`{}`", r.tree().display())),
+        "{v}"
+    );
+    assert!(listed_folders(&r)
+        .as_array()
+        .unwrap()
+        .contains(&json!(there.display().to_string())));
+
+    // The worktree there is guarded as the one here: a file of the task passes, another is flagged.
+    assert_eq!(write(there.join("api.sh")), json!({}));
+    let edited = |path: PathBuf| {
+        r.hook(
+            "post-edit",
+            json!({"tool_name": "Write", "tool_input": {"file_path": path}}),
+        )
+    };
+    assert_eq!(edited(there.join("api.sh")), json!({}));
+    assert_eq!(edited(r.tree().join("greet.sh")), json!({}));
+    for path in [
+        there.join("other.sh"),
+        there.join("greet.sh"),
+        r.tree().join("api.sh"),
+    ] {
+        let h = edited(path.clone());
+        assert_eq!(h["decision"], "block", "{} {h}", path.display());
+    }
+    let h = write(backend.join("api.sh"));
+    assert_eq!(deny_of(&h), "deny", "{h}");
+    assert!(
+        deny_reason(&h).contains(&there.join("api.sh").display().to_string()),
+        "{h}"
+    );
+
+    // A shell command is judged by what it changed, in every worktree and in both checkouts.
+    let bash = |id: &str, change: &dyn Fn()| {
+        let command = format!("cd {} && sh work.sh", there.display());
+        let ev =
+            json!({"tool_name": "Bash", "tool_use_id": id, "tool_input": {"command": command}});
+        assert_eq!(r.hook("pre-tool", ev.clone()), json!({}));
+        change();
+        r.hook("post-bash", ev)
+    };
+    let put = |path: PathBuf| fs::write(path, "echo new\n").unwrap();
+    assert_eq!(bash("b1", &|| put(there.join("api.sh"))), json!({}));
+    assert_eq!(bash("b2", &|| put(r.tree().join("greet.sh"))), json!({}));
+    for (id, path) in [
+        ("b3", there.join("stray.sh")),
+        ("b4", backend.join("stray.sh")),
+        ("b5", r.root.join("stray.sh")),
+    ] {
+        let h = bash(id, &|| put(path.clone()));
+        assert_eq!(h["decision"], "block", "{} {h}", path.display());
+        fs::remove_file(path).unwrap();
+    }
+
+    for t in ["T1", "T2"] {
+        assert_eq!(r.lmc(&["task", "check", t])["ok"], true, "{t}");
+        worker_says(&r, &format!("TASK: {t}"));
+    }
+    r.lmc(&["next"]);
+    let patch = work_file(&r, "review/T2.patch");
+    assert!(
+        patch.contains("-echo old") && patch.contains("+echo new"),
+        "{patch}"
+    );
+    r.review("T1", "PASS", &[]);
+    r.review("T2", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    assert_eq!(
+        action(&v, "run")["command"],
+        ".checkpoint/lmc verify",
+        "{v}"
+    );
+    let v = r.lmc(&["verify"]);
+    assert_eq!(v["ok"], true, "{v}");
+    r.lmc(&["next"]);
+    let patch = work_file(&r, "review/FINAL.patch");
+    assert!(
+        patch.contains("=== repository ../backend") && patch.contains("+echo new"),
+        "{patch}"
+    );
+    r.review("FINAL", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    let report = &action(&v, "done")["report"];
+    assert_eq!(report["files"], json!(["greet.sh"]), "{report}");
+    assert_eq!(report["repos"][0]["repo"], "../backend", "{report}");
+    assert_eq!(report["repos"][0]["files"], json!(["api.sh"]), "{report}");
+    assert!(listed_folders(&r).is_null());
+    assert_eq!(
+        fs::read_to_string(backend.join("api.sh")).unwrap(),
+        "echo old\n"
+    );
+}
+
+/// Change 3: the coordinator lists the session's tools before the planner is sent, and a tool that
+/// only needs a sign-in is one early question, not a step for the human.
+#[test]
+fn a_tool_that_needs_a_sign_in_is_asked_about_before_the_plan() {
+    let mut r = Repo::new();
+    r.access = true;
+    r.lmc(&["init", "spec.md"]);
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["access"], "{v}");
+    assert_eq!(action(&v, "access")["command"], ".checkpoint/lmc access");
+    let bad = r.lmc(&["access", "sentry"]);
+    assert_eq!(bad["ok"], false, "{bad}");
+    let ok = r.lmc(&["access", "sentry=needs-sign-in", "figma=missing"]);
+    assert_eq!(ok["ok"], true, "{ok}");
+
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).starts_with("Sign in to sentry now?"), "{v}");
+    assert!(
+        question(&v).contains("\n- sentry: run `/mcp` and sign in"),
+        "{v}"
+    );
+    r.answer(&v, "Signed in");
+    let v = r.lmc(&["next"]);
+    let p = prompt(&v);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:planner", "{v}");
+    assert!(
+        p.contains(
+            "\nAccess of this session: sentry ready; figma missing. A worker has every ready tool"
+        ),
+        "{p}"
+    );
+
+    // The human may plan without it, and a coordinator that never lists the tools stops nothing.
+    let mut r = Repo::new();
+    r.access = true;
+    r.lmc(&["init", "spec.md"]);
+    r.lmc(&["access", "sentry=needs-sign-in"]);
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "Go on without");
+    let p = prompt(&r.lmc(&["next"]));
+    assert!(
+        p.contains("sentry needs a sign-in the human declined"),
+        "{p}"
+    );
+    let mut r = Repo::new();
+    r.access = true;
+    r.lmc(&["init", "spec.md"]);
+    r.lmc(&["next"]);
+    assert_eq!(kinds(&r.lmc(&["next"])), ["agent"]);
+    assert!(plugin_file("commands/plan.md").contains("| `access` |"));
+}
+
+/// T1 is a worker's task, and `human` are steps of the human that wait for nothing, with a file each.
+fn with_steps(human: &[(&str, &str)]) -> Value {
+    let mut all = vec![("T1", "greet.sh")];
+    all.extend(human);
+    let mut plan = side_by_side(&all);
+    for t in plan["tasks"].as_array_mut().unwrap().iter_mut().skip(1) {
+        t["by"] = json!("human");
+        t["notes"] = json!(format!(
+            "Run `touch {}`.\nThen look at it.",
+            t["files"][0].as_str().unwrap()
+        ));
+    }
+    plan
+}
+
+/// Change 4: a blocked task is asked about in the same pop-up as the human's own steps, first. A
+/// pause for the steps does not hold the agents that the other answer starts.
+#[test]
+fn a_blocked_task_is_asked_about_with_the_humans_steps() {
+    let r = Repo::new();
+    r.approved(with_steps(&[("T2", "a.txt")]));
+    r.lmc(&["next"]);
+    worker_says(&r, "BLOCKED: T1 which greeting is right?");
+    let v = r.lmc(&["next"]);
+    assert_eq!(asked_kinds(&v), ["stuck", "manual"], "{v}");
+    assert!(question(&v).contains("- T1 is blocked: which greeting is right?"));
+    // Unanswered, both come back with their ids.
+    assert_eq!(r.lmc(&["next"]), v);
+    let both = action(&v, "ask")["questions"].clone();
+    let ev = json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": both}});
+    assert_eq!(r.hook("pre-tool", ev), json!({}), "neither is stale");
+    r.answer_all(&v, |q| {
+        let stuck = q["header"] == "Stuck tasks";
+        if stuck { "Retry" } else { "Not yet" }.to_string()
+    });
+    let v = r.lmc(&["next"]);
+    assert!(prompt(&v).starts_with("Task T1 "), "{v}");
+    r.write("greet.sh", "echo hello\n");
+    assert_eq!(asked_kinds(&passes(&r, "T1")), ["manual"]);
+
+    // Words typed beside a "Replan" are the change, whichever question they answer.
+    for words_on in ["Stuck tasks", "Your step"] {
+        let r = Repo::new();
+        r.approved(with_steps(&[("T2", "a.txt")]));
+        r.lmc(&["next"]);
+        worker_says(&r, "BLOCKED: T1 which greeting is right?");
+        let v = r.lmc(&["next"]);
+        r.answer_all(&v, |q| {
+            let typed = q["header"] == words_on;
+            if typed { "greet in French" } else { "Replan" }.to_string()
+        });
+        let v = r.lmc(&["next"]);
+        assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:planner", "{v}");
+        assert!(prompt(&v).contains("greet in French"), "{v}");
+    }
+
+    // When every answer is a pause, the build is paused.
+    let r = Repo::new();
+    r.approved(with_steps(&[("T2", "a.txt")]));
+    r.lmc(&["next"]);
+    worker_says(&r, "BLOCKED: T1 which greeting is right?");
+    let v = r.lmc(&["next"]);
+    r.answer_all(&v, |_| "Not yet".into());
+    assert_eq!(kinds(&r.lmc(&["next"])), ["wait_human"]);
+}
+
+/// Change 5: a fault in a file of a finished task reopens that task, and the blocked one starts again
+/// once it has passed. No question is asked, unless the same two tasks meet again.
+#[test]
+fn a_fault_in_a_finished_task_goes_back_to_it() {
+    let r = Repo::new();
+    r.approved(side_by_side(&[("T1", "a.sh"), ("T2", "b.sh")]));
+    r.lmc(&["next"]);
+    r.write("a.sh", "echo a\n");
+    passes(&r, "T1");
+    let fault = "BLOCKED: T2 needs a.sh: its comment names a forbidden function";
+    worker_says(&r, fault);
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["agent"], "only T1 starts: {v}");
+    assert!(prompt(&v).starts_with("Task T1 "), "{v}");
+    assert!(prompt(&v).contains("This is a retry"), "{v}");
+    let shown = r.lmc(&["task", "show", "T1"]);
+    assert!(
+        shown["last_failure"]
+            .as_str()
+            .unwrap()
+            .contains("T2 is blocked by a fault in a.sh, a file of this task: it needs a.sh: its comment names a forbidden function"),
+        "{shown}"
+    );
+    let v = passes(&r, "T1");
+    assert_eq!(kinds(&v), ["agent"], "{v}");
+    assert!(prompt(&v).starts_with("Task T2 "), "{v}");
+    assert!(
+        prompt(&v).contains("that task has passed again since"),
+        "{v}"
+    );
+
+    // The same pair a second time is the human's to decide.
+    worker_says(&r, fault);
+    let v = r.lmc(&["next"]);
+    assert_eq!(asked_kinds(&v), ["stuck"], "{v}");
+    assert_eq!(rows(&ledger(&r), "task-reopen").len(), 1);
+    r.answer(&v, "Retry");
+    r.lmc(&["next"]);
+    r.write("b.sh", "echo b\n");
+    let v = passes(&r, "T2");
+    assert_eq!(
+        action(&v, "run")["command"],
+        ".checkpoint/lmc verify",
+        "{v}"
+    );
+
+    // A file no task owns is the human's to decide at once.
+    let r = Repo::new();
+    r.approved(side_by_side(&[("T1", "a.sh"), ("T2", "b.sh")]));
+    r.lmc(&["next"]);
+    r.write("a.sh", "echo a\n");
+    passes(&r, "T1");
+    worker_says(&r, "BLOCKED: T2 needs c.sh: it is missing");
+    assert_eq!(asked_kinds(&r.lmc(&["next"])), ["stuck"]);
+    assert!(agent_file("worker.md").contains("`BLOCKED: <id> needs <file>: <reason>`"));
+}
+
+/// Change 6: the baseline runs once after a batch, before its reviews. A task that breaks a test
+/// its own check does not run is returned, and the other task of the batch goes on to its review.
+#[test]
+fn a_task_that_breaks_the_baseline_is_returned_before_its_review() {
+    let r = Repo::new();
+    r.write(
+        "suite.sh",
+        "echo run >> ran.txt\necho PASS b.sh\ngrep -qs bad a.sh && { echo 'FAIL a.sh: forbidden word'; exit 1; }\nexit 0\n",
+    );
+    let mut plan = side_by_side(&[("T1", "a.sh"), ("T2", "b.sh")]);
+    plan["baseline"] = json!({"check": "sh suite.sh"});
+    r.approved(plan);
+    r.lmc(&["next"]);
+    r.write("a.sh", "bad\n");
+    r.write("b.sh", "echo b\n");
+    for t in ["T1", "T2"] {
+        assert_eq!(r.lmc(&["task", "check", t])["ok"], true);
+        worker_says(&r, &format!("TASK: {t}"));
+    }
+    let v = r.lmc(&["next"]);
+    let prompts: Vec<&str> = v["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["prompt"].as_str())
+        .collect();
+    assert_eq!(prompts.len(), 2, "{v}");
+    assert!(prompts[0].starts_with("Review task T2 "), "{v}");
+    assert!(prompts[1].starts_with("Task T1 "), "{v}");
+    let shown = r.lmc(&["task", "show", "T1"]);
+    let why = shown["last_failure"].as_str().unwrap();
+    assert!(
+        why.contains("passed before this task and fails after it"),
+        "{why}"
+    );
+    assert!(why.contains("FAIL a.sh: forbidden word"), "{why}");
+    let led = ledger(&r);
+    let row = rows(&led, "batch-baseline")[0];
+    assert_eq!(row["tasks"], json!(["T1", "T2"]), "{row}");
+    assert_eq!(row["returned"], json!(["T1"]), "{row}");
+
+    // Once for each batch: the repaired task is one more.
+    r.write("a.sh", "good\n");
+    let v = works(&r, "T1");
+    assert!(prompt(&v).starts_with("Review task T1 "), "{v}");
+    r.lmc(&["next"]);
+    assert_eq!(
+        fs::read_to_string(r.root.join("ran.txt")).unwrap(),
+        "run\n".repeat(3)
+    );
+}
+
+/// Change 7: typed text at "Your step" is an instruction. One question asks how lmc uses it, a note
+/// reaches later workers and the report, and nothing is dropped.
+#[test]
+fn typed_text_at_your_step_is_asked_about_and_kept() {
+    const SAID: &str = "T2 is done, the stacks are in docs/stacks.md";
+    let r = Repo::new();
+    r.approved(with_steps(&[("T2", "a.txt"), ("T3", "b.txt")]));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    let v = passes(&r, "T1");
+    r.answer(&v, SAID);
+    let v = r.lmc(&["next"]);
+    assert_eq!(asked_kinds(&v), ["typed"], "not a pause: {v}");
+    assert!(
+        question(&v).starts_with(&format!("You typed: \"{SAID}\"")),
+        "{v}"
+    );
+    r.answer(&v, "Note it and go on");
+    let v = r.lmc(&["next"]);
+    assert_eq!(asked_kinds(&v), ["manual"], "{v}");
+    assert_eq!(r.lmc(&["task", "show", "T2"])["human_notes"], json!([SAID]));
+
+    // "Retry with it" checks the step the words name, and its reviewer reads them.
+    r.write("a.txt", "x\n");
+    r.answer(&v, SAID);
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "Retry with it");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["run"], "{v}");
+    assert_eq!(
+        action(&v, "run")["command"],
+        ".checkpoint/lmc task check T2"
+    );
+    assert_eq!(r.lmc(&["task", "show", "T2"])["decision"], SAID);
+}
+
+/// Change 8: the human says which steps are done, in the file or by id, and only those are checked.
+#[test]
+fn only_the_steps_the_human_names_are_checked() {
+    let to_steps = |r: &Repo| {
+        r.approved(with_steps(&[("T2", "a.txt"), ("T3", "b.txt")]));
+        r.write("greet.sh", "echo hello\n");
+        r.lmc(&["next"]);
+        passes(r, "T1")
+    };
+    let r = Repo::new();
+    let v = to_steps(&r);
+    assert_eq!(asked_kinds(&v), ["manual"], "{v}");
+    let md = work_file(&r, "your-steps.md");
+    assert!(
+        md.contains("- [ ] **T2** build a.txt\n")
+            && md.contains("What to do: Run `touch a.txt`.\n  Then look at it."),
+        "{md}"
+    );
+    assert!(!question(&v).contains("touch a.txt"), "titles only: {v}");
+    let own = json!({"tool_name": "Edit", "tool_input": {"file_path": r.path("lmc/add-greeting/your-steps.md")}});
+    assert_eq!(
+        deny_of(&r.hook("pre-tool", own)),
+        "deny",
+        "no agent ticks a step"
+    );
+
+    r.write("a.txt", "x\n");
+    r.write(
+        "lmc/add-greeting/your-steps.md",
+        &md.replace("- [ ] **T2**", "- [x] **T2**"),
+    );
+    assert_eq!(r.lmc(&["next"]), v, "a tick answers nothing");
+    r.answer(&v, "Done");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["run"], "{v}");
+    assert_eq!(
+        action(&v, "run")["command"],
+        ".checkpoint/lmc task check T2"
+    );
+    r.lmc(&["task", "check", "T2"]);
+    r.lmc(&["next"]);
+    r.review("T2", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    assert!(q.contains("- T3 ") && !q.contains("- T2 "), "{q}");
+
+    // The ids alone are an answer too.
+    let r = Repo::new();
+    let v = to_steps(&r);
+    r.write("b.txt", "x\n");
+    r.answer(&v, "T3 done");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["run"], "{v}");
+    assert_eq!(
+        action(&v, "run")["command"],
+        ".checkpoint/lmc task check T3"
+    );
+}
+
+/// Change 8: a step whose check fails again with nothing changed is a question of its own. The human
+/// hands it to an agent or leaves it open, and the build finishes without it.
+#[test]
+fn a_step_with_nothing_changed_can_be_handed_over_or_left_open() {
+    let r = Repo::new();
+    r.approved(with_steps(&[("T2", "a.txt"), ("T3", "b.txt")]));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    let mut v = passes(&r, "T1");
+    for _ in 0..2 {
+        assert_eq!(asked_kinds(&v), ["manual"], "{v}");
+        r.answer(&v, "Done");
+        r.lmc(&["next"]);
+        for t in ["T2", "T3"] {
+            assert_eq!(r.lmc(&["task", "check", t])["ok"], false);
+        }
+        v = r.lmc(&["next"]);
+    }
+    assert_eq!(asked_kinds(&v), ["still", "still"], "{v}");
+    let (_, q) = &asked(&v)[0];
+    assert!(
+        q["question"]
+            .as_str()
+            .unwrap()
+            .starts_with("Nothing has changed since the last check"),
+        "{q}"
+    );
+    assert_eq!(
+        labels(q),
+        [
+            "Check again",
+            "Hand this to an agent",
+            "Skip this step",
+            "Pause"
+        ]
+    );
+    r.answer_all(&v, |q| {
+        let first = q["header"] == "Step T2";
+        if first {
+            "Hand this to an agent"
+        } else {
+            "Skip this step"
+        }
+        .to_string()
+    });
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["agent"], "{v}");
+    assert!(prompt(&v).starts_with("Task T2 "), "{v}");
+    r.write("a.txt", "x\n");
+    let v = passes(&r, "T2");
+    assert_eq!(
+        action(&v, "run")["command"],
+        ".checkpoint/lmc verify",
+        "{v}"
+    );
+    let v = r.lmc(&["verify"]);
+    assert_eq!(v["ok"], true, "an open step has no check to run: {v}");
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    let report = &action(&v, "done")["report"];
+    assert_eq!(report["open_steps"][0]["id"], "T3", "{report}");
+    assert!(plugin_file("commands/run.md").contains("`open_steps`"));
+}
+
+/// Change 8: a step another task builds on is not skipped, and a step a rule denies to agents is not
+/// handed to one. The steps left at the end can be left open together.
+#[test]
+fn a_step_is_skipped_or_handed_over_only_where_that_can_work() {
+    let r = Repo::new();
+    let mut v = to_human_step(&r);
+    assert_eq!(
+        labels(&asked(&v)[0].1),
+        ["Done", "Leave them open", "Not yet", "Replan"]
+    );
+    for _ in 0..2 {
+        r.answer(&v, "Done");
+        r.lmc(&["next"]);
+        r.lmc(&["task", "check", "T2"]);
+        v = r.lmc(&["next"]);
+    }
+    assert_eq!(
+        labels(&asked(&v)[0].1),
+        ["Check again", "Skip this step", "Pause"],
+        "a rule denies it: {v}"
+    );
+
+    let mut plan = with_steps(&[("T2", "a.txt"), ("T3", "b.txt")]);
+    plan["tasks"][2]["depends_on"] = json!(["T2"]);
+    let r = Repo::new();
+    r.approved(plan);
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    let v = passes(&r, "T1");
+    assert_eq!(
+        labels(&asked(&v)[0].1),
+        ["Done", "Not yet", "Replan"],
+        "{v}"
+    );
+
+    let r = Repo::new();
+    let v = to_human_step(&r);
+    r.answer(&v, "Leave them open");
+    let v = r.lmc(&["next"]);
+    assert_eq!(
+        action(&v, "run")["command"],
+        ".checkpoint/lmc verify",
+        "{v}"
+    );
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    let q = question(&r.lmc(&["next"]));
+    assert!(
+        q.contains("You left 1 step open: T2 run the migration."),
+        "{q}"
+    );
+}
+
+// ---------------------------------------------------------------- one approval, then a pull request
+
+/// A stand-in for `gh`: it keeps every call in `gh-calls` and the body it was given in `gh-body`.
+/// With a file `gh-fails` beside it, no pull request can be opened.
+const FAKE_GH: &str = r##"#!/bin/sh
+here=$(dirname "$0")
+echo "$*" >> "$here/gh-calls"
+[ "$1" = --version ] && { echo "gh version 0"; exit 0; }
+case "$1 $2" in
+"pr view") [ -e "$here/opened" ] && { echo "https://example.com/pull/7"; exit 0; }; exit 1;;
+"pr create"|"pr edit")
+    [ -e "$here/gh-fails" ] && { echo "HTTP 401: sign in first"; exit 1; }
+    while [ $# -gt 0 ]; do [ "$1" = --body-file ] && cp "$2" "$here/gh-body"; shift; done
+    touch "$here/opened"; echo "https://example.com/pull/7"; exit 0;;
+esac
+exit 2
+"##;
+
+impl Repo {
+    /// A repository with a worktree, a remote and `gh`, where lmc builds by itself.
+    fn hands_off() -> Repo {
+        let mut r = Repo::with_worktree();
+        r.auto = true;
+        let bin = r._tmp.0.join("bin");
+        fs::write(bin.join("gh"), FAKE_GH).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(bin.join("gh"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let remote = r._tmp.0.join("remote.git").display().to_string();
+        git(&r, &["init", "-q", "--bare", &remote]);
+        git(&r, &["branch", "-M", "main"]);
+        git(&r, &["remote", "add", "origin", &remote]);
+        git(&r, &["push", "-q", "origin", "main"]);
+        git(&r, &["config", "user.name", "test"]);
+        git(&r, &["config", "user.email", "test@example.com"]);
+        git(&r, &["config", "commit.gpgsign", "false"]);
+        r
+    }
+
+    fn hands_off_to_build(&self, plan: Value) -> Value {
+        self.lmc(&["init", "spec.md"]);
+        self.plan(plan);
+        let v = self.lmc(&["next", "--stage", "plan"]);
+        assert!(is_decision(&v), "{v}");
+        self.answer(&v, "Approve");
+        self.lmc(&["next", "--stage", "build"])
+    }
+}
+
+/// One approval, and the next thing the human sees is the map and the pull request: no sign-off,
+/// no sign-in question and no stop on the way, at tier 2 and with a requirement only they can judge.
+#[test]
+fn one_approval_leads_to_a_pull_request() {
+    let r = Repo::hands_off();
+    r.lmc(&["init", "spec.md"]);
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    let p = prompt(&v);
+    assert_eq!(
+        action(&v, "agent")["agent"],
+        "lmc-sdlc:planner",
+        "no tool list first: {v}"
+    );
+    assert!(
+        p.contains("Assume that every tool of this session works"),
+        "{p}"
+    );
+
+    let mut plan = with_steps(&[("T2", "a.txt")]);
+    plan["tier"] = json!(2);
+    plan["requirements"][0]["verify"] = json!("human");
+    plan["requirements"][0]["judged_by"] = json!("Run greet.sh: the greeting reads well, @sam.");
+    plan["assumptions"] = json!(["The greeting is in English."]);
+    r.plan(plan);
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    let q = question(&v);
+    assert!(
+        q.contains("pushes it and opens a pull request into main for you to review."),
+        "{q}"
+    );
+    let opened: Vec<&str> = v["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["kind"] == "open")
+        .filter_map(|a| a["path"].as_str())
+        .collect();
+    assert_eq!(
+        opened,
+        ["lmc/add-greeting/plan.drawio", "lmc/add-greeting/plan.md"]
+    );
+    r.answer(&v, "Approve");
+    // The plan loop hands over to the build loop by itself.
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert_eq!(action(&v, "skill")["skill"], "lmc-sdlc:run", "{v}");
+
+    let v = r.lmc(&["next", "--stage", "build"]);
+    assert!(prompt(&v).starts_with("Task T1 "), "{v}");
+    r.write_tree("greet.sh", "echo hello\n");
+    r.write_tree("stray.txt", "x\n");
+    let v = passes(&r, "T1");
+    // The human's own step holds nothing up: the pull request lists it.
+    assert_eq!(
+        action(&v, "run")["command"],
+        ".checkpoint/lmc verify",
+        "{v}"
+    );
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+
+    // A map the repository has goes to the worktree, with what this build did.
+    fs::create_dir_all(r.root.join("floorplan/.cache")).unwrap();
+    r.write("floorplan/graph.json", "{}");
+    r.write("floorplan/.gitignore", "*\n");
+    r.write("floorplan/.cache/server.json", "{}");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["skill", "run"], "{v}");
+    let map = action(&v, "skill");
+    assert_eq!(map["skill"], "floorplan:floorplan");
+    let args = map["args"].as_str().unwrap();
+    assert!(args.contains("A map is there: refresh it."), "{map}");
+    assert!(args.contains("describe only the files that"), "{map}");
+    assert!(r.tree().join("floorplan/graph.json").exists());
+    assert!(!r.tree().join("floorplan/.cache").exists());
+    let recent: Value = serde_json::from_str(&work_file(&r, "recent-work.json")).unwrap();
+    assert_eq!(
+        recent["tasks"][0]["items"][0]["ref"], "greet.sh",
+        "{recent}"
+    );
+    assert_eq!(recent["tasks"][0]["items"][0]["change"], "new", "{recent}");
+    r.write_tree("floorplan/index.html", "<html>");
+    assert_eq!(action(&v, "run")["command"], ".checkpoint/lmc deliver");
+
+    let d = r.lmc(&["deliver"]);
+    assert_eq!(d["ok"], true, "{d}");
+    assert_eq!(d["pulls"][0]["url"], "https://example.com/pull/7", "{d}");
+    let v = r.lmc(&["next"]);
+    let report = &action(&v, "done")["report"];
+    assert_eq!(report["files"], json!(["greet.sh"]), "{report}");
+    assert_eq!(
+        report["commit"],
+        "Review and merge: https://example.com/pull/7 (feat/add-greeting into main)."
+    );
+    assert!(
+        report["map"]
+            .as_str()
+            .unwrap()
+            .ends_with("floorplan/index.html"),
+        "{report}"
+    );
+    assert_eq!(report["signoffs"], json!([]));
+
+    // The commit holds the planned file only, is on the pushed branch, and main did not move.
+    let show = git(
+        &r,
+        &["show", "--stat", "--format=%s", "origin/feat/add-greeting"],
+    );
+    assert!(
+        show.starts_with("Add greeting\n") && show.contains("greet.sh"),
+        "{show}"
+    );
+    assert!(
+        !show.contains("stray") && !show.contains("floorplan"),
+        "{show}"
+    );
+    assert_eq!(git(&r, &["rev-list", "--count", "origin/main"]).trim(), "1");
+    let body = fs::read_to_string(r._tmp.0.join("bin/gh-body")).unwrap();
+    for part in [
+        "## Please check\n\n- part 0 is there Run greet.sh: the greeting reads well, @\u{200b}sam.",
+        "- Not done, it is yours: build a.txt",
+        "## Decided without asking you\n\n- The greeting is in English.",
+        "## Proof\n\n- Passed: 1 task check",
+    ] {
+        assert!(body.contains(part), "{part} missing in: {body}");
+    }
+    let human: Vec<Value> = ledger(&r)
+        .into_iter()
+        .filter(|l| l["gate"] == "human")
+        .collect();
+    assert_eq!(human.len(), 1, "asked once: {human:?}");
+}
+
+/// A delivery that fails pauses with the reason and goes on where it stopped: one commit.
+#[test]
+fn a_failed_delivery_goes_on_where_it_stopped() {
+    let r = Repo::hands_off();
+    r.hands_off_to_build(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    assert_eq!(
+        r.lmc(&["deliver"])["ok"],
+        false,
+        "nothing is delivered before the end"
+    );
+    r.write_tree("greet.sh", "echo hello\n");
+    passes(&r, "T1");
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    r.mark("gh-fails", "");
+    let v = r.lmc(&["next"]);
+    assert!(
+        action(&v, "skill")["args"]
+            .as_str()
+            .unwrap()
+            .contains("make the first one"),
+        "{v}"
+    );
+    let d = r.lmc(&["deliver"]);
+    assert_eq!(d["ok"], false, "{d}");
+    let v = r.lmc(&["next"]);
+    let m = action(&v, "wait_human")["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(m.contains("HTTP 401: sign in first"), "{m}");
+    r.unmark("gh-fails");
+    let v = r.lmc(&["resume"]);
+    assert_eq!(kinds(&v), ["run"], "the map is not drawn again: {v}");
+    assert_eq!(r.lmc(&["deliver"])["ok"], true);
+    let v = r.lmc(&["next"]);
+    let report = &action(&v, "done")["report"];
+    assert_eq!(report["files"], json!(["greet.sh"]), "{report}");
+    assert!(
+        report["map"].as_str().unwrap().starts_with("not drawn"),
+        "{report}"
+    );
+    assert_eq!(
+        git(
+            &r,
+            &[
+                "rev-list",
+                "--count",
+                "origin/main..origin/feat/add-greeting"
+            ]
+        )
+        .trim(),
+        "1"
+    );
+}
+
+/// Built in the session's own checkout on a trunk, the work goes on a branch of its own, and a
+/// repository with no remote keeps the commit.
+#[test]
+fn work_on_a_trunk_is_committed_on_a_branch() {
+    let mut r = Repo::new();
+    r.auto = true;
+    r.write("README.md", "# x\n");
+    commit_all(&r);
+    git(&r, &["branch", "-M", "main"]);
+    git(&r, &["config", "user.name", "test"]);
+    git(&r, &["config", "user.email", "test@example.com"]);
+    let before = git(&r, &["rev-parse", "main"]);
+    r.hands_off_to_build(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    r.write("greet.sh", "echo hello\n");
+    r.write("mine.txt", "the human's\n");
+    git(&r, &["add", "mine.txt"]);
+    passes(&r, "T1");
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    r.lmc(&["next"]);
+    let d = r.lmc(&["deliver"]);
+    assert_eq!(d["ok"], true, "{d}");
+    let v = r.lmc(&["next"]);
+    let said = action(&v, "done")["report"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        said.contains("on feat/add-greeting; the repository has no remote"),
+        "{said}"
+    );
+    assert_eq!(git(&r, &["rev-parse", "main"]), before);
+    let show = git(&r, &["show", "--stat", "--format=", "HEAD"]);
+    assert!(
+        show.contains("greet.sh") && !show.contains("mine.txt"),
+        "{show}"
+    );
+    assert!(git(&r, &["status", "--porcelain"]).contains("A  mine.txt"));
+}
+
+/// A blocked worker gets one more attempt by itself, and only then is the human asked. A sign-in
+/// is asked for at once: no second worker can give it.
+#[test]
+fn a_stuck_task_is_tried_once_more_before_the_human_is_asked() {
+    let r = Repo::hands_off();
+    r.hands_off_to_build(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    worker_says(&r, "BLOCKED: T1 which greeting is right?");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["agent"], "{v}");
+    let d = r.lmc(&["task", "show", "T1"])["decision"].to_string();
+    assert!(
+        d.contains("which greeting is right? Take the most sensible reading"),
+        "{d}"
+    );
+    worker_says(&r, "BLOCKED: T1 which greeting is right?");
+    let v = r.lmc(&["next"]);
+    assert_eq!(asked_kinds(&v), ["stuck"], "{v}");
+    // Typed words are used at once.
+    r.answer(&v, "Say hello");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["agent"], "{v}");
+    assert!(r.lmc(&["task", "show", "T1"])["decision"]
+        .as_str()
+        .unwrap()
+        .ends_with("Say hello"));
+
+    let r = Repo::hands_off();
+    r.hands_off_to_build(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    worker_says(&r, "BLOCKED: T1 sign in to Sentry: the browser is open");
+    assert_eq!(asked_kinds(&r.lmc(&["next"])), ["stuck"]);
+}
+
+/// A failing final check goes back to the task whose file it names, twice at most.
+#[test]
+fn a_failing_final_check_goes_back_to_its_task() {
+    let r = Repo::hands_off();
+    r.hands_off_to_build(json!({"tasks": one_task(),
+        "checks": ["grep -q hello greet.sh || { echo 'greet.sh says no hello'; exit 1; }"]}));
+    r.write_tree("greet.sh", "echo bye\n");
+    for round in 0..3 {
+        let v = passes(&r, "T1");
+        assert_eq!(
+            action(&v, "run")["command"],
+            ".checkpoint/lmc verify",
+            "{v}"
+        );
+        assert_eq!(r.lmc(&["verify"])["ok"], false);
+        let v = r.lmc(&["next"]);
+        if round == 2 {
+            assert!(question(&v).starts_with("Replan or abandon?"), "{v}");
+            break;
+        }
+        assert_eq!(kinds(&v), ["agent"], "{v}");
+        let shown = r.lmc(&["task", "show", "T1"]);
+        assert!(shown["last_failure"]
+            .as_str()
+            .unwrap()
+            .contains("greet.sh says no hello"));
+    }
+}
+
+/// The safe default answers a point lmc found in the plan; a real choice is still the human's.
+#[test]
+fn a_point_with_a_safe_default_is_not_asked() {
+    let r = Repo::hands_off();
+    r.lmc(&["init", "spec.md"]);
+    let plan = |rule: Value, questions: Value| {
+        json!({"tasks": one_task(), "checks": ["sh greet.sh"], "questions": questions,
+               "irreversible": [{"action": "email the customer", "rule": rule, "task": null}]})
+    };
+    r.plan(plan(Value::Null, json!([])));
+    let v = r.lmc(&["next"]);
+    assert!(
+        prompt(&v).contains("Deny it to every agent"),
+        "the planner applies Ask: {v}"
+    );
+    r.plan(plan(
+        json!("ask mcp__claude_ai_Gmail__send_message"),
+        json!([{"id": "Q1", "text": "Who gets it?", "options": ["Everyone", "Only new customers"]}]),
+    ));
+    let v = r.lmc(&["next"]);
+    let qs = action(&v, "ask")["questions"].as_array().unwrap().clone();
+    assert_eq!(qs.len(), 1, "{v}");
+    assert!(
+        qs[0]["question"].as_str().unwrap().contains("Who gets it?"),
+        "{v}"
+    );
+}
+
+/// The human's words with a replan are their confirmation, when they wrote since the last step.
+#[test]
+fn a_replan_the_human_asked_for_is_not_confirmed_again() {
+    let r = Repo::hands_off();
+    r.hands_off_to_build(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    let c = r.lmc(&["replan", "greet", "in", "French"]);
+    assert!(is_decision(&c), "the human wrote nothing: {c}");
+    r.answer(&c, "Keep going");
+    r.lmc(&["resume"]);
+    r.hook("pre-tool", json!({"tool_name": "Bash", "session_id": "s", "tool_input": {"command": ".checkpoint/lmc next"}}));
+    r.hook(
+        "prompt",
+        json!({"session_id": "s", "prompt": "greet in French please"}),
+    );
+    let c = r.lmc(&["replan", "greet", "in", "French"]);
+    assert!(kinds(&c).is_empty(), "{c}");
+    let v = r.lmc(&["next"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:planner", "{v}");
+    assert!(prompt(&v).contains("greet in French"), "{v}");
 }
