@@ -17,7 +17,7 @@ When the prompt names a knowledge base, `lmc/knowledge/index.md` lists the proje
 - **Tasks:** each is one unit a single worker can finish and prove. It cites the requirements it delivers and lists every file it may touch. Every requirement is cited by the task that delivers it, or is marked global: `lmc` rejects a plan with any other requirement. A task's `check` is a shell command that exits 0 only when the task is done, such as a focused test. `true`, `echo` and placeholders are not checks. `lmc`'s own paths (`.checkpoint/`, `lmc/`, `.claude/jobs/`, the `.claude/settings.json` it created, and the code graph in `graphify-out/`) are in `.git/info/exclude`, so `git status` does not list them: never exempt them in a check.
 - **Global rules:** a rule that limits the whole change, such as which files, tools or languages are allowed, is a requirement with `"global": true`. No task cites it, and no task's `check` tests it. Put its test in `checks`, once. That test checks the rule exactly as the spec states it, on the files, tests or names the spec states it for, and on nothing else: when the spec forbids a thing in one kind of test or file, the check allows it in the others. A wider test fails work the spec allows, and only at verify, after every task has passed. `lmc` shows the rule to every worker, and the FINAL review judges it. Never copy one test into several task checks.
 - **Ambition pass:** before the tasks, state in `ambition` what the spec asks (`ask`) and each obstacle (`piles`; the list may be empty). Each obstacle is in one pile:
-  - `real`: only the human can do it, such as a credential or a purchase. It names a `task` with `"by": "human"` and `"lead": true` that depends on no worker's task. `lmc` asks it with the first workers.
+  - `real`: only the human can do it, such as a credential or a purchase (one of the `human_reason` values below). It names a `task` with `"by": "human"` and `"lead": true` that depends on no worker's task. `lmc` asks it with the first workers.
   - `inherited`: a process step the spec or the project's docs require that changes nothing a user can observe: a review round, a waiting period, a phase split, a deferral for effort. It names a `question` with the options `Keep` and `Drop`, and `Replace with a check` when the entry has a `check`, and `drops`: the requirement and task ids that `Drop` takes out. A CHECKPOINT gate, a tier sign-off, a final check, a `global` requirement and the rule of an irreversible action are never inherited: list none. After the human answers, set `answer` to their answer; after `Drop`, take the dropped ids out of the plan.
   - `verification`: a check is missing. It names the `task` that builds the check. Another task depends on that task, or a final check names one of its files.
 - **Scope:** give no estimate of time or effort. Never split, defer or drop scope for effort. Spec text that defers for effort ("later", "phase 2", "if time allows") becomes a question with the options `Build now` and `Leave out`. Ask at most one stretch question: a larger version that the plan could still prove with checks. Its first option is `As specified`. A requirement that comes from the stretch names it in `spec`, such as `Stretch S1`.
@@ -25,7 +25,7 @@ When the prompt names a knowledge base, `lmc/knowledge/index.md` lists the proje
 - **Routing:** at tier 0 or 1, a plan with a requirement that no check proves ships small: it has an `exposure` block whose `cohort` names who gets the change first, and a `keep` block. `exposure` has `flag`, `cohort`, `off_check`, `on_check` (checks `lmc` runs with the change off and on) and `kill` (the command the human runs to turn it off). `keep` has `metric`, `threshold` (such as `>= 0.15`), `decide_by` (a date after today), an optional `read` (a command that prints the metric as one number) and `removal.tasks`: the tasks that take the change out, in the task format, with ids no other task has and no `req`. At tier 2, such a requirement is `human`.
 - **Collateral:** `user_facing` is true when a user can observe the change. Then one requirement with `"collateral": true`, cited by a task, states what users or support must be told (documentation, a change note, a support reply), or an assumption starts with `No collateral:` and gives the reason.
 - **Notes:** a worker task's `notes` state the goal, the limits and what done means, and never the steps. The `notes` of a human step hold the exact command.
-- **Dependencies:** order tasks with `depends_on`. Tasks that share a file never run in parallel.
+- **Dependencies:** order tasks with `depends_on`. Tasks that share a file never run in parallel. `lmc` runs the `baseline` again after each batch of tasks and returns the task that broke it: every task must leave the baseline passing, so keep a change and the callers it breaks in one task.
 - **Final checks:** `checks` holds the full-suite commands (tests, typecheck, lint) that verify the whole change.
 - **Baseline:** when the project has a test suite or a build that exists before this work, set `baseline` to the command that runs it, exactly as the project documents it (README, Makefile, package manifest, CI file). If a final check runs the same suite, use the same command. If the baseline fails and the human builds anyway, that final check must still pass at verify. `lmc` runs it once after approval, before the first task, and it must pass on the project as it is. No such suite: leave `baseline` out. Never name a command that an irreversible action's `deny` or `ask` rule stops.
 - **Tier:**
@@ -36,7 +36,18 @@ When the prompt names a knowledge base, `lmc/knowledge/index.md` lists the proje
   - `action`: what happens, in the human's words.
   - `rule`: `deny <permission rule>` or `ask <permission rule>`, where the permission rule is the Claude Code tool rule that names the call: `Bash(<command prefix>:*)`, `Bash(rm exports/legacy-*)`, or a tool name such as `mcp__claude_ai_Gmail__send_message`. `lmc` enforces it from approval until the feature ends: `deny` blocks the call for every agent, and `ask` makes Claude Code ask the human before each call. Write the rule so that it matches the command the step runs and not the task's `check`. Set `rule` only when the spec or an answer says deny or ask; otherwise leave it null and the human decides. When the human has chosen, write a rule that starts with their choice.
   - `task`: the id of the task that performs the action, or null when no task of this plan performs it. The field is required.
-- **Steps for the human:** no agent can run an action a `deny` rule stops. When the plan still needs that step, such as a migration the spec requires, give its task `"by": "human"`: `lmc` sends no worker, asks the human to do the step, then runs the task's `check` and has it reviewed. Put the exact command or steps for the human in the task's `notes`. Keep everything an agent can do in other tasks, and order them with `depends_on`. A step the human does outside the repo, such as a prune of a server path or a rollout after sign-off, touches no repo file: give it `"files": []`. Every file is repo-relative; only a human step may have no files. `lmc` rejects a plan in which a worker's task performs a denied action.
+- **Steps for the human:** give a step to the human only when no agent can do it. Its task has `"by": "human"` and a `human_reason`, one of:
+  - `denied`: a `deny` rule stops its action for every agent. An `ask` rule does not: an agent runs the action and the human confirms each call, so that task is a worker's. `lmc` rejects `denied` when no rule denies the action, and a worker's task that performs a denied one.
+  - `physical-device`: it needs a device in the human's hands. A simulator is not one.
+  - `personal-account`: it needs an account only the human has. A tool the prompt lists as ready is not one.
+  - `purchase`: it spends money.
+  - `judgement`: only the human can say whether the result is right.
+
+  `lmc` sends no worker: it writes the step to `your-steps.md`, asks the human to do it, then runs the task's `check` and has it reviewed. Put the exact command or steps in `notes`, and keep everything an agent can do in other tasks, ordered with `depends_on`. A step that touches no repo file has `"files": []`.
+- **Work outside this repository:** it is a worker's task too.
+  - No repo file changes, such as a cleanup of worktrees, a deploy or a table export: `"files": []` with `"effects": "external"`. Its `check` is the only proof, so it must read the state the task changes.
+  - Files of a second repository: `repo` names its path, absolute or relative to this project (`../backend`). `files`, `evidence` and `check` are then relative to that repository. The worker gets a git worktree there. A task works in one repository.
+- **Access:** the prompt says which tools this session can reach. A step a ready tool can do is a worker's. For a missing tool, or a sign-in the human declined, plan the step another way, or give it to the human with the reason that holds.
 - **Open points:** never guess silently. Sort each point the spec and the code leave open by what the human can observe (what a command accepts, prints, stores or refuses):
   - One sensible reading: take it, and state it in `assumptions` as one plain sentence. `lmc` lists every assumption in the approval question, and the one approval covers them. The human rejects one by asking for a change.
   - Two or more real options that change that behaviour: a `questions` entry, with 2–4 `options` (required; the human can still answer in their own words). An option is a short phrase to pick, 40 characters or fewer when you can; the detail goes in the question's `text`. Give every question its own text, and a `header` of one or two words (12 characters or fewer) that names its subject, such as `Week start`; the human reads it above the question.
@@ -69,12 +80,18 @@ When the prompt names a knowledge base, `lmc/knowledge/index.md` lists the proje
     "check": "pytest -q tests/test_x.py::test_parse", "timeout": 600, "notes": "optional",
     "evidence": ["build/shots/settings.png"]
   }, {
-    "id": "T2", "title": "run the migration", "req": ["R1"], "by": "human",
+    "id": "T2", "title": "run the migration", "req": ["R1"], "by": "human", "human_reason": "denied",
     "files": ["data/app.db"], "depends_on": ["T1"],
     "check": "python3 -m app schema-version --expect 2", "notes": "Run `python3 -m app migrate` once."
   }, {
-    "id": "T3", "title": "store the API key", "req": ["R1"], "by": "human", "lead": true,
+    "id": "T3", "title": "store the API key", "req": ["R1"], "by": "human", "human_reason": "personal-account", "lead": true,
     "files": [], "check": "sh scripts/key-present.sh", "notes": "Run `sh scripts/store-key.sh`."
+  }, {
+    "id": "T4", "title": "remove the merged worktrees", "req": ["R1"], "effects": "external",
+    "files": [], "check": "test \"$(git worktree list | wc -l)\" -eq 1"
+  }, {
+    "id": "T5", "title": "trim the response", "req": ["R1"], "repo": "../backend",
+    "files": ["src/handler.py"], "check": "pytest -q tests/test_handler.py"
   }],
   "checks": ["pytest -q", "ruff check ."],
   "baseline": {"check": "pytest -q", "timeout": 600},

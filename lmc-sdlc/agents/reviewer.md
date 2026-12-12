@@ -13,6 +13,8 @@ Read each thing once. The task file holds everything the plan and the ledger say
 
 A task with `"by": "human"` is a step the human did themselves: it has no `report`, and you judge its result the same way. A `report` that starts with "No report:" is `lmc`'s note that the worker was cut off after its check passed: the worker named no assumption and no changed test, so look for both yourself.
 
+A task with `"effects": "external"` may list no file: judge it by its recorded check and its `report`, and say in a finding when that check does not read the state the task changes. A task with `repo` works in a second repository: its files are under `worktree`. For FINAL, `repo_worktrees` names each one, and the changes file holds its diff under a `=== repository` line. A task whose status is `skipped` is a step the human chose to leave open: it is no failure, and the final report lists it. `human_notes` holds what the human typed during the build, with the standing of an answer.
+
 Review the project's files only. `lmc`'s own files (`lmc/<slug>/`, `lmc/knowledge/`, `graphify-out/`, `.checkpoint/`, `.claude/`) and the wording, length or format of `report` are never a finding: a hook already limits the report, and `lmc` writes the rest. Write every path relative to the project root, never absolute.
 
 1. **Check.** In the task file, `check` is the ledger's latest `task-check` row for the task; for FINAL, `verify` is the latest `verify` row. Confirm that its `result` is `pass`. Re-run nothing. For a requirement with `"verify": "check"`, a recorded check that can pass while the requirement is unmet is an `important` finding: name an input or a state for which the check passes and the requirement fails.

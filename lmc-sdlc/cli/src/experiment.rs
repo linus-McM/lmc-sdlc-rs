@@ -345,17 +345,22 @@ pub fn trees(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<()> {
 }
 
 fn tree_of<'a>(st: &'a State, plan: &Plan, task: &str) -> Option<&'a Tree> {
-    let variant = plan.task(task)?.variant.as_ref()?;
-    st.exp.as_ref()?.trees.get(variant)
+    let t = plan.task(task)?;
+    match (&t.variant, &t.repo) {
+        (Some(variant), _) => st.exp.as_ref()?.trees.get(variant),
+        (None, Some(repo)) => st.repos.get(repo),
+        _ => None,
+    }
 }
 
-/// The context of `task`: its variant's worktree, or the feature's own.
+/// The context of `task`: its variant's worktree, its second repository's, or the feature's own.
 pub fn at(ctx: &Ctx, st: &State, plan: &Plan, task: &str) -> Ctx {
     let dir = tree_of(st, plan, task).map(|t| PathBuf::from(&t.worktree.dir));
     ctx.with_tree(dir.unwrap_or_else(|| ctx.tree.clone()))
 }
 
-/// The state as `task` sees it: the worktree and the starting commit are its variant's. Never saved.
+/// The state as `task` sees it: the worktree and the starting commit are its variant's, or its
+/// second repository's. Never saved.
 pub fn view<'a>(st: &'a State, plan: &Plan, task: &str) -> Cow<'a, State> {
     let Some(t) = tree_of(st, plan, task) else {
         return Cow::Borrowed(st);
@@ -373,19 +378,22 @@ pub fn seat<'a>(ctx: &Ctx, st: &'a State, plan: &Plan, task: &str) -> (Ctx, Cow<
     (at(ctx, st, plan, task), view(st, plan, task))
 }
 
-fn dirs(st: &State) -> impl Iterator<Item = &str> {
-    st.exp
-        .iter()
-        .flat_map(|e| e.trees.values())
-        .map(|t| t.worktree.dir.as_str())
+fn variant_dirs(st: &State) -> impl Iterator<Item = &str> {
+    let trees = st.exp.iter().flat_map(|e| e.trees.values());
+    trees.map(|t| t.worktree.dir.as_str())
 }
 
-/// True when `abs` is in a variant's worktree of this feature.
+/// The worktrees of the feature besides its own: its variants', and its second repositories'.
+fn dirs(st: &State) -> impl Iterator<Item = &str> {
+    variant_dirs(st).chain(st.repos.values().map(|t| t.worktree.dir.as_str()))
+}
+
+/// True when `abs` is in a variant's or a second repository's worktree of this feature.
 pub fn houses(st: &State, abs: &Path) -> bool {
     dirs(st).any(|d| abs.starts_with(d))
 }
 
-/// A tool call that names a variant's worktree is judged there.
+/// A tool call that names a variant's or a second repository's worktree is judged there.
 pub fn rebind(ctx: Ctx, ev: &Value) -> Ctx {
     if !ev["tool_input"].is_object() {
         return ctx;
@@ -410,7 +418,7 @@ pub fn rebind(ctx: Ctx, ev: &Value) -> Ctx {
 
 /// While the variants are built, code is edited in a variant's worktree, never in the feature's.
 pub fn misplaced(ctx: &Ctx, st: &State, rel: &str) -> Option<String> {
-    let dirs: Vec<&str> = dirs(st).collect();
+    let dirs: Vec<&str> = variant_dirs(st).collect();
     let here = ctx.tree.to_string_lossy();
     let wrong = st.phase == "building"
         && !dirs.is_empty()

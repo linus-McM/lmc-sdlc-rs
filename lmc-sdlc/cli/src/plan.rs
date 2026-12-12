@@ -68,6 +68,17 @@ pub struct Task {
     /// denies to agents. lmc asks them, then runs the check; no worker is sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// Why no agent can do a `human` step: one of `HUMAN_REASONS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_reason: Option<String>,
+    /// `external`: what the task changes is outside every repository (a worktree, a table, a
+    /// service), so it may list no file and its check is the proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<String>,
+    /// The path of a second repository the task works in. `files` are relative to it, and the
+    /// worker gets a worktree there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     /// A step of the human that waits for no agent: lmc asks it with the first workers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lead: bool,
@@ -86,7 +97,30 @@ impl Task {
     pub fn by_human(&self) -> bool {
         self.by.as_deref() == Some("human")
     }
+
+    /// Why the step is the human's, in words. Empty for a plan that states no reason.
+    pub fn why_human(&self) -> &'static str {
+        HUMAN_REASONS
+            .iter()
+            .find(|(k, _)| self.human_reason.as_deref() == Some(k))
+            .map_or("", |(_, why)| why)
+    }
+
+    /// True when what the task does is outside every repository.
+    pub fn external(&self) -> bool {
+        self.effects.as_deref() == Some(EXTERNAL)
+    }
 }
+
+/// Why a step is the human's and no agent's, and how the human reads it.
+const HUMAN_REASONS: [(&str, &str); 5] = [
+    ("denied", "a rule denies it to every agent"),
+    ("physical-device", "it needs your device"),
+    ("personal-account", "it needs your own account"),
+    ("purchase", "it spends money"),
+    ("judgement", "it needs your judgement"),
+];
+const EXTERNAL: &str = "external";
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Irreversible {
@@ -524,6 +558,16 @@ impl Plan {
         self
     }
 
+    /// The plan with the steps `ids`, which the human handed to an agent, as workers' tasks.
+    pub fn handed(mut self, ids: &BTreeSet<String>) -> Plan {
+        for t in self.tasks.iter_mut().filter(|t| ids.contains(&t.id)) {
+            t.by = None;
+            t.human_reason = None;
+            t.lead = false;
+        }
+        self
+    }
+
     pub fn tier(&self) -> i64 {
         self.tier.unwrap_or(1)
     }
@@ -607,15 +651,10 @@ impl Plan {
             .collect()
     }
 
-    /// True when the plan lets a task write `path`: one of its files, or evidence of its check.
-    pub fn lists(&self, path: &str) -> bool {
-        let named = |t: &Task| t.files.iter().chain(&t.evidence).any(|f| f == path);
-        self.tasks.iter().any(named)
-    }
-
-    /// The plan's claim: every file a task may touch, once.
+    /// The plan's claim: every file of this repository a task may touch, once.
     pub fn files(&self) -> Vec<String> {
-        let all: BTreeSet<&String> = self.tasks.iter().flat_map(|t| &t.files).collect();
+        let here = self.tasks.iter().filter(|t| t.repo.is_none());
+        let all: BTreeSet<&String> = here.flat_map(|t| &t.files).collect();
         all.into_iter().cloned().collect()
     }
 }
@@ -965,6 +1004,49 @@ fn derived(
     }
 }
 
+/// A step is the human's only when no agent can do it: the plan says why, and `denied` holds only
+/// when a rule denies the action. An `ask` rule lets an agent act after the human confirms.
+fn human_reason(p: &Plan, t: &Task, e: &mut Vec<String>) {
+    let reasons = || HUMAN_REASONS.map(|(k, _)| k).join(", ");
+    match t.human_reason.as_deref() {
+        None if !t.by_human() => {}
+        Some(_) if !t.by_human() => e.push(format!(
+            "{}: `human_reason` is for a step the human does (`\"by\": \"human\"`)",
+            t.id
+        )),
+        None => e.push(format!(
+            "{}: `human_reason` is missing. Say why no agent can do the step: {}. If none holds, take `by` out: an \
+             agent does it",
+            t.id,
+            reasons()
+        )),
+        Some(r) if !HUMAN_REASONS.iter().any(|(k, _)| *k == r) => e.push(format!(
+            "{}: human_reason {r:?} is not one of {}",
+            t.id,
+            reasons()
+        )),
+        Some("denied") => {
+            // An action with no rule yet waits for the human's choice, which may be to deny it.
+            let may_deny = |a: &Irreversible| {
+                a.rule_text()
+                    .map_or(true, |r| !Rule::parse(r).is_ok_and(|r| r.mode == "ask"))
+            };
+            let mut acts = p
+                .irreversible
+                .iter()
+                .filter(|a| a.task_id() == Some(&t.id));
+            if !acts.any(may_deny) {
+                e.push(format!(
+                    "{}: no rule denies the step to agents. An `ask` rule lets an agent run it after the human \
+                     confirms each call: take `by` and `human_reason` out, or give the reason that holds",
+                    t.id
+                ));
+            }
+        }
+        Some(_) => {}
+    }
+}
+
 /// Structural errors (the planner must fix them) and derived ambiguities (the human decides; never guessed, J-4).
 pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
     let mut e = Vec::new();
@@ -1095,14 +1177,29 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
                 e.push(format!("{}: cites unknown requirement {r}", t.id));
             }
         }
-        // A step the human does outside the repo (a rollout, a prune of a server path) touches
-        // no repo file: only a worker's task must name the files it writes.
-        if t.files.is_empty() && !t.by_human() {
+        // A step outside every repo (a rollout, a cleanup of worktrees) touches no repo file. A
+        // worker's task must say so, and its check is then the only proof.
+        if t.effects.is_some() && !t.external() {
             e.push(format!(
-                "{}: files is empty (a step the human does outside the repo takes \"by\": \"human\" and may leave files empty)",
+                "{}: `effects` is \"{EXTERNAL}\" for a task that changes something outside every repository, or absent",
                 t.id
             ));
         }
+        if t.files.is_empty() && !t.by_human() {
+            if !t.external() {
+                e.push(format!(
+                    "{}: files is empty (a worker's task that changes no repo file takes \"effects\": \"{EXTERNAL}\"; \
+                     a step only the human can do takes \"by\": \"human\")",
+                    t.id
+                ));
+            } else if no_check(&t.check) {
+                e.push(format!(
+                    "{}: `{}` is no real check, and it is the only proof of a task with no file",
+                    t.id, t.check
+                ));
+            }
+        }
+        human_reason(p, t, &mut e);
         if t.by.as_deref().is_some_and(|b| b != "human") {
             e.push(format!(
                 "{}: `by` is \"human\" for a step the human does themselves, or absent for a worker",
@@ -1549,7 +1646,7 @@ pub fn levels(tasks: &[Task]) -> BTreeMap<String, usize> {
 
 /// `body` as a fenced code block. The fence is longer than any run of backticks in the body, so
 /// a command that holds `|` or backticks is shown as written.
-fn fenced(body: &str) -> Vec<String> {
+pub(crate) fn fenced(body: &str) -> Vec<String> {
     let (mut run, mut longest) = (0, 0);
     for c in body.chars() {
         run = if c == '`' { run + 1 } else { 0 };
@@ -1634,6 +1731,17 @@ pub fn render_md(p: &Plan, title: &str, answers: &BTreeMap<String, Answer>) -> S
                 "- Done by: you. No agent is sent: lmc asks you to do the step, then runs the check."
                     .into(),
             );
+            if !t.why_human().is_empty() {
+                l.push(format!("- Why you: {}.", t.why_human()));
+            }
+        }
+        if let Some(repo) = &t.repo {
+            l.push(format!(
+                "- Repository: `{repo}`. The files are relative to it, and the task is built in a git worktree there."
+            ));
+        }
+        if t.external() {
+            l.push("- Changes something outside every repository: its check is the proof.".into());
         }
         if t.lead {
             l.push("- Asked when the build starts, with the first workers.".into());

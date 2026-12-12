@@ -4,11 +4,15 @@
 //! returns the exact actions to perform (spawn an agent, invoke a skill, ask the human, run a
 //! command, wait for the human, or done). `lmc hook <event>` runs the Claude Code gates.
 
+mod access;
+mod auto;
 mod batch;
 mod ctx;
 mod decide;
+mod deliver;
 mod diagram;
 mod experiment;
+mod faults;
 mod flow;
 mod hooks;
 mod impossible;
@@ -16,9 +20,11 @@ mod keep;
 mod knowledge;
 mod ladder;
 mod plan;
+mod repos;
 mod settings;
 mod signals;
 mod spec;
+mod steps;
 mod streams;
 mod stretch;
 mod worktree;
@@ -40,6 +46,11 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
         "next",
         flow::cmd_next,
         "next [--stage plan|build]     the coordinator's next actions",
+    ),
+    (
+        "access",
+        access::cmd_access,
+        "access <tool>[=<state>]... | none   the tools the spec may need, listed before the plan",
     ),
     (
         "change",
@@ -65,6 +76,11 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
         "verify",
         flow::cmd_verify,
         "verify                        rerun every check after the build",
+    ),
+    (
+        "deliver",
+        deliver::cmd_deliver,
+        "deliver                       commit the finished work, push its branch, open the pull request",
     ),
     (
         "status",

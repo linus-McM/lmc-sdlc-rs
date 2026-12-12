@@ -134,8 +134,8 @@ fn bind(ctx: Ctx, ev: &Value) -> (Ctx, Option<String>) {
         "AskUserQuestion" => {
             let asked = ti["questions"].to_string();
             let asks = |st: &State| {
-                let tag = st.pending.as_ref().map(|p| format!("[lmc {}]", p.id));
-                tag.is_some_and(|t| asked.contains(&t))
+                st.open()
+                    .any(|p| asked.contains(&format!("[lmc {}]", p.id)))
             };
             let (desk, at_desk) = ctx.desk();
             if asks(&at_desk) {
@@ -338,7 +338,7 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
         // judge it as they judge a shell command: the tree is kept now, and `post-mcp` compares.
         // A reviewer's call is judged in every phase: it changes no file at any time.
         if reviewer || edits_are_gated(&st) {
-            save_tree(ctx, ev);
+            save_tree(ctx, &st, ev);
         }
         return Ok(pass(rule));
     }
@@ -347,7 +347,7 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
         // A shell command names no file, so the edit gates cannot judge it before it runs. They
         // judge it afterwards: the tree as it is now is kept, and `post-bash` compares.
         if edits_are_gated(&st) && !lmc_only(cmd, &root) {
-            save_tree(ctx, ev);
+            save_tree(ctx, &st, ev);
         }
         return Ok(pass(rule));
     }
@@ -394,10 +394,9 @@ fn session_of(ev: &Value) -> Option<&str> {
 
 /// The question lmc waits on, when the human has not answered it and has not said "not now".
 fn open_question(st: &State, led: &[Value]) -> Option<String> {
-    st.pending
-        .as_ref()
+    st.open()
         .filter(|_| !st.held)
-        .filter(|p| {
+        .find(|p| {
             !led.iter()
                 .any(|r| r["gate"] == "human" && r["decision"] == p.id.as_str())
         })
@@ -541,8 +540,14 @@ fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<Str
     let path = edited(ti)?;
     let found = locate(ctx, path);
     if found.is_none() {
-        // Outside the project: only Worktrunk's own configuration is lmc's concern there.
+        // Outside the project: Worktrunk's own configuration and the checkout of a second
+        // repository are lmc's concern there.
+        let checkout = || {
+            let plan = load_plan(ctx, st).ok()?;
+            crate::repos::refusal(ctx, st, &plan, &absolute(ctx, path))
+        };
         return crate::worktree::config_refusal(st, Path::new(path), None, false)
+            .or_else(checkout)
             .map(|why| (why, None));
     }
     let (r, in_tree) = found?;
@@ -591,6 +596,7 @@ fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<Str
         crate::batch::RELEASE,
         crate::batch::EJECTED,
         crate::experiment::WINNER,
+        crate::steps::FILE,
     ];
     if let Some(name) = own.iter().find(|f| r == format!("{work}{f}")) {
         return Some((format!("{name} is lmc's record: only lmc writes it"), None));
@@ -716,10 +722,11 @@ fn post_edit(ctx: &Ctx, ev: &Value) -> Res<i32> {
         return Ok(0);
     }
     let plan = load_plan(ctx, &st)?;
-    if !plan.lists(&r) {
+    if !crate::repos::listed(ctx, &st, &plan, &r) {
         ctx.record(&st.slug, "plan-sync", "fail", &r, json!({}));
         return Ok(block(&format!(
-            "{r} is not in any task's files. Revert it, or end with `BLOCKED: <id> needs {r}` so the human can replan."
+            "{r} is not in any task's files. Revert it, or end with `BLOCKED: <id> needs {r}: <reason>`: \
+             lmc sends the fault to the task that owns the file, or asks the human."
         )));
     }
     Ok(0)
@@ -776,7 +783,7 @@ pub(crate) fn signatures(ctx: &Ctx, dir: &Path) -> BTreeMap<String, String> {
 ///
 /// A feature in a worktree leaves the session's checkout as it is, so that checkout's files are
 /// watched too. They are named by absolute path: no task lists one.
-fn tree(ctx: &Ctx) -> BTreeMap<String, String> {
+fn tree(ctx: &Ctx, st: &State) -> BTreeMap<String, String> {
     let own = |p: &str| {
         [GATE, WORK, crate::knowledge::GRAPH_DIR]
             .iter()
@@ -791,6 +798,14 @@ fn tree(ctx: &Ctx) -> BTreeMap<String, String> {
             let abs = ctx.root.join(&p);
             if !own(&p) && !abs.starts_with(&ctx.tree) {
                 out.insert(abs.display().to_string(), sig);
+            }
+        }
+    }
+    // The worktrees and the checkouts of the second repositories, by absolute path too.
+    for dir in crate::repos::watched(ctx, st) {
+        for (p, sig) in signatures(ctx, &dir) {
+            if !own(&p) {
+                out.insert(dir.join(&p).display().to_string(), sig);
             }
         }
     }
@@ -810,7 +825,7 @@ fn tree_path(ctx: &Ctx, ev: &Value) -> PathBuf {
     ctx.gate.join("tree").join(format!("{id}.json"))
 }
 
-fn save_tree(ctx: &Ctx, ev: &Value) {
+fn save_tree(ctx: &Ctx, st: &State, ev: &Value) {
     let path = tree_path(ctx, ev);
     let Some(dir) = path.parent() else { return };
     let _ = fs::create_dir_all(dir);
@@ -826,7 +841,7 @@ fn save_tree(ctx: &Ctx, ev: &Value) {
             let _ = fs::remove_file(old.path());
         }
     }
-    let _ = fs::write(path, json!(tree(ctx)).to_string());
+    let _ = fs::write(path, json!(tree(ctx, st)).to_string());
 }
 
 /// PostToolUse on Bash and on a connector (`mcp__`) call: the files that changed while it ran are
@@ -857,17 +872,22 @@ fn post_run(ctx: &Ctx, ev: &Value) -> Res<i32> {
         (format!("the call of `{tool}`"), "the call")
     };
     let before: BTreeMap<String, String> = serde_json::from_str(&text).unwrap_or_default();
-    let mut changed: Vec<String> = tree(ctx)
+    let mut changed: Vec<String> = tree(ctx, &st)
         .into_iter()
         .filter(|(p, sig)| before.get(p) != Some(sig))
         .map(|(p, _)| p)
         .filter(|p| !byproduct(p))
         .collect();
     // A file of the session's checkout, when the feature is built in a worktree.
-    let elsewhere = if changed.iter().any(|p| Path::new(p).is_absolute()) {
+    let home = crate::repos::home(ctx, &st);
+    let outside = |p: &String| {
+        let p = Path::new(p);
+        p.starts_with(&ctx.root) && !p.starts_with(&home)
+    };
+    let elsewhere = if changed.iter().any(outside) {
         format!(
             " This feature is built in the git worktree {}: the session's checkout stays as it is.",
-            ctx.tree.display()
+            home.display()
         )
     } else {
         String::new()
@@ -910,7 +930,8 @@ fn post_run(ctx: &Ctx, ev: &Value) -> Res<i32> {
         let judged: Vec<String> = changed
             .iter()
             .filter(|p| {
-                let mut owners = plan.tasks.iter().filter(|t| t.files.contains(p)).peekable();
+                let owns = |t: &&crate::plan::Task| crate::repos::owns(ctx, &st, t, p);
+                let mut owners = plan.tasks.iter().filter(owns).peekable();
                 owners.peek().is_some() && !owners.any(|t| at_work(&t.id))
             })
             .cloned()
@@ -934,7 +955,7 @@ fn post_run(ctx: &Ctx, ev: &Value) -> Res<i32> {
             return Ok(0);
         }
     }
-    changed.retain(|p| !plan.lists(p));
+    changed.retain(|p| !crate::repos::listed(ctx, &st, &plan, p));
     if changed.is_empty() {
         return Ok(0);
     }
@@ -948,7 +969,7 @@ fn post_run(ctx: &Ctx, ev: &Value) -> Res<i32> {
     };
     Ok(block(&format!(
         "{} changed while {ran} ran, and no task lists it in its files. If {it} wrote it, undo \
-         only what it wrote, or end with `BLOCKED: <id> needs <file>` so the human can replan. {UNDO} {after}{elsewhere}",
+         only what it wrote, or end with `BLOCKED: <id> needs <file>: <reason>`. {UNDO} {after}{elsewhere}",
         list(&changed)
     )))
 }
@@ -1040,12 +1061,14 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
     if role == "reviewer" {
         // A finding names a file relative to the project, whatever path the reviewer wrote.
         let mut msg = msg.to_string();
+        let repos = st.repos.values().map(|t| Some(t.worktree.dir.clone()));
         for root in [
             Some(ctx.tree.display().to_string()),
             Some(ctx.root.display().to_string()),
             ev["cwd"].as_str().map(String::from),
         ]
         .into_iter()
+        .chain(repos)
         .flatten()
         .filter(|r| r.len() > 1)
         {
@@ -1117,7 +1140,8 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
                     .filter_map(|x| x.as_str().map(String::from))
                     .collect();
                 for t in &load_plan(ctx, &st)?.tasks {
-                    if t.files.iter().any(|f| files.contains(&f.as_str())) && !ids.contains(&t.id) {
+                    let owns = |f: &&str| crate::repos::owns(ctx, &st, t, f);
+                    if files.iter().any(owns) && !ids.contains(&t.id) {
                         ids.push(t.id.clone());
                     }
                 }
@@ -1199,7 +1223,7 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
                 "task-blocked",
                 "fail",
                 m[2].trim(),
-                json!({"task": id}),
+                json!({"task": id, "needs": crate::faults::needs(&m[2])}),
             );
             return Ok(0);
         }

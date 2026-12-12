@@ -78,7 +78,7 @@ fn installed() -> bool {
 }
 
 /// A word for `sh`, quoted only when it holds a character the shell reads.
-fn q(s: &str) -> String {
+pub(crate) fn q(s: &str) -> String {
     let plain = !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || "_-./=:@+,".contains(c));
@@ -146,7 +146,7 @@ fn linked(ctx: &Ctx) -> bool {
 /// The branch a feature starts from and is compared with: the one the repository's pull requests
 /// target. That is `develop` or `dev` where it exists, else the default branch; the remote's copy
 /// after a fetch, or the local branch when there is no remote.
-fn base_of(ctx: &Ctx) -> String {
+pub(crate) fn base_of(ctx: &Ctx) -> String {
     let git = |a: &[&str]| ctx.git(a).map(|s| s.trim().to_string());
     let has = |r: &str| git(&["rev-parse", "--verify", "--quiet", r]).is_some();
     if git(&["remote", "get-url", "origin"]).is_some() {
@@ -326,6 +326,24 @@ pub fn extra(ctx: &Ctx, branch: &str, base: &str) -> Res<Worktree> {
     Ok(w)
 }
 
+/// True when lmc can make a worktree here.
+pub fn available() -> bool {
+    enabled() && installed()
+}
+
+/// The worktree of the feature in a second repository (`there`), listed for the session of `ctx`.
+pub fn second(ctx: &Ctx, there: &Ctx, slug: &str) -> Res<Worktree> {
+    let top = there
+        .git(&["rev-parse", "--show-toplevel"])
+        .unwrap_or_default();
+    approved(there, top.trim())?;
+    let (mut w, _) = enter(there, format!("feat/{slug}"), base_of(there))?;
+    // `here` says that the session's checkout is the worktree, and this is never that checkout.
+    w.here = false;
+    list(ctx, &mut w)?;
+    Ok(w)
+}
+
 /// `lmc init`: the worktree the feature is built in. lmc makes it with `wt switch --create` from
 /// the integration branch and runs its setup hooks, or enters the one its branch already has.
 /// Nothing of lmc's is written before this returns, so a refusal leaves no feature behind.
@@ -429,20 +447,21 @@ pub fn list(ctx: &Ctx, w: &mut Worktree) -> Res<()> {
         return Ok(());
     }
     let added = crate::settings::install(&ctx.root, &[("additionalDirectories", w.path.clone())])?;
-    w.listed = !added.is_empty();
+    w.listed |= !added.is_empty();
     Ok(())
 }
 
-/// The feature ended: lmc takes its folder, and the folder of every variant of its experiment,
-/// back out of the settings, if it put them there. The worktrees stay, because the human commits
-/// in them.
+/// The feature ended: lmc takes its folder, and the folder of every variant of its experiment and
+/// of every second repository, back out of the settings, if it put them there. The worktrees stay,
+/// because the human commits in them.
 pub fn release(ctx: &Ctx, st: &mut State) {
     let variants = st
         .exp
         .iter_mut()
         .flat_map(|e| e.trees.values_mut())
         .map(|t| &mut t.worktree);
-    for w in st.worktree.iter_mut().chain(variants) {
+    let repos = st.repos.values_mut().map(|t| &mut t.worktree);
+    for w in st.worktree.iter_mut().chain(variants).chain(repos) {
         unlist(ctx, w);
     }
 }
@@ -652,8 +671,12 @@ pub fn summary(ctx: &Ctx, st: &State, led: &[Value]) -> Option<Value> {
         );
     }
     if st.phase == "done" && !w.here {
+        let first = match st.delivery {
+            Some(_) => "",
+            None => "commit there, and ",
+        };
         message += &format!(
-            " The worktree is left in place: commit there, and run `wt remove {}` after the pull request merges.",
+            " The worktree is left in place: {first}run `wt remove {}` after the pull request merges.",
             w.branch
         );
     }
