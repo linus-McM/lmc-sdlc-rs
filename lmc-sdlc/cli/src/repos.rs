@@ -24,6 +24,12 @@ fn dir_of(ctx: &Ctx, repo: &str) -> PathBuf {
     dir.canonicalize().unwrap_or(dir)
 }
 
+/// The git folder that every worktree of the repository of `dir` shares. `None` outside git.
+pub fn common(ctx: &Ctx, dir: &Path) -> Option<PathBuf> {
+    let out = ctx.git_in(dir, &["rev-parse", "--git-common-dir"])?;
+    dir.join(out.trim()).canonicalize().ok()
+}
+
 /// What is wrong with the second repositories of a plan.
 pub fn errors(ctx: &Ctx, plan: &Plan) -> Vec<String> {
     let repos = named(plan);
@@ -34,15 +40,11 @@ pub fn errors(ctx: &Ctx, plan: &Plan) -> Vec<String> {
         );
         return e;
     }
-    let common = |dir: &Path| {
-        let out = ctx.git_in(dir, &["rev-parse", "--git-common-dir"])?;
-        dir.join(out.trim()).canonicalize().ok()
-    };
     for repo in repos {
         let dir = dir_of(ctx, repo);
-        let why = if !dir.is_dir() || common(&dir).is_none() {
+        let why = if !dir.is_dir() || common(ctx, &dir).is_none() {
             "is no git repository lmc can read"
-        } else if common(&dir) == common(&ctx.root)
+        } else if common(ctx, &dir) == common(ctx, &ctx.root)
             || dir.starts_with(&ctx.root)
             || ctx.root.starts_with(&dir)
         {

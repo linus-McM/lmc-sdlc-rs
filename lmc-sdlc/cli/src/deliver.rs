@@ -193,6 +193,44 @@ fn sh(dir: &Path, command: &str) -> Result<String, String> {
     }
 }
 
+/// What the last build of `spec`, a path from the project's root, delivered in this repository.
+/// `None` when that build is not delivered.
+pub fn delivered(ctx: &Ctx, spec: &str) -> Option<Pull> {
+    let led = ctx.ledger();
+    let of_spec = |r: &Value| {
+        let detail = r["detail"].as_str().unwrap_or_default();
+        r["gate"] == "init" && detail.ends_with(&format!("/{spec}"))
+    };
+    let init = led.iter().rposition(of_spec)?;
+    let own = led[init + 1..]
+        .iter()
+        .filter(|r| r["job"] == led[init]["job"]);
+    // A later spec may have had the same slug.
+    let row = own
+        .take_while(|r| r["gate"] != "init")
+        .filter(|r| r["gate"] == PHASE && r["result"] == "pass")
+        .last()?;
+    serde_json::from_value(row["pulls"][0].clone()).ok()
+}
+
+/// True when the work of `pull` is in the branch a new feature starts from, or GitHub says that its
+/// pull request is merged: a squash leaves none of its commits.
+pub fn merged(ctx: &Ctx, pull: &Pull) -> bool {
+    let base = crate::worktree::base_of(ctx);
+    // In a repository whose trunk lmc does not know, the base is the branch that is checked out.
+    let in_base = |commit: &String| {
+        base != pull.branch
+            && ctx
+                .git(&["merge-base", "--is-ancestor", commit, &base])
+                .is_some()
+    };
+    let state = |url: &String| {
+        let ask = format!("{} pr view {} --json state --jq .state", q(&gh()), q(url));
+        sh(&ctx.root, &ask).is_ok_and(|state| state == "MERGED")
+    };
+    pull.commit.as_ref().is_some_and(in_base) || pull.url.as_ref().is_some_and(state)
+}
+
 /// Commit `files`, and nothing else, on the feature's branch. A hook that rewrites files (a
 /// formatter) fails the commit once: what it wrote is added, and the commit runs again.
 fn commit(dir: &Path, files: &[String], message: &Path) -> Result<(), String> {
@@ -253,6 +291,13 @@ fn pull(
         if sh(dir, "git remote get-url origin").is_err() {
             p.note = Some("the repository has no remote `origin`, so nothing was pushed".into());
             return Ok(());
+        }
+        // Before the push: a hosting service may make the first branch it gets the default one.
+        if crate::worktree::on_origin(dir, &base) == Some(false) {
+            return Err(format!(
+                "the remote has no branch `{base}`: run `git push -u origin {}`, then say continue",
+                q(&base)
+            ));
         }
         let head = q(&p.branch);
         sh(dir, &format!("git push -q -u origin {head}"))?;
@@ -524,7 +569,22 @@ pub fn report(st: &State, report: &mut Value) {
 /// What the approval covers, said in its question.
 pub fn promise(ctx: &Ctx, st: &State) -> String {
     if !possible(ctx) {
-        return "Once you approve, lmc builds to the end without asking.".into();
+        let why = match ctx.git_in(&ctx.tree, &["rev-parse", "--git-dir"]) {
+            Some(_) => "the repository has no commit",
+            None => "this folder is not a git repository",
+        };
+        return format!(
+            "Nothing will be committed and no pull request is opened: {why}. Once you approve, lmc builds to the end \
+             without asking."
+        );
+    }
+    if ctx
+        .git_in(&ctx.tree, &["remote", "get-url", "origin"])
+        .is_none()
+    {
+        return "Once you approve, lmc builds to the end and commits on a branch. This repository has no remote \
+                `origin`, so that branch is not pushed and gets no pull request."
+            .into();
     }
     let base = st
         .worktree

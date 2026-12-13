@@ -46,10 +46,10 @@ pub struct Tool {
     pub declined: bool,
 }
 
-/// Only a build that asks every question lists the tools first, unless `LMC_ACCESS=off`: otherwise a
-/// tool is used as if it works, and a sign-in is asked for when a worker meets it.
+/// The tools are listed first unless `LMC_ACCESS=off`: one early question is worth more than a sign-in
+/// that a worker meets in the middle of the build.
 fn enabled() -> bool {
-    !crate::auto::on() && std::env::var("LMC_ACCESS").map_or(true, |v| v != "off")
+    std::env::var("LMC_ACCESS").map_or(true, |v| v != "off")
 }
 
 fn known(tool: &str) -> Option<&'static (&'static str, &'static str, Option<&'static str>)> {

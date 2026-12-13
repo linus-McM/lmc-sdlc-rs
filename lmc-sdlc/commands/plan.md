@@ -6,7 +6,8 @@ allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/scripts/lmc *), Bash(.checkpoint/lmc *
 Arguments: $ARGUMENTS
 
 - `status`: run `.checkpoint/lmc status` and show its `message`. Stop.
-- A spec path: run `"${CLAUDE_PLUGIN_ROOT}/scripts/lmc" init <spec-path>`, then the loop. Add `--no-worktree`, `--branch <name>` or `--kind <batch|experiment>` only when the human asked for it. When the verdict has `worktree.message`, show it verbatim before the loop. When it has `actions`, do them, then do what its `after` says.
+- A spec path: run `"${CLAUDE_PLUGIN_ROOT}/scripts/lmc" init <spec-path>`, then the loop. Add `--no-worktree`, `--branch <name>` or `--kind <batch|experiment>` only when the human asked for it. A spec that is a stage waits until the stage before it is merged: add `--merged` only when the human says that it is merged. When the verdict has `worktree.message`, show it verbatim before the loop. When it has `actions`, do them, then do what its `after` says.
+- A refusal that tells you to put `LMC_ROOT` before the command is about `init`: run it again with that. `.checkpoint/lmc` knows its project, so put nothing before it.
 - The slug of an active feature: the loop for that feature.
 - Nothing: the loop (it resumes the plan in progress).
 
@@ -29,7 +30,7 @@ Run `.checkpoint/lmc next --stage plan`. It prints one JSON verdict. After the a
 
 When the plan is approved and the human asks to change it, run `.checkpoint/lmc replan '<what they want changed, in their words>'`, or `.checkpoint/lmc replan` when they did not say what. It asks them to confirm. Then do what its `after` says.
 
-When `ok` is false, show `reason` and end your turn. A refused `init` means another feature is active: do not plan, build or finish anything in this turn. Only when the human then says to abandon that feature, run the refusal's `abandon` command; it asks them to confirm.
+When `ok` is false, show `reason` and end your turn. A refused `init` means another feature is active: do not plan, build or finish anything in this turn. The same holds when it says that the stage before this one is not merged. Only when the human then says to abandon the active feature, run the refusal's `abandon` command; it asks them to confirm.
 
 Rules:
 - Never edit under `.checkpoint/`.

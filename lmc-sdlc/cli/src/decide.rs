@@ -232,7 +232,7 @@ static PAIR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(\[lmc [a-z]+-\d+\])"="([^"]*)""#).unwrap());
 
 /// Every string inside `v`, one per line, such as the text blocks of a tool result.
-fn strings(v: &Value, out: &mut String) {
+pub(crate) fn strings(v: &Value, out: &mut String) {
     match v {
         Value::String(s) => {
             out.push_str(s);
