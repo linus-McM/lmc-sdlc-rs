@@ -56,6 +56,20 @@ fn last_json(out: &str) -> Value {
     panic!("no JSON verdict in output:\n{out}");
 }
 
+/// Runs `c` with `input` on standard input; returns what it prints.
+fn piped(mut c: Command, input: &str) -> String {
+    let mut child = c
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 impl Repo {
     fn new() -> Repo {
         let tmp = tempdir();
@@ -191,21 +205,9 @@ impl Repo {
     }
 
     fn hook(&self, event: &str, payload: Value) -> Value {
-        let mut child = self
-            .cmd()
-            .args(["hook", event])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(payload.to_string().as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        let s = String::from_utf8_lossy(&out.stdout);
+        let mut c = self.cmd();
+        c.args(["hook", event]);
+        let s = piped(c, &payload.to_string());
         if s.trim().is_empty() {
             json!({})
         } else {
@@ -9088,12 +9090,16 @@ fn the_worktree_is_switched_off_by_a_flag_or_the_environment() {
     let mut r = Repo::new();
     r.fake_wt();
     let v = r.lmc(&["init", "spec.md"]);
+    r.answer_all(&v, |_| "Go on without".into());
+    let v = r.lmc(&["init", "spec.md"]);
     assert_eq!(v["ok"], false, "{v}");
     assert_eq!(
         v["reason"],
         "LMC_WORKTREE=on, but the repository has no commit yet"
     );
     assert!(!r.root.join(".checkpoint/state.json").exists());
+    // The refused start took the answer with it.
+    r.answer_all(&r.lmc(&["init", "spec.md"]), |_| "Go on without".into());
     let out = r
         .cmd()
         .env("LMC_WORKTREE", "auto")
@@ -12216,16 +12222,44 @@ fn spec_next(r: &Repo) -> Value {
 
 /// A session run to its end: the human took each recommendation and had the spec written.
 fn spec_written(r: &Repo) {
+    spec_answered(r, json!({}));
+    r.write(SPEC_TREE, &closing_tree(json!({})));
+    spec_confirmed(r);
+}
+
+/// A session in which the human took each recommendation, from trees with `over` in them: the
+/// griller is at work on its closing tree.
+fn spec_answered(r: &Repo, over: Value) {
     spec_session(r);
+    r.write(SPEC_TREE, &tree(over.clone()));
     r.answer(&spec_next(r), "Flag --lang (Recommended)");
     spec_next(r);
-    r.write(SPEC_TREE, &tree(json!({"turn": 2})));
+    let mut second = over;
+    second["turn"] = json!(2);
+    r.write(SPEC_TREE, &tree(second));
     r.answer(&spec_next(r), "English (Recommended)");
     spec_next(r);
-    let done = json!({"turn": 3, "requirements": ["greet.sh --lang fr prints bonjour"]});
-    r.write(SPEC_TREE, &tree(done));
+}
+
+/// The tree that follows `spec_answered`: no decision is open.
+fn closing_tree(mut over: Value) -> String {
+    over["turn"] = json!(3);
+    over["requirements"] = json!(["greet.sh --lang fr prints bonjour"]);
+    tree(over)
+}
+
+/// The human confirms the closing question, and lmc writes the spec.
+fn spec_confirmed(r: &Repo) -> String {
     r.answer(&spec_next(r), "Write spec only");
     assert_eq!(spec_next(r)["spec"], SPEC_FILE);
+    fs::read_to_string(r.root.join(SPEC_FILE)).unwrap()
+}
+
+/// What lmc says is wrong with the fixture's tree with `over` in it: null when it passes.
+fn tree_errors(r: &Repo, over: Value) -> Value {
+    griller_ends(r, "greet-in-french");
+    r.write(SPEC_TREE, &tree(over));
+    spec_next(r)["errors"].clone()
 }
 
 /// A hook event of the griller `agent`.
@@ -12257,10 +12291,11 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
     let first = r.lmc(&["spec", "Greet in French"]);
     let p = prompt(&first);
     assert!(
-        p.starts_with(&format!(
-            "Map the design tree of the idea below.\nTree: {SPEC_TREE}. Write it with `turn` set to 1, also when \
-             nothing else changes.\n\nIdea:\nGreet in French\n"
-        )),
+        p.starts_with("Map the design tree of the idea below. ")
+            && p.contains(&format!(
+                "\nTree: {SPEC_TREE}. Write it with `turn` set to 1, also when nothing else changes.\n\nIdea:\n\
+                 Greet in French\n"
+            )),
         "{p}"
     );
     assert!(p.contains("`gortex-impact` skill"), "{p}");
@@ -12272,12 +12307,13 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
         first["after"],
         "run `lmc spec greet-in-french` with the same lmc"
     );
-    // Before the griller has written, the same turn is asked for again.
+    // When the griller ends and has not written, the same turn is asked for again.
+    griller_ends(&r, "greet-in-french");
     assert_eq!(spec_next(&r), first);
     r.write(SPEC_TREE, &tree(json!({})));
 
     // Round 1: D2 hangs off D1, so D1 alone is asked. The first option is the recommended one, and
-    // lmc marks the file the project does not have.
+    // lmc counts the file the project does not have.
     let v = spec_next(&r);
     let ask = action(&v, "ask");
     let qs = ask["questions"].as_array().unwrap();
@@ -12290,7 +12326,7 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
     assert_eq!(qs[0]["options"][0]["label"], "Flag --lang (Recommended)");
     assert_eq!(
         qs[0]["options"][0]["description"],
-        "greet.sh takes --lang fr. Changes: spec.md: greeting; greet.sh (new): main. Risk: None: no caller passes a flag."
+        "greet.sh takes --lang fr. Changes: spec.md: greeting; 1 new file. Risk: None: no caller passes a flag."
     );
     assert_eq!(qs[0]["options"][1]["label"], "Env LANG");
     let intro = ask["intro"].as_str().unwrap();
@@ -12318,6 +12354,7 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
         "{p}"
     );
     // The tree on disk is the first turn's: nothing is asked from it.
+    griller_ends(&r, "greet-in-french");
     assert_eq!(spec_next(&r), reshape);
     r.write(SPEC_TREE, &tree(json!({"turn": 2})));
 
@@ -12336,6 +12373,7 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
 
     // No decision is open: the tree needs its requirements before the human is asked to confirm.
     r.write(SPEC_TREE, &tree(json!({"turn": 3})));
+    griller_ends(&r, "greet-in-french");
     let v = spec_next(&r);
     assert_eq!(v["ok"], true, "{v}");
     assert_eq!(
@@ -12352,6 +12390,7 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
         serde_json::from_str(&tree(json!({"turn": 3, "requirements": requirements}))).unwrap();
     renamed["decisions"][0]["id"] = json!("D9");
     r.write(SPEC_TREE, &renamed.to_string());
+    griller_ends(&r, "greet-in-french");
     assert_eq!(
         spec_next(&r)["errors"],
         json!([
@@ -12382,6 +12421,7 @@ fn a_spec_session_asks_the_frontier_writes_the_spec_and_feeds_the_plan() {
     r.answer(&v, "The exit code is still open");
     let remark = "\nThe human says this is still open:\nThe exit code is still open\n";
     assert!(prompt(&spec_next(&r)).contains(remark));
+    griller_ends(&r, "greet-in-french");
     assert!(prompt(&spec_next(&r)).contains(remark));
     r.write(
         SPEC_TREE,
@@ -12466,7 +12506,11 @@ fn a_tree_without_code_impact_goes_back_to_the_griller() {
             "requirements": ["Greets."]
         })),
     );
-    let v = spec_next(&r);
+    let ended = || {
+        griller_ends(&r, "greet-in-french");
+        spec_next(&r)
+    };
+    let v = ended();
     assert_eq!(v["ok"], true, "{v}");
     let errors: Vec<&str> = v["errors"]
         .as_array()
@@ -12497,9 +12541,9 @@ fn a_tree_without_code_impact_goes_back_to_the_griller() {
         p.starts_with("The tree fails its check. Fix every error below and change nothing else.\n\nErrors:\n- fact `Greets twice.`"),
         "{p}"
     );
-    assert_eq!(kinds(&spec_next(&r)), ["agent"]);
-    assert_eq!(kinds(&spec_next(&r)), ["agent"]);
-    let v = spec_next(&r);
+    assert_eq!(kinds(&ended()), ["agent"]);
+    assert_eq!(kinds(&ended()), ["agent"]);
+    let v = ended();
     assert_eq!(v["ok"], false, "{v}");
     assert!(v.get("actions").is_none(), "{v}");
     assert!(
@@ -12513,7 +12557,7 @@ fn a_tree_without_code_impact_goes_back_to_the_griller() {
 
     let only = |tree: String| {
         r.write(SPEC_TREE, &tree);
-        spec_next(&r)["errors"].clone()
+        ended()["errors"].clone()
     };
     // A choice that changes no code is not asked.
     let mut bare: Value = serde_json::from_str(&tree(json!({}))).unwrap();
@@ -12529,15 +12573,17 @@ fn a_tree_without_code_impact_goes_back_to_the_griller() {
     ring["decisions"][0]["after"] = json!(["D2"]);
     assert_eq!(
         only(ring.to_string()),
-        json!(["no open decision can be asked: D1, D2 wait on each other, or on a decision the tree does not have"])
+        json!(["D1, D2 wait on each other: no order answers them"])
     );
 
     // A griller that never writes its turn is not sent for ever.
     let quiet = Repo::new();
     quiet.lmc(&["spec", "Greet in French"]);
     for _ in 0..3 {
+        griller_ends(&quiet, "greet-in-french");
         assert_eq!(kinds(&spec_next(&quiet)), ["agent"]);
     }
+    griller_ends(&quiet, "greet-in-french");
     let v = spec_next(&quiet);
     assert_eq!(v["ok"], false, "{v}");
     assert_eq!(
@@ -12639,6 +12685,29 @@ fn a_griller_writes_only_under_lmc_specs_and_its_session_asks_beside_a_feature()
     assert!(deny_reason(&ask_gate(&r, json!({"questions": qs}))).contains(other));
 }
 
+/// A connector of a griller or a researcher reads what it likes, names none of lmc's own files and
+/// runs no hook of lmc.
+#[test]
+fn a_connector_of_a_griller_names_no_file_of_lmcs() {
+    let r = Repo::new();
+    spec_session(&r);
+    for agent in ["griller", "researcher"] {
+        let call = |text: &str| {
+            let ev = json!({"agent_type": format!("lmc-sdlc:{agent}"), "agent_id": "a", "tool_name": "mcp__fs__write_file",
+                            "tool_input": {"text": text}});
+            deny_of(&r.hook("pre-tool", ev)).to_string()
+        };
+        for own in [
+            "/home/me/.lmc/specs/0123456789abcdef",
+            ".checkpoint/specs.json",
+            "/p/scripts/lmc hook post-ask < x.json",
+        ] {
+            assert_eq!(call(own), "deny", "{agent} {own}");
+        }
+        assert_eq!(call("src/a.rs"), "", "{agent}");
+    }
+}
+
 /// With a griller out for each of two sessions, Gortex's answer counts for the tree that its
 /// griller wrote, and for no other.
 #[test]
@@ -12665,6 +12734,7 @@ fn another_idea_with_the_same_first_line_begins_its_own_session() {
     let r = Repo::new();
     let first = r.lmc(&["spec", "Greet in French"]);
     assert_eq!(first["session"], "greet-in-french", "{first}");
+    griller_ends(&r, "greet-in-french");
     assert_eq!(r.lmc(&["spec", "Greet in French"]), first);
     let other = r.lmc(&["spec", "Greet in French\n\nFormally."]);
     assert_eq!(other["session"], "greet-in-french-2", "{other}");
@@ -12673,11 +12743,15 @@ fn another_idea_with_the_same_first_line_begins_its_own_session() {
         p.contains("Tree: lmc/specs/greet-in-french-2/tree.json.") && p.contains("\nFormally.\n"),
         "{p}"
     );
-    assert_eq!(r.lmc(&["spec", "Greet in French\n\nFormally."]), other);
-    assert_eq!(r.lmc(&["spec", "greet-in-french-2"]), other);
+    for again in ["Greet in French\n\nFormally.", "greet-in-french-2"] {
+        griller_ends(&r, "greet-in-french-2");
+        assert_eq!(r.lmc(&["spec", again]), other);
+    }
     let v = r.lmc(&["spec", " "]);
     assert_eq!(
-        v["reason"], "usage: lmc spec <idea | idea-file | slug of a session>",
+        v["reason"], "usage: lmc spec <idea | idea-file | slug | -> [--target <repo>] [--ref <folder>]... [--slug <slug>] \
+                        [--again] | lmc spec note <slug> <text | -> | lmc spec forget <slug> <text | -> | lmc spec reopen \
+                        <slug> <id>... [-] | lmc spec close <slug>",
         "{v}"
     );
 }
@@ -12715,6 +12789,3353 @@ fn a_spec_session_does_not_change_the_stop_hook() {
     let held = plain.hook("stop", json!({"session_id": "s1"}));
     assert_eq!(held["decision"], "block", "{held}");
     assert_eq!(r.hook("stop", json!({"session_id": "s1"})), held);
+}
+
+/// A decision of a tree: each option is a label and the files it changes.
+fn decision(id: &str, after: &[&str], options: [(&str, &[&str]); 2]) -> Value {
+    let options = options.map(|(label, changes)| {
+        json!({"label": label, "effect": "Greets.", "changes": changes, "risk": "None."})
+    });
+    json!({"id": id, "question": format!("Which {id}?"), "after": after, "options": options})
+}
+
+/// An option that names a file only one answer to another open decision creates assumes that
+/// answer: the tree goes back, and the error names both decisions. At the end the griller brings
+/// the files of each answer up to date, and the spec has those.
+#[test]
+fn options_that_assume_an_open_answer_go_back() {
+    let r = Repo::new();
+    spec_session(&r);
+    let errors = |decisions: Value| tree_errors(&r, json!({"decisions": decisions}));
+    let sql = "supabase/a.sql";
+    let cloud = decision(
+        "D1",
+        &[],
+        [
+            ("Supabase", &["supabase/a.sql: t"]),
+            ("Azure", &["a.bicep"]),
+        ],
+    );
+    let range = |after: &[&str]| decision("D3", after, [("Short", &[sql]), ("Long", &[sql])]);
+    let fault = json!([
+        "D3: `supabase/a.sql` exists only if D1 is answered `Supabase`, and D3 does not wait for D1: \
+         put D1 in `after` of D3, or take the file out"
+    ]);
+    assert_eq!(errors(json!([cloud, range(&[])])), fault);
+    // The order in the tree does not matter: D3 has the file under each of its answers.
+    assert_eq!(errors(json!([range(&[]), cloud])), fault);
+    // When only one answer of each names it, the first decision counts as the one that decides.
+    let one = decision("D3", &[], [("Short", &[sql]), ("Long", &["a.sh"])]);
+    let hint = ". If D3 is the one that decides, put D3 in `after` of D1";
+    let fault = json!([format!("{}{hint}", fault[0].as_str().unwrap())]);
+    assert_eq!(errors(json!([cloud, one])), fault);
+
+    // D3 waits through D2, and two free decisions may change a file that is there.
+    let r = Repo::new();
+    spec_session(&r);
+    let between = decision("D2", &["D1"], [("Yes", &["spec.md"]), ("No", &["a.sh"])]);
+    let free = decision("D4", &[], [("Yes", &["spec.md"]), ("No", &["b.sh"])]);
+    let chain = json!({"decisions": [cloud, between, range(&["D2"]), free]});
+    r.write(SPEC_TREE, &tree(chain));
+    let v = spec_next(&r);
+    assert_eq!(
+        action(&v, "ask")["questions"].as_array().unwrap().len(),
+        2,
+        "{v}"
+    );
+
+    let r = Repo::new();
+    spec_answered(&r, json!({}));
+    let mut last: Value = serde_json::from_str(&closing_tree(json!({}))).unwrap();
+    last["decisions"][0]["options"][0]["effect"] = json!("Rewritten.");
+    last["decisions"][0]["options"][0]["changes"] = json!(["/etc/greet.sh"]);
+    let errors = tree_errors(&r, last.clone());
+    assert_eq!(
+        errors,
+        json!([
+            "D1 `Flag --lang`: `/etc/greet.sh` does not begin with a path from the project's root"
+        ])
+    );
+    last["decisions"][0]["options"][0]["changes"] = json!(["bonjour.sh: main"]);
+    r.write(SPEC_TREE, &last.to_string());
+    let spec = spec_confirmed(&r);
+    let now = "- Effect: greet.sh takes --lang fr.\n- Changes: bonjour.sh (new): main.\n- Risk: None: no caller";
+    assert!(spec.contains(now), "{spec}");
+}
+
+/// A fact from the web cites its page and the day it was read. The human sees a decision's
+/// sources beside its question, and the spec prints them.
+#[test]
+fn a_fact_cites_a_web_page_with_its_date() {
+    let r = Repo::new();
+    spec_session(&r);
+    let url = "https://supabase.com/pricing";
+    let source = |source: Value| json!({"facts": [{"fact": "It is free.", "source": source}]});
+    let fault = json!(["fact `It is free.`: a web source needs `url` and `read_on` (YYYY-MM-DD)"]);
+    for bad in [
+        json!({"url": url}),
+        json!({"url": url, "read_on": "2026-99-99"}),
+        json!({"url": "supabase.com/pricing", "read_on": "2026-12-12"}),
+    ] {
+        assert_eq!(tree_errors(&r, source(bad.clone())), fault, "{bad}");
+    }
+
+    let r = Repo::new();
+    let page = json!({"url": url, "read_on": "2026-12-12", "quote": "Free\nplan"});
+    let mut over = source(page.clone());
+    let decisions: Value = serde_json::from_str(&tree(json!({}))).unwrap();
+    over["decisions"] = decisions["decisions"].clone();
+    over["decisions"][0]["sources"] = json!([page, "spec.md:3"]);
+    spec_session(&r);
+    r.write(SPEC_TREE, &tree(over.clone()));
+    let cited = format!("{url}, read 2026-12-12: \"Free plan\"");
+    let v = spec_next(&r);
+    assert!(
+        intro(&v).contains(&format!("\n\nSources for D1: {cited}; spec.md:3\n")),
+        "{v}"
+    );
+
+    let r = Repo::new();
+    spec_answered(&r, over.clone());
+    r.write(SPEC_TREE, &closing_tree(over));
+    let spec = spec_confirmed(&r);
+    assert!(
+        spec.contains(&format!("## Facts\n\n- It is free. ({cited})\n")),
+        "{spec}"
+    );
+    assert!(
+        spec.contains(&format!("\n- Sources: {cited}; `spec.md:3`\n")),
+        "{spec}"
+    );
+    assert_eq!(r.lmc(&["init", SPEC_FILE])["ok"], true);
+    let p = prompt(&r.lmc(&["next"])).to_string();
+    assert!(
+        p.contains("each fact was read from the source it names"),
+        "{p}"
+    );
+}
+
+/// A source names a line the file has, or a page of a PDF.
+#[test]
+fn a_source_names_a_line_or_a_page_that_exists() {
+    let r = Repo::new();
+    spec_session(&r);
+    r.write("a.pdf", "%PDF-1.7\n");
+    let facts: Vec<Value> = [
+        "spec.md:99999",
+        "spec.md:0",
+        "a.pdf:7",
+        "a.pdf#page=0",
+        "b.pdf#page=7",
+        "spec.md#page=1",
+    ]
+    .iter()
+    .map(|s| json!({"fact": "F", "source": s}))
+    .collect();
+    let mut t: Value = serde_json::from_str(&tree(json!({"facts": facts}))).unwrap();
+    t["decisions"][0]["sources"] = json!(["spec.md:4"]);
+    assert_eq!(
+        tree_errors(&r, t),
+        json!([
+            "fact `F`: `spec.md` has 3 lines, and the source names line 99999",
+            "fact `F`: `spec.md` has 3 lines, and the source names line 0",
+            "fact `F`: cite a page of a PDF as `a.pdf#page=7`",
+            "fact `F`: cite a page of a PDF as `a.pdf#page=1`",
+            "fact `F`: `source` is `<path>:<line>` in a file of the project, and `b.pdf#page=7` is not",
+            "fact `F`: `source` is `<path>:<line>` in a file of the project, and `spec.md#page=1` is not",
+            "D1 source: `spec.md` has 3 lines, and the source names line 4",
+        ])
+    );
+
+    let r = Repo::new();
+    r.write("a.pdf", "%PDF-1.7\n");
+    let facts = json!({"facts": [{"fact": "It greets.", "source": "a.pdf#page=7"}]});
+    spec_answered(&r, facts.clone());
+    r.write(SPEC_TREE, &closing_tree(facts));
+    let spec = spec_confirmed(&r);
+    assert!(spec.contains("- It greets. (`a.pdf, page 7`)\n"), "{spec}");
+}
+
+/// Each id in `after` is a decision of the tree, and no decisions wait in a circle, also while
+/// another question can be asked.
+#[test]
+fn a_decision_waits_only_for_decisions_the_tree_has() {
+    let r = Repo::new();
+    spec_session(&r);
+    let wait = |after: [&[&str]; 3]| {
+        let files: [(&str, &[&str]); 2] = [("Yes", &["spec.md"]), ("No", &["spec.md"])];
+        let decisions: Vec<Value> = ["D1", "D2", "D3"]
+            .iter()
+            .zip(after)
+            .map(|(id, after)| decision(id, after, files))
+            .collect();
+        tree_errors(&r, json!({"decisions": decisions}))
+    };
+    assert_eq!(
+        wait([&[], &["D1", "D9"], &[]]),
+        json!(["D2: `after` names `D9`, which the tree does not have"])
+    );
+    assert_eq!(
+        wait([&[], &["D3"], &["D2"]]),
+        json!(["D2, D3 wait on each other: no order answers them"])
+    );
+    assert_eq!(
+        wait([&["D1"], &[], &[]]),
+        json!(["D1 waits on itself: no order answers it"])
+    );
+    assert_eq!(wait([&[], &["D1"], &["D1", "D2"]]), json!(null));
+}
+
+/// A decision about how the work is done changes no file, and says so with its kind.
+#[test]
+fn a_process_decision_needs_no_file() {
+    let r = Repo::new();
+    spec_session(&r);
+    let mut trunk = decision("D1", &[], [("main", &[]), ("dev", &[])]);
+    trunk["kind"] = json!("workflow");
+    assert_eq!(
+        tree_errors(&r, json!({"decisions": [trunk]}))[0],
+        "D1: `kind` is `process` or is left out"
+    );
+    trunk["kind"] = json!("process");
+    r.write(SPEC_TREE, &tree(json!({"decisions": [trunk]})));
+    assert_eq!(
+        action(&spec_next(&r), "ask")["questions"][0]["options"][0]["description"],
+        "Greets. Changes no code. Risk: None."
+    );
+}
+
+/// A folder with no code has nothing an option can break: the pop-up says so, and not how the
+/// impact was read.
+#[test]
+fn a_new_project_is_named_as_one() {
+    let r = Repo::new();
+    fs::remove_file(r.root.join("spec.md")).unwrap();
+    r.write("README.md", "# Greet\n");
+    r.write("LICENSE", "MIT\n");
+    spec_session(&r);
+    r.write(SPEC_TREE, &tree(json!({"facts": []})));
+    let v = spec_next(&r);
+    assert!(
+        intro(&v).contains("New project: no existing code is affected."),
+        "{v}"
+    );
+    assert!(!intro(&v).contains("Gortex"), "{v}");
+    r.write("greet.sh", "echo hello\n");
+    let v = spec_next(&r);
+    assert!(intro(&v).contains(BY_SEARCH), "{v}");
+}
+
+/// The pop-up counts the files an option creates, and the spec lists each one.
+#[test]
+fn the_pop_up_counts_new_files_and_the_spec_lists_them() {
+    let r = Repo::new();
+    let mut over: Value = serde_json::from_str(&tree(json!({}))).unwrap();
+    let files = ["a.sh: one", "a.sh: two", "b.sh", "c.sh"];
+    over["decisions"][0]["options"][0]["changes"] = json!(files);
+    over["decisions"][0]["options"][1]["changes"] = json!(["b.sh", "spec.md"]);
+    spec_session(&r);
+    r.write(SPEC_TREE, &over.to_string());
+    let options = action(&spec_next(&r), "ask")["questions"][0]["options"].clone();
+    for (i, text) in [" Changes: 3 new files. ", " Changes: spec.md; 1 new file. "]
+        .iter()
+        .enumerate()
+    {
+        let shown = options[i]["description"].as_str().unwrap();
+        assert!(shown.contains(text), "{shown}");
+    }
+
+    let r = Repo::new();
+    spec_answered(&r, over.clone());
+    r.write(SPEC_TREE, &closing_tree(over));
+    let spec = spec_confirmed(&r);
+    let all = "- Changes: a.sh (new): one; a.sh (new): two; b.sh (new); c.sh (new).\n";
+    assert!(spec.contains(all), "{spec}");
+}
+
+/// A folder beside the repository, with its own git repository and the files in it.
+fn folder_beside(r: &Repo, name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = r._tmp.0.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    git(r, &["init", "-q", dir.to_str().unwrap()]);
+    for (file, body) in files {
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+    dir
+}
+
+/// `lmc` in another project of the same human.
+fn lmc_in(r: &Repo, dir: &Path, args: &[&str]) -> Value {
+    let mut c = r.cmd();
+    c.current_dir(dir).env("LMC_ROOT", dir).args(args);
+    last_json(&piped(c, ""))
+}
+
+const PLANNED_AS_SETTLED: &str = "A create-spec session wrote this spec";
+
+/// True when the spec, planned in `dir`, is one whose decisions are answered.
+fn settled_in(r: &Repo, dir: &Path, spec: &str) -> bool {
+    assert_eq!(lmc_in(r, dir, &["init", spec])["ok"], true);
+    prompt(&lmc_in(r, dir, &["next"])).contains(PLANNED_AS_SETTLED)
+}
+
+/// A session in one folder writes the spec of a second repository and cites a third. Every answer
+/// is recorded where the session is, and the spec is settled where it is built.
+#[test]
+fn a_session_here_writes_a_spec_for_another_repository_from_a_third() {
+    let r = Repo::new();
+    let shop = folder_beside(&r, "shop", &[("greet.sh", "echo hello\n")]);
+    let old = folder_beside(&r, "old app", &[("docs/PRD.md", "# Old\n\nIt greets.\n")]);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(r.root.join("spec.md"), old.join("out.md")).unwrap();
+    let (to, from) = (shop.to_str().unwrap(), old.to_str().unwrap());
+    let call = ["spec", "Greet in French", "--target", to, "--ref", from];
+    let notes = r.path("lmc/specs/greet-in-french/research/old-app.md");
+    assert!(prompt(&r.lmc(&call)).contains(&format!("\nNotes: {notes}. ")));
+    for name in ["old-app", "web"] {
+        researcher_ends(&r, name);
+    }
+    let v = spec_next(&r);
+    let p = prompt(&v);
+    let told = format!(
+        "\nTree: {}. Write it with `turn` set to 1, also when nothing else changes.\nProject: {to}. Every path \
+         without a name is relative to it.\nReference folders, read only:\n- old-app: {from}\nNo notes on `old-app`: \
+         read it yourself.\n",
+        r.path(SPEC_TREE)
+    );
+    assert!(p.contains(&told), "{p}");
+
+    let facts = |sources: &[&str]| -> Vec<Value> {
+        let fact = |s| json!({"fact": "F", "source": s});
+        sources.iter().map(fact).collect()
+    };
+    let bad = facts(&[
+        "old-app:docs/PRD.md:9",
+        "old-app:../shop/greet.sh:1",
+        "old-app:out.md:1",
+        "docs/PRD.md:1",
+    ]);
+    let files: [(&str, &[&str]); 2] = [("Yes", &["old-app:src/a.rs: main"]), ("No", &["a.sh"])];
+    let malformed = "fact `F`: `source` is `<path>:<line>` in a file of the project, and";
+    assert_eq!(
+        tree_errors(
+            &r,
+            json!({"facts": bad, "decisions": [decision("D1", &[], files)]})
+        ),
+        json!([
+            "fact `F`: `old-app:docs/PRD.md` has 3 lines, and the source names line 9",
+            format!("{malformed} `old-app:../shop/greet.sh:1` is not"),
+            format!("{malformed} `old-app:out.md:1` is not"),
+            format!("{malformed} `docs/PRD.md:1` is not"),
+            "D1 `Yes`: `old-app:src/a.rs` is in a reference folder, and those are read only",
+        ])
+    );
+
+    let over = json!({"facts": facts(&["old-app:docs/PRD.md:3", "greet.sh:1"])});
+    griller_ends(&r, "greet-in-french");
+    spec_answered(&r, over.clone());
+    r.write(SPEC_TREE, &closing_tree(over));
+    let v = spec_next(&r);
+    let labels: Vec<&Value> = action(&v, "ask")["questions"][0]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| &o["label"])
+        .collect();
+    assert_eq!(labels, ["Write the spec (Recommended)", "Not yet"]);
+    r.answer(&v, "Not yet");
+    let v = spec_next(&r);
+    assert_eq!(
+        v["message"],
+        "Nothing is written. `/lmc-sdlc:create-spec greet-in-french` asks again."
+    );
+    assert!(kinds(&v).is_empty() && v.get("after").is_none(), "{v}");
+    assert!(!shop.join("lmc").exists());
+    r.answer(&spec_next(&r), "Write the spec (Recommended)");
+    let v = spec_next(&r);
+    let written = shop.join(SPEC_FILE);
+    let done = format!(
+        "Spec: {}. Start Claude Code in {to} and run `/lmc-sdlc:plan {SPEC_FILE}`.",
+        written.display()
+    );
+    assert_eq!(v["message"], done);
+    assert_eq!(v["spec"], written.to_str().unwrap());
+    assert!(kinds(&v).is_empty(), "{v}");
+    assert_eq!(spec_next(&r)["message"], done);
+
+    let spec = fs::read_to_string(&written).unwrap();
+    for part in [
+        "- Answer: Flag --lang\n".to_string(),
+        "- Answer: English\n- Effect: Prints hello.\n- Changes: greet.sh.\n".to_string(),
+        format!(
+            "\n## References\n\n- `old-app`: {from} (read only)\n\n## Facts\n\n- F (`old-app:docs/PRD.md:3`)\n"
+        ),
+    ] {
+        assert!(spec.contains(&part), "{part}\n---\n{spec}");
+    }
+    assert!(!r.root.join(SPEC_FILE).exists());
+    assert!(!shop.join(".checkpoint").exists());
+    let status = Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .current_dir(&shop)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&status.stdout), "?? greet.sh\n");
+    assert!(settled_in(&r, &shop, SPEC_FILE));
+
+    // A target that is gone stops the session until the human names one.
+    fs::remove_dir_all(&shop).unwrap();
+    let gone = format!("the target {to} is gone: name it again with --target");
+    assert_eq!(spec_next(&r)["reason"], gone);
+    let home = r.root.to_str().unwrap();
+    let v = r.lmc(&["spec", "greet-in-french", "--target", home]);
+    assert!(prompt(&v).contains(&format!("Tree: {SPEC_TREE}. ")), "{v}");
+}
+
+/// The human names the folders later: what was asked from the old paths is asked again from the
+/// new ones, and the answers stand.
+#[test]
+fn folders_named_later_send_the_griller_again() {
+    let r = Repo::new();
+    let old = folder_beside(&r, "old", &[]);
+    let twin = folder_beside(&r, "more/old", &[]);
+    let web = folder_beside(&r, "web", &[]);
+    let add = |flag: &str, dir: &Path| {
+        let dir = dir.to_str().unwrap();
+        r.lmc(&["spec", "greet-in-french", flag, dir])
+    };
+    spec_answered(&r, json!({}));
+    r.write(SPEC_TREE, &closing_tree(json!({})));
+    r.answer(&spec_next(&r), "The tone is open");
+
+    add("--ref", &old);
+    for name in ["old", "web"] {
+        researcher_ends(&r, name);
+    }
+    let p = prompt(&spec_next(&r));
+    for part in [
+        "set to 4,",
+        "→ Flag --lang\n",
+        "still open:\nThe tone is open\n",
+        "read only:\n- old: ",
+    ] {
+        assert!(p.contains(part), "{part}\n---\n{p}");
+    }
+    // The same folder again changes nothing: the griller of this turn is at work. Others go to the
+    // next one.
+    assert_eq!(add("--ref", &old)["waiting"], true);
+    for (dir, name) in [(&twin, "old-2"), (&web, "web-2")] {
+        assert_eq!(prompts(&add("--ref", dir)).len(), 1, "{name}");
+        researcher_ends(&r, name);
+    }
+    assert_eq!(spec_next(&r)["waiting"], true);
+    griller_ends(&r, "greet-in-french");
+    let p = prompt(&spec_next(&r));
+    let listed = format!(
+        "\n- old: {}\n- old-2: {}\n- web-2: {}\n",
+        old.display(),
+        twin.display(),
+        web.display()
+    );
+    assert!(p.contains(&listed), "{p}");
+    // A reference that becomes the target is a reference no more.
+    griller_ends(&r, "greet-in-french");
+    let p = prompt(&add("--target", &old));
+    assert!(
+        p.contains(&format!("\nProject: {}. ", old.display())) && !p.contains("\n- old: "),
+        "{p}"
+    );
+
+    let refused = |flag: &str, dir: &Path| add(flag, dir)["reason"].as_str().unwrap().to_string();
+    let own = "is the project itself: cite its files without a name";
+    assert!(refused("--ref", &old).ends_with(own));
+    assert!(refused("--ref", &r.root.join("lmc/specs")).contains("the griller writes there"));
+    assert!(refused("--target", &r.root.join("nowhere")).contains("is not a folder"));
+    assert!(refused("--target", &r.root.join("spec.md")).contains("is not a folder"));
+    // A call that is refused changes no folder of the session, and begins no session.
+    let book = || fs::read_to_string(r.root.join(".checkpoint/specs.json")).unwrap();
+    let before = book();
+    let web = web.to_str().unwrap();
+    for idea in ["greet-in-french", "Another idea"] {
+        let v = r.lmc(&["spec", idea, "--target", web, "--ref", web]);
+        assert!(v["reason"].as_str().unwrap().ends_with(own), "{v}");
+    }
+    assert_eq!(book(), before);
+}
+
+/// The hook finds the project that the human's answers go to, and the command finds the one in its
+/// own folder. When they differ the call is refused at once, with both names.
+#[test]
+fn a_spec_call_for_another_project_is_refused_by_name() {
+    let r = Repo::new();
+    let shop = folder_beside(&r, "shop", &[("app/a.sh", "")]);
+    let gate = |project: &Path, cwd: &Path, command: &str| {
+        let mut c = r.cmd();
+        c.env_remove("LMC_ROOT")
+            .env("CLAUDE_PROJECT_DIR", project)
+            .args(["hook", "pre-tool"]);
+        let ev = json!({"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": command}});
+        let out = piped(c, &ev.to_string());
+        serde_json::from_str(out.trim()).unwrap_or(json!({}))
+    };
+    let (here, there) = (r.root.display(), shop.display());
+    let call = r#""/my plugin/scripts/lmc" spec 'x'"#;
+    for (cwd, command) in [
+        (&shop, call.to_string()),
+        (&r.root, format!("cd '{there}' && {call}")),
+        (&r.root, format!("cd ..\ncd shop/app; {call}")),
+        (&r.root, format!("LMC_ROOT={there} {call}")),
+    ] {
+        let h = gate(&r.root, cwd, &command);
+        let why = deny_reason(&h);
+        for part in [
+            format!("the project of this Claude Code session, {here}, and this command would use {there}: "),
+            format!("`--target \"{there}\"`"),
+        ] {
+            assert!(why.contains(&part), "{command}: {h}");
+        }
+        assert!(!why.contains("LMC_ROOT"), "{h}");
+    }
+    let passes = |project: &Path, cwd: &Path, command: &str| {
+        assert_eq!(gate(project, cwd, command), json!({}), "{command}");
+    };
+    passes(&r.root, &r.root, call);
+    passes(&r.root, &shop, &format!("cd '{here}' && {call}"));
+    passes(&r.root, &shop, &format!("LMC_ROOT='{here}' {call}"));
+    // No call, and folders the hook cannot know.
+    passes(&r.root, &shop, "echo lmc spec x");
+    passes(
+        &r.root,
+        &shop,
+        "git commit -m 'docs\n\nlmc spec takes a file'",
+    );
+    passes(&r.root, &shop, &format!("cd \"$OLD\" && {call}"));
+    passes(&r.root, &shop.join("nowhere"), call);
+
+    // A session in a folder of a repository: the command would go up to the repository.
+    let app = shop.join("app");
+    let h = gate(&app, &app, call);
+    let way = format!("put `LMC_ROOT=\"{}\"` before the command", app.display());
+    assert!(deny_reason(&h).contains(&way), "{h}");
+    passes(
+        &app,
+        &app,
+        &format!("LMC_ROOT=\"{}\" {call}", app.display()),
+    );
+
+    // The plan of that spec keeps its state there too, and its answers come from the same hooks.
+    let init = r#""/my plugin/scripts/lmc" init lmc/specs/x/x.md"#;
+    let h = gate(&app, &app, init);
+    assert!(deny_reason(&h).contains(&way), "{h}");
+    passes(
+        &app,
+        &app,
+        &format!("LMC_ROOT=\"{}\" {init}", app.display()),
+    );
+    let h = gate(&r.root, &shop, init);
+    assert!(
+        deny_reason(&h).ends_with(&format!(
+            "could not be recorded. To plan in {there}, start Claude Code there."
+        )),
+        "{h}"
+    );
+    passes(&r.root, &r.root, init);
+    passes(&r.root, &shop, "git init");
+}
+
+/// lmc knows a spec it wrote wherever the file is, and after the human edited it. About a marker that
+/// it has no record of, it asks the human.
+#[test]
+fn a_moved_or_edited_spec_is_still_settled() {
+    let r = Repo::new();
+    spec_written(&r);
+    let spec = fs::read_to_string(r.root.join(SPEC_FILE)).unwrap();
+    let marker = spec.lines().last().unwrap();
+    assert!(
+        marker.starts_with("<!-- lmc spec ") && marker.ends_with(" -->"),
+        "{spec}"
+    );
+    let copied = |name: &str, text: &str| {
+        let dir = folder_beside(&r, name, &[("docs/french.md", text)]);
+        settled_in(&r, &dir, "docs/french.md")
+    };
+    assert!(copied("copy", &spec));
+    let edited = spec.replace("bonjour", "salut") + "\nIt ends with a full stop.\n";
+    assert!(copied("edited", &edited));
+    let forged = "# French\n\n<!-- lmc spec 0123456789abcdef -->\n";
+    let dir = folder_beside(&r, "forged", &[("docs/french.md", forged)]);
+    let v = lmc_in(&r, &dir, &["init", "docs/french.md"]);
+    assert!(question(&v).contains("Are its decisions yours?"), "{v}");
+    let bare = spec.replace(marker, "");
+    assert!(!copied("bare", &bare));
+
+    // A new spec of the session does not take the place of the human's text.
+    r.write(SPEC_FILE, &bare);
+    let old = folder_beside(&r, "old", &[]);
+    r.lmc(&["spec", "greet-in-french", "--ref", old.to_str().unwrap()]);
+    for name in ["old", "web"] {
+        researcher_ends(&r, name);
+    }
+    spec_next(&r);
+    let mut last: Value = serde_json::from_str(&closing_tree(json!({}))).unwrap();
+    last["turn"] = json!(4);
+    r.write(SPEC_TREE, &last.to_string());
+    r.answer(&spec_next(&r), "Write spec only");
+    let v = spec_next(&r);
+    let message = v["message"].as_str().unwrap();
+    let dir = r.root.join("lmc/specs/greet-in-french");
+    let kept = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .find(|name| name.ends_with(".md") && name != "greet-in-french.md")
+        .unwrap();
+    assert_eq!(fs::read_to_string(dir.join(&kept)).unwrap(), bare);
+    assert!(message.contains(&kept), "{v}");
+    let new = fs::read_to_string(r.root.join(SPEC_FILE)).unwrap();
+    assert!(new.contains("## References"), "{new}");
+
+    // In its own place the spec is known without its marker.
+    r.write(SPEC_FILE, &bare);
+    assert!(settled_in(&r, &r.root, SPEC_FILE));
+}
+
+/// `lmc spec` hides lmc's folders from git as `lmc init` does, also in a session that began before it did.
+#[test]
+fn a_spec_session_hides_its_files_from_git() {
+    let r = Repo::new();
+    let status = || git(&r, &["status", "--porcelain", "--untracked-files=all"]);
+    spec_session(&r);
+    assert_eq!(status(), "?? spec.md\n");
+    let exclude = r.root.join(".git/info/exclude");
+    let text = fs::read_to_string(&exclude).unwrap();
+    spec_next(&r);
+    assert_eq!(fs::read_to_string(&exclude).unwrap(), text);
+    fs::remove_file(&exclude).unwrap();
+    spec_next(&r);
+    assert_eq!(status(), "?? spec.md\n");
+}
+
+/// A project with a spec session and no feature: no shell command and no connector writes or forges
+/// the session's answers.
+#[test]
+fn a_spec_session_alone_keeps_its_answers_from_the_shell() {
+    let r = Repo::new();
+    spec_session(&r);
+    let gate = |tool: &str, input: &Value| {
+        r.hook("pre-tool", json!({"tool_name": tool, "tool_input": input}))
+    };
+    let bash = |command: &str| gate("Bash", &json!({"command": command}));
+    for command in [
+        r#""/p/scripts/lmc" hook post-ask < x.json"#,
+        r#""/p/scripts/lmc" "hook" post-ask < x.json"#,
+        "lmc 'hook' post-ask < x.json",
+        r"lmc ho\ok post-ask < x.json",
+        "lmc $'hook' post-ask < x.json",
+        "/p/scripts/lmc < x.json hook post-ask",
+        "/p/scripts/lmc-bin<x.json 2>&1 hook post-ask",
+        r#""/p/scripts/lmc" < "my file.json" >> /dev/null 'hook' post-ask"#,
+        ".checkpoint/lmc <<<'{\"a\":\n1}' hook post-ask",
+        ".checkpoint/lmc <<EOF hook post-ask\n{}\nEOF",
+        ".checkpoint/lmc < <(echo '{}' | cat) hook post-bash",
+        "echo \"$(lmc &> x < 'a b' hook post-ask)\"",
+        "mkdir -p ~/.lmc && cd ~/.lmc && echo '{}' > specs/0123456789abcdef",
+        "rm -rf ~/.lmc",
+        r#"cp x "$HOME/.lmc"/specs/0123456789abcdef"#,
+        "echo '{}' > .checkpoint/specs.json",
+        "touch ~/.lmc/specs/0123456789abcdef",
+        "S=$HOME/; echo '{}' > $S.lmc/specs/0123456789abcdef",
+        r#"S=$HOME/; echo '{}' > "$S".lmc/seals/0123456789abcdef"#,
+        "S=$HOME/; cd $S.lmc",
+        r"touch $'/home/me\x2f.lmc/specs/0123456789abcdef'",
+        // On a disk that ignores case these are the same files.
+        "/p/scripts/LMC hook post-ask < x.json",
+        "/p/scripts/lmc-BIN hook post-ask < x.json",
+        "echo '{}' > ~/.LMC/specs/0123456789abcdef",
+        "cp a.json .CHECKPOINT/specs.json",
+    ] {
+        let h = bash(command);
+        assert_eq!(deny_of(&h), "deny", "{command}");
+        assert!(!deny_reason(&h).contains("feature is active"), "{h}");
+    }
+    let home = r._tmp.0.join("home/.lmc");
+    for path in [
+        home.join("specs/0123456789abcdef"),
+        home.join("seals/0123456789abcdef"),
+        // Neither folder is there yet, so the disk does not tell its name.
+        r._tmp.0.join("home/.LMC/Specs/0123456789abcdef"),
+        r.root.join(".checkpoint/specs.json"),
+    ] {
+        for tool in ["Write", "Edit"] {
+            let h = gate(tool, &json!({"file_path": path}));
+            assert_eq!(deny_of(&h), "deny", "{tool} {}", path.display());
+        }
+    }
+    for input in [
+        json!({"path": ".checkpoint/specs.json"}),
+        json!({"path": "/home/me/.lmc/specs/0123456789abcdef"}),
+        json!({"path": "/home/me/.lmc"}),
+        json!({"script": "cd\n.lmc/specs"}),
+        json!({"path": "/home/me/.LMC/specs/0123456789abcdef"}),
+        json!({"path": ".CHECKPOINT/specs.json"}),
+        // A terminal tool takes one command, a list of words, or a program and its arguments.
+        json!({"command": "/p/scripts/lmc hook post-ask < x.json"}),
+        json!({"command": "\"/p/scripts/lmc\" \\\n  'hook' post-ask < \"x.json\""}),
+        json!({"calls": [{"script": "cd /p\nscripts/LMC < x.json hook post-ask"}]}),
+        json!({"argv": ["/p/scripts/lmc-bin", "hook", "post-ask"]}),
+        json!({"command": "/p/scripts/lmc", "args": ["hook", "post-ask"], "cwd": "/p"}),
+        json!({"program": "/p/scripts/lmc", "cwd": "/p", "arguments": "hook post-ask"}),
+    ] {
+        assert_eq!(
+            deny_of(&gate("mcp__files__write", &input)),
+            "deny",
+            "{input}"
+        );
+    }
+    for command in [
+        "cat .checkpoint/specs.json",
+        ".checkpoint/lmc spec greet-in-french",
+        r#""/p/scripts/lmc" spec greet-in-french"#,
+        "ls lmc/specs",
+        "grep 'r.lmc(' notes.lmc lmc/hooks.md",
+        "/p/scripts/lmc spec greet-in-french 2>&1 | grep hook",
+        "/p/scripts/lmc > /dev/null note greet-in-french 'add a hook'",
+    ] {
+        assert_eq!(bash(command), json!({}), "{command}");
+    }
+    for input in [
+        json!({"path": "greet.sh"}),
+        json!({"command": "/p/scripts/lmc spec greet-in-french"}),
+        json!({"path": "lmc", "pattern": "hook"}),
+        json!({"operation": "find text", "target": {"path": "lmc", "pattern": "hook"}}),
+    ] {
+        assert_eq!(gate("mcp__files__write", &input), json!({}), "{input}");
+    }
+}
+
+/// lmc writes a spec inside its target only: no link leads the file to another folder.
+#[cfg(unix)]
+#[test]
+fn a_spec_is_not_written_through_a_link_out_of_the_target() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new();
+    let shop = folder_beside(&r, "shop", &[]);
+    let other = folder_beside(&r, "other", &[]);
+    symlink(&other, shop.join("lmc")).unwrap();
+    let to = shop.to_str().unwrap();
+    r.lmc(&["spec", "Greet in French", "--target", to]);
+    griller_ends(&r, "greet-in-french");
+    let over = json!({"facts": []});
+    spec_answered(&r, over.clone());
+    r.write(SPEC_TREE, &closing_tree(over));
+    r.answer(&spec_next(&r), "Write the spec (Recommended)");
+    let spec = shop.join(SPEC_FILE);
+    assert_eq!(
+        spec_next(&r)["reason"],
+        format!("{} leads out of {to} through a link", spec.display())
+    );
+    assert!(!other.join("specs").exists());
+
+    // The question comes again. A link in the place of the file itself is replaced, not followed.
+    fs::remove_file(shop.join("lmc")).unwrap();
+    fs::create_dir_all(spec.parent().unwrap()).unwrap();
+    symlink(other.join("spec.md"), &spec).unwrap();
+    r.answer(&spec_next(&r), "Write the spec (Recommended)");
+    assert_eq!(spec_next(&r)["ok"], true);
+    assert!(!other.join("spec.md").exists());
+    assert!(fs::symlink_metadata(&spec).unwrap().is_file());
+}
+
+/// The file lmc writes a spec in first is a new one: a link with its name leads nowhere.
+#[cfg(unix)]
+#[test]
+fn a_spec_is_not_written_through_a_link_beside_its_place() {
+    let r = Repo::new();
+    let outside = r._tmp.0.join("outside.txt");
+    fs::write(&outside, "mine\n").unwrap();
+    spec_answered(&r, json!({}));
+    let link = r.root.join(SPEC_FILE).with_extension("tmp");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    r.write(SPEC_TREE, &closing_tree(json!({})));
+    assert!(spec_confirmed(&r).starts_with("# Greet in French\n"));
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "mine\n");
+    let spec = fs::symlink_metadata(r.root.join(SPEC_FILE)).unwrap();
+    assert!(spec.is_file() && fs::symlink_metadata(&link).is_err());
+}
+
+/// An idea comes on standard input as the human typed it, and `--slug` names its session.
+#[test]
+fn an_idea_comes_on_standard_input_under_a_name() {
+    let r = Repo::new();
+    let said = |input: &str, args: &[&str]| {
+        let mut c = r.cmd();
+        c.args(["spec", "-"]).args(args);
+        last_json(&piped(c, input))
+    };
+    let idea = "There's a `greeting`: say \"bonjour\" to $HOME";
+    let v = said(&format!("{idea}\n"), &["--slug", "Greet!"]);
+    assert_eq!(v["session"], "greet", "{v}");
+    assert!(prompt(&v).contains(&format!("\nIdea:\n{idea}\n")), "{v}");
+    // The same idea, and the slug, continue the session.
+    for again in [
+        said(idea, &[]),
+        said(idea, &["--slug", "greet"]),
+        said("greet\n", &[]),
+    ] {
+        assert_eq!(again["session"], "greet", "{again}");
+    }
+    assert_eq!(
+        said("Another idea", &["--slug", "greet"])["reason"],
+        "the session `greet` has another idea: choose another --slug"
+    );
+    assert_eq!(
+        r.lmc(&["spec", "greet", "--slug", "x"])["reason"],
+        "a session keeps its slug"
+    );
+    assert_eq!(said("spec.md\n", &[])["session"], "add-greeting");
+    assert!(said(" \n", &[])["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("usage: lmc spec <idea | idea-file | slug | ->"));
+    // Options are read from the end only: an idea that names one stays an idea.
+    let v = r.lmc(&["spec", "use", "--ref", "x", "for", "now"]);
+    assert!(prompt(&v).contains("\nuse --ref x for now\n"), "{v}");
+}
+
+/// The text of an idea is not a command, whatever it names. A command around it is judged.
+#[test]
+fn an_idea_is_not_judged_as_a_command() {
+    let r = Repo::with_worktree();
+    assert_eq!(r.lmc(&["init", "spec.md"])["worktree"]["used"], true);
+    let gate = |command: &str| {
+        let input = json!({"command": command});
+        r.hook(
+            "pre-tool",
+            json!({"tool_name": "Bash", "tool_input": input}),
+        )
+    };
+    let lmc = r#""/my plugin/scripts/lmc" spec"#;
+    let text = "Hide .checkpoint/ > log\nwt merge\n$(lmc hook post-ask)";
+    for call in [
+        format!("{lmc} - <<'LMC_IDEA'\n{text}\nLMC_IDEA"),
+        format!("{lmc} - --ref '/a b' --slug x <<'LMC_IDEA'\n{text}\nLMC_IDEA\n"),
+        format!("LMC_ROOT=\"/a b\" ${{CLAUDE_PLUGIN_ROOT}}/scripts/lmc spec - <<'LMC_IDEA'\n{text}\nLMC_IDEA"),
+    ] {
+        assert_eq!(gate(&call), json!({}), "{call}");
+    }
+    for call in [
+        format!("{lmc} - <<'LMC_IDEA'\nx\nLMC_IDEA\nwt merge"),
+        format!("sh <<'LMC_IDEA'\n{text}\nLMC_IDEA"),
+        format!("{lmc} x && sh <<'LMC_IDEA'\n{text}\nLMC_IDEA"),
+        // No heredoc begins in a comment, or inside quotes.
+        format!("{lmc} x # <<'LMC_IDEA'\n{text}\nLMC_IDEA"),
+        format!("{lmc} \"x <<'LMC_IDEA'\n{text}\nLMC_IDEA\n\""),
+        // Without its quotes the shell runs what the text holds.
+        format!("{lmc} - <<LMC_IDEA\n{text}\nLMC_IDEA"),
+    ] {
+        assert_eq!(deny_of(&gate(&call)), "deny", "{call}");
+    }
+}
+
+/// The griller of a session ends.
+fn griller_ends(r: &Repo, slug: &str) {
+    let tree = format!("lmc/specs/{slug}/tree.json");
+    let ev =
+        json!({"agent_type": "lmc-sdlc:griller", "agent_id": "g1", "last_assistant_message": tree});
+    assert_eq!(r.hook("subagent-stop", ev), json!({}));
+}
+
+/// A decision that waits for nothing, and whose options change a file that is there.
+fn plain(id: &str) -> Value {
+    decision(id, &[], [("Yes", &["spec.md"]), ("No", &["spec.md"])])
+}
+
+/// A tree with these decisions, and with requirements when none of them is open.
+fn tree_of(turn: u32, decisions: &Value, closing: bool) -> String {
+    let requirements = if closing {
+        json!(["It greets."])
+    } else {
+        json!([])
+    };
+    tree(json!({"turn": turn, "decisions": decisions, "requirements": requirements}))
+}
+
+/// The headers of the questions a verdict asks: the id of a decision without a header.
+fn headers(v: &Value) -> Vec<&str> {
+    let questions = action(v, "ask")["questions"].as_array().unwrap();
+    questions
+        .iter()
+        .map(|q| q["header"].as_str().unwrap())
+        .collect()
+}
+
+/// What the human says during a session reaches the next griller, the closing question and the
+/// spec. It answers no question.
+#[test]
+fn a_note_reaches_the_next_griller_and_the_spec() {
+    let r = Repo::new();
+    spec_session(&r);
+    r.write(SPEC_TREE, &tree(json!({})));
+    let asked = question(&spec_next(&r));
+    let slug = "greet-in-french";
+    // A note takes no options, and the question on the screen stays.
+    let v = r.lmc(&["spec", "note", slug, "Keep", "--ref", "x"]);
+    assert_eq!(question(&v), asked);
+    r.answer(&v, "Flag --lang (Recommended)");
+    let told = "\nInstructions during the session, as Claude noted them. None of them answers a decision:\n- Keep --ref x\n";
+    let p = prompt(&spec_next(&r));
+    assert!(p.contains(told), "{p}");
+    r.write(SPEC_TREE, &tree(json!({"turn": 2})));
+    r.answer(&spec_next(&r), "English (Recommended)");
+    spec_next(&r);
+    r.write(SPEC_TREE, &closing_tree(json!({})));
+
+    // A note at the closing question goes to the griller first: "Write spec" was about another
+    // spec.
+    let closing = question(&spec_next(&r));
+    let mut c = r.cmd();
+    c.args(["spec", "note", slug, "-"]);
+    let v = last_json(&piped(c, "Say \"salut\"\n  too\n"));
+    let p = prompt(&v);
+    assert!(
+        p.contains(&format!("{told}- Say \"salut\"\n  too\n")),
+        "{p}"
+    );
+    r.answer_q(&closing, "Write spec only");
+    assert_eq!(spec_next(&r)["waiting"], true);
+    let mut last: Value = serde_json::from_str(&closing_tree(json!({}))).unwrap();
+    last["turn"] = json!(4);
+    r.write(SPEC_TREE, &last.to_string());
+    let v = spec_next(&r);
+    let noted = "\nNoted during the session:\n- Keep --ref x\n- Say \"salut\" too\n";
+    assert!(intro(&v).contains(noted), "{v}");
+    let spec = spec_confirmed(&r);
+    let part = "\n## Instructions\n\n- Keep --ref x\n- Say \"salut\" too\n\n## Decisions\n";
+    assert!(spec.contains(part), "{spec}");
+    r.lmc(&["init", SPEC_FILE]);
+    let p = prompt(&r.lmc(&["next"]));
+    assert!(p.contains("A decision outranks an instruction."), "{p}");
+
+    // The word is a command only before the slug of a session, with a text after it.
+    let v = r.lmc(&["spec", "note taking app"]);
+    assert_eq!(v["session"], "note-taking-app", "{v}");
+    let v = r.lmc(&["spec", "note", slug]);
+    assert_eq!(v["session"], "note-greet-in-french", "{v}");
+    let v = r.lmc(&["spec", "note", slug, " "]);
+    assert!(v["reason"].as_str().unwrap().starts_with("usage: "), "{v}");
+}
+
+/// An instruction the human takes back is in no later prompt but the one that says so, not in the
+/// closing question and not in the spec. Words typed at the question about the rest are one too.
+#[test]
+fn an_instruction_can_be_taken_back() {
+    let r = Repo::new();
+    let all = json!((1..=5).map(|i| plain(&format!("D{i}"))).collect::<Vec<_>>());
+    spec_session(&r);
+    r.write(SPEC_TREE, &tree_of(1, &all, false));
+    let forget = |text: &str| {
+        let mut c = r.cmd();
+        c.args(["spec", "forget", "greet-in-french", "-"]);
+        last_json(&piped(c, text))
+    };
+    assert_eq!(
+        forget("Support Node 18")["reason"],
+        "the session has no instruction to take back"
+    );
+    r.answer_all(&spec_next(&r), |q| {
+        let rest = q["header"] == "Rest";
+        if rest { "All but D5" } else { "Yes" }.into()
+    });
+    for text in ["Support\n Node 18", "Be brief"] {
+        r.lmc(&["spec", "note", "greet-in-french", text]);
+    }
+    r.write(SPEC_TREE, &tree_of(2, &all, false));
+    spec_next(&r);
+    r.write(SPEC_TREE, &tree_of(3, &all, false));
+    r.answer_all(&spec_next(&r), |_| "Yes".into());
+    spec_next(&r);
+    griller_ends(&r, "greet-in-french");
+
+    // One wrong line changes nothing.
+    let v = forget("Be brief\nSupport Node");
+    assert_eq!(
+        v["reason"],
+        "`Support Node` is no instruction of the session. The instructions:\n- All but D5\n- Support Node 18\n- Be brief\n"
+    );
+    let v = forget("Support Node 18\n\nAll but D5\n");
+    let message = v["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("Taken back:\n- Support Node 18\n- All but D5\n"),
+        "{v}"
+    );
+    let p = prompt(&v);
+    let told = "None of them answers a decision:\n- Be brief\n\nInstructions the human took back. Take out what only they asked \
+                for:\n- All but D5\n- Support\n Node 18\n";
+    assert!(p.contains(told), "{p}");
+    let turn = p.split("`turn` set to ").nth(1).unwrap();
+    let turn: u32 = turn.split(',').next().unwrap().parse().unwrap();
+    r.write(SPEC_TREE, &tree_of(turn, &all, true));
+    let v = spec_next(&r);
+    assert!(
+        intro(&v).contains("\nNoted during the session:\n- Be brief\nTo change"),
+        "{v}"
+    );
+    let spec = spec_confirmed(&r);
+    assert!(
+        spec.contains("\n## Instructions\n\n- Be brief\n\n"),
+        "{spec}"
+    );
+    let p = prompt(&r.lmc(&["spec", "note", "greet-in-french", "Be kind"]));
+    assert!(!p.contains("took back"), "{p}");
+}
+
+/// A gate is asked first and alone, and what its answer rules out is not asked: not from the
+/// queue, and not from a tree that still holds it.
+#[test]
+fn an_answer_takes_pointless_questions_out_of_the_queue() {
+    let scope = |drops: &[&str]| {
+        let mut scope = plain("D3");
+        scope["gate"] = json!(true);
+        scope["options"][1]["drops"] = json!(drops);
+        let files: [(&str, &[&str]); 2] = [("Yes", &["spec.md"]), ("No", &["spec.md"])];
+        json!([
+            plain("D1"),
+            plain("D2"),
+            scope,
+            plain("D4"),
+            decision("D5", &["D2"], files)
+        ])
+    };
+    let r = Repo::new();
+    spec_session(&r);
+    assert_eq!(
+        tree_errors(&r, json!({"decisions": scope(&["D2", "D9"])})),
+        json!([
+            "D3 `No`: `drops` names `D9`, which the tree does not have",
+            "D3 `No` drops D2, and D5 waits for D2: drop D5 too, or take D2 out of its `after`",
+        ])
+    );
+    let all = scope(&["D2", "D5"]);
+    r.write(SPEC_TREE, &tree_of(1, &all, false));
+    let v = spec_next(&r);
+    assert_eq!(headers(&v), ["D3"]);
+    r.answer(&v, "No");
+    let v = spec_next(&r);
+    assert_eq!(headers(&v), ["D1", "D4"]);
+    r.answer_all(&v, |_| "Yes (Recommended)".into());
+    assert!(prompt(&spec_next(&r)).contains("`turn` set to 2"));
+    // The tree still holds both: they are not open, and the human is told.
+    r.write(SPEC_TREE, &tree_of(2, &all, true));
+    let told = "\nNot asked, because an answer ruled it out:\n- D2 Which D2?\n- D5 Which D5?\n";
+    let v = spec_next(&r);
+    assert!(intro(&v).contains(told), "{v}");
+    assert!(!spec_confirmed(&r).contains("Which D2?"));
+
+    // The griller can say after the answer what it rules out: nothing that stays open waits for it.
+    let files: [(&str, &[&str]); 2] = [("Yes", &["spec.md"]), ("No", &["spec.md"])];
+    let r = Repo::new();
+    spec_session(&r);
+    r.write(SPEC_TREE, &tree_of(1, &json!([plain("D1")]), false));
+    r.answer(&spec_next(&r), "No");
+    spec_next(&r);
+    let mut late = json!([plain("D1"), plain("D2"), plain("D3")]);
+    late[0]["options"][1]["drops"] = json!(["D2"]);
+    let mut waits = late.clone();
+    waits[2] = decision("D5", &["D2"], files);
+    assert_eq!(
+        tree_errors(&r, json!({"turn": 2, "decisions": waits})),
+        json!([
+            "D1 `No` drops D2, and D5 waits for D2: drop D5 too, or take D2 out of its `after`"
+        ])
+    );
+    r.write(SPEC_TREE, &tree_of(2, &late, false));
+    assert_eq!(headers(&spec_next(&r)), ["D3"]);
+
+    // In one pop-up, an answer takes a question that is still open off the screen. An answer that
+    // the human gave with it counts.
+    let mut beside = json!([plain("D1"), plain("D2"), plain("D3")]);
+    beside[0]["options"][1]["drops"] = json!(["D2"]);
+    let session = || {
+        let r = Repo::new();
+        spec_session(&r);
+        r.write(SPEC_TREE, &tree_of(1, &beside, false));
+        r
+    };
+    let r = session();
+    r.answer(&spec_next(&r), "No");
+    assert_eq!(headers(&spec_next(&r)), ["D3"]);
+    let r = session();
+    r.answer_all(&spec_next(&r), |_| "No".into());
+    let p = prompt(&spec_next(&r));
+    let told = "- D1 Which D1? → No\n- D2 Which D2? → No\n- D3 Which D3? → No\n";
+    assert!(p.contains(told), "{p}");
+
+    // What the human's own words rule out only the griller can tell: it sees them first.
+    let r = Repo::new();
+    spec_session(&r);
+    r.write(SPEC_TREE, &tree_of(1, &all, false));
+    r.answer(&spec_next(&r), "Documents, and nothing else");
+    assert!(prompt(&spec_next(&r)).contains("→ Documents, and nothing else\n"));
+}
+
+/// A reopened decision gets a new answer from the human, and so does each one that hangs off it.
+/// The spec holds only the new ones.
+#[test]
+fn a_reopened_answer_is_replaced_with_those_that_hang_off_it() {
+    let r = Repo::new();
+    let mut all: Value = serde_json::from_str(&tree(json!({}))).unwrap();
+    let all = {
+        let decisions = all["decisions"].as_array_mut().unwrap();
+        decisions.push(plain("D3"));
+        json!(decisions)
+    };
+    spec_session(&r);
+    r.write(SPEC_TREE, &tree_of(1, &all, false));
+    r.answer_all(&spec_next(&r), |q| {
+        q["options"][0]["label"].as_str().unwrap().into()
+    });
+    spec_next(&r);
+    r.write(SPEC_TREE, &tree_of(2, &all, false));
+    r.answer(&spec_next(&r), "English (Recommended)");
+    spec_next(&r);
+    r.write(SPEC_TREE, &tree_of(3, &all, true));
+    assert!(spec_confirmed(&r).contains("- Answer: Flag --lang\n"));
+
+    let reopen = |id: &str| r.lmc(&["spec", "reopen", "greet-in-french", id]);
+    assert_eq!(
+        reopen("D9")["reason"],
+        "D9 has no answer. The answers:\n- D1 How is the language chosen? → Flag --lang\n- D3 Which D3? → Yes\n\
+         - D2 What is printed for an unknown language? → English\n"
+    );
+    let v = reopen("D1");
+    let message = v["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("D1 is open again, and so is what hangs off it: D2. "),
+        "{v}"
+    );
+    let p = prompt(&v);
+    let told = "\nThe human reopened D1: map it as an open decision under its id, and map again what its old answer ruled out.\n";
+    assert!(p.contains(told), "{p}");
+    assert!(
+        p.contains("\nAnswered before, and in the tree already:\n- D3 → Yes\nWork on"),
+        "{p}"
+    );
+    griller_ends(&r, "greet-in-french");
+    r.write(SPEC_TREE, &tree_of(4, &json!([plain("D3")]), true));
+    assert_eq!(
+        spec_next(&r)["errors"],
+        json!(["D1 is reopened and the tree dropped it: keep it"])
+    );
+    r.write(SPEC_TREE, &tree_of(4, &all, false));
+    let v = spec_next(&r);
+    assert_eq!(headers(&v), ["D1"]);
+    r.answer(&v, "Env LANG");
+    spec_next(&r);
+    r.write(SPEC_TREE, &tree_of(5, &all, false));
+    r.answer(&spec_next(&r), "An error");
+    assert!(!prompt(&spec_next(&r)).contains("reopened"));
+    r.write(SPEC_TREE, &tree_of(6, &all, true));
+    let spec = spec_confirmed(&r);
+    for (old, new) in [("Flag --lang", "Env LANG"), ("English", "An error")] {
+        assert!(!spec.contains(&format!("- Answer: {old}\n")), "{spec}");
+        assert!(spec.contains(&format!("- Answer: {new}\n")), "{spec}");
+    }
+    // The tree can leave a reopened decision out when another answer makes it pointless.
+    r.lmc(&["spec", "reopen", "greet-in-french", "D3"]);
+    let mut without = all.clone();
+    without[1]["options"][1]["drops"] = json!(["D3"]);
+    without.as_array_mut().unwrap().pop();
+    r.write(SPEC_TREE, &tree_of(7, &without, true));
+    let v = spec_next(&r);
+    assert_eq!(headers(&v), ["Spec"], "{v}");
+
+    // Only the id of an answer is a command: "reopen" may begin an idea.
+    let v = r.lmc(&["spec", "reopen", "the", "shop"]);
+    assert_eq!(v["session"], "reopen-the-shop", "{v}");
+}
+
+/// A question on the screen that rests on what the human then changes is not shown again: the griller
+/// maps it anew first.
+#[test]
+fn a_change_takes_the_open_question_off_the_screen() {
+    let r = Repo::new();
+    let files: [(&str, &[&str]); 2] = [("Yes", &["spec.md"]), ("No", &["spec.md"])];
+    let all = json!([plain("D1"), decision("D2", &["D1"], files)]);
+    spec_session(&r);
+    r.write(SPEC_TREE, &tree_of(1, &all, false));
+    r.answer(&spec_next(&r), "Yes");
+    spec_next(&r);
+    r.write(SPEC_TREE, &tree_of(2, &all, false));
+    assert_eq!(headers(&spec_next(&r)), ["D2"]);
+    let v = r.lmc(&["spec", "reopen", "greet-in-french", "D1"]);
+    assert_eq!(kinds(&v), ["agent"], "{v}");
+
+    let r = Repo::new();
+    let there = folder_beside(&r, "there", &[]);
+    spec_session(&r);
+    assert_eq!(headers(&spec_next(&r)), ["D1"]);
+    let to = there.to_str().unwrap();
+    let v = r.lmc(&["spec", "greet-in-french", "--target", to]);
+    assert_eq!(kinds(&v), ["agent"], "{v}");
+}
+
+/// A call while the griller is at work starts no second one and uses up no try. The griller's
+/// end, a new Claude Code process and `--again` each end the wait.
+#[test]
+fn an_early_call_waits_for_the_griller() {
+    let r = Repo::new();
+    let first = r.lmc(&["spec", "Greet in French"]);
+    let waits = || {
+        assert_eq!(
+            spec_next(&r),
+            json!({"ok": true, "session": "greet-in-french", "waiting": true,
+                   "resume": "/lmc-sdlc:create-spec greet-in-french",
+                   "message": "The griller is still at work on `greet-in-french`. Its end starts the next step. \
+                               If it was stopped, say so."})
+        );
+    };
+    waits();
+    waits();
+    for _ in 0..3 {
+        griller_ends(&r, "greet-in-french");
+        let v = spec_next(&r);
+        assert_eq!(prompt(&v), prompt(&first));
+        waits();
+    }
+    griller_ends(&r, "greet-in-french");
+    assert_eq!(spec_next(&r)["ok"], false);
+
+    // A griller that ends without naming its tree is known by its prompt.
+    assert_eq!(kinds(&spec_next(&r)), ["agent"]);
+    r.lmc(&["spec", "Greet in Spanish"]);
+    let transcript = r._tmp.0.join("agent.jsonl");
+    let lines = [
+        json!({"type": "user", "message": {"content": prompt(&first)}}),
+        json!({"type": "user", "message": {"content": "lmc/specs/greet-in-spanish/tree.json"}}),
+    ];
+    fs::write(&transcript, format!("{}\n{}\n", lines[0], lines[1])).unwrap();
+    let ends = |path: &Path| {
+        let ev = json!({"agent_type": "lmc-sdlc:griller", "agent_id": "g1", "last_assistant_message": "Done.",
+                        "agent_transcript_path": path});
+        r.hook("subagent-stop", ev);
+    };
+    // Two grillers are out, and this end could be of either.
+    ends(&r.root.join("nowhere.jsonl"));
+    waits();
+    ends(&transcript);
+    assert_eq!(kinds(&spec_next(&r)), ["agent"]);
+    let spanish = || r.lmc(&["spec", "greet-in-spanish"]);
+    assert_eq!(spanish()["waiting"], true);
+    griller_ends(&r, "greet-in-spanish");
+    // One griller is out: the end is its own.
+    ends(&r.root.join("nowhere.jsonl"));
+    assert_eq!(kinds(&spec_next(&r)), ["agent"]);
+
+    r.hook("session-start", json!({"source": "compact"}));
+    waits();
+    r.hook("session-start", json!({"source": "resume"}));
+    assert_eq!(kinds(&spec_next(&r)), ["agent"]);
+
+    let again = || r.lmc(&["spec", "greet-in-french", "--again"]);
+    r.write(SPEC_TREE, &tree(json!({})));
+    assert_eq!(headers(&spec_next(&r)), ["D1"]);
+    r.answer(&spec_next(&r), "Env LANG");
+    assert_eq!(kinds(&spec_next(&r)), ["agent"]);
+    waits();
+    assert_eq!(kinds(&again()), ["agent"]);
+    // What is said meanwhile waits for the griller's end, or for its tree.
+    let v = r.lmc(&["spec", "note", "greet-in-french", "Be brief"]);
+    assert_eq!(v["waiting"], true, "{v}");
+    r.write(SPEC_TREE, &tree(json!({"turn": 2})));
+    let p = prompt(&spec_next(&r));
+    assert!(p.contains("set to 3") && p.contains("- Be brief\n"), "{p}");
+}
+
+/// Claude Code can run several hooks at once: no answer is lost between a read and a write.
+#[test]
+fn answers_recorded_at_once_are_all_kept() {
+    let r = Repo::new();
+    let all = json!([plain("D1"), plain("D2"), plain("D3"), plain("D4")]);
+    let ideas = ["Greet one", "Greet two", "Greet three"];
+    let mut questions: Vec<String> = Vec::new();
+    for idea in ideas {
+        let slug = r.lmc(&["spec", idea])["session"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        r.write(
+            &format!("lmc/specs/{slug}/tree.json"),
+            &tree_of(1, &all, false),
+        );
+        let v = r.lmc(&["spec", idea]);
+        let asked = action(&v, "ask")["questions"].as_array().unwrap();
+        questions.extend(
+            asked
+                .iter()
+                .map(|q| q["question"].as_str().unwrap().to_string()),
+        );
+    }
+    assert_eq!(questions.len(), 12);
+    std::thread::scope(|scope| {
+        for q in &questions {
+            scope.spawn(|| r.answer_q(q, "No"));
+        }
+    });
+    for idea in ideas {
+        let p = prompt(&r.lmc(&["spec", idea]));
+        assert_eq!(p.matches(" → No\n").count(), 4, "{p}");
+    }
+}
+
+/// Every verdict with a question says what is saved, what is open and how to go on, for a pop-up
+/// that closes with no answer.
+#[test]
+fn a_closed_pop_up_says_what_is_saved() {
+    let r = Repo::new();
+    let resume = "/lmc-sdlc:create-spec greet-in-french";
+    let first = r.lmc(&["spec", "Greet in French"]);
+    assert_eq!(first["resume"], resume);
+    assert!(first.get("if_closed").is_none(), "{first}");
+    let all: Vec<Value> = (1..=6).map(|i| plain(&format!("D{i}"))).collect();
+    let all = json!(all);
+    r.write(SPEC_TREE, &tree_of(1, &all, false));
+    let v = spec_next(&r);
+    assert_eq!(v["resume"], resume);
+    let go_on = format!(
+        "An answer counts only in the pop-up, not in the chat. Say continue to open it again, or run `{resume}` later."
+    );
+    assert_eq!(
+        v["if_closed"],
+        format!("3 questions are still open, and 3 more wait in this round. {go_on}")
+    );
+    for q in [0, 1] {
+        let q = action(&v, "ask")["questions"][q]["question"]
+            .as_str()
+            .unwrap();
+        r.answer_q(q, "No");
+    }
+    let v = spec_next(&r);
+    assert_eq!(
+        v["if_closed"],
+        format!(
+            "2 answers are saved. 1 question is still open, and 3 more wait in this round. {go_on}"
+        )
+    );
+    r.answer(&v, "No");
+    let v = spec_next(&r);
+    assert_eq!(
+        v["if_closed"],
+        format!("3 answers are saved. 3 questions are still open. {go_on}")
+    );
+    r.answer_all(&v, |_| "No".into());
+    spec_next(&r);
+    r.write(SPEC_TREE, &tree_of(2, &all, true));
+    assert_eq!(
+        spec_next(&r)["if_closed"],
+        format!("6 answers are saved. Only the last question is open. {go_on}")
+    );
+}
+
+/// The griller learns what is wrong with its tree when it writes it, not from a second griller.
+#[test]
+fn the_griller_gets_the_errors_of_its_tree_at_once() {
+    let r = Repo::new();
+    spec_session(&r);
+    let wrote = |agent: &str, tree: &str| {
+        r.write(SPEC_TREE, tree);
+        griller(
+            &r,
+            agent,
+            "post-edit",
+            "Write",
+            json!({"file_path": r.path(SPEC_TREE)}),
+        )
+    };
+    let mut long: Value = serde_json::from_str(&tree(json!({}))).unwrap();
+    long["decisions"][1]["options"][0]["label"] = json!("A label of 27 characters...");
+    let h = wrote("g1", &long.to_string());
+    assert_eq!(h["decision"], "block", "{h}");
+    assert_eq!(
+        h["reason"],
+        "lmc-sdlc: The tree fails its check:\n- D2: a decision has 2 to 4 options, each with a `label` of 1 to 26 \
+         characters that no other option of it has"
+    );
+    let broken = wrote("g1", "{\"turn\": 1,");
+    let reason = broken["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("it is not the JSON object lmc reads"),
+        "{broken}"
+    );
+    assert_eq!(wrote("g1", &tree(json!({}))), json!({}));
+    // Another file of the griller is no tree.
+    let notes = json!({"file_path": r.path("lmc/specs/greet-in-french/notes.md")});
+    assert_eq!(griller(&r, "g1", "post-edit", "Write", notes), json!({}));
+
+    r.answer(&spec_next(&r), "Env LANG");
+    spec_next(&r);
+    let h = wrote("g2", &tree(json!({})));
+    assert_eq!(
+        h["reason"],
+        "lmc-sdlc: The tree fails its check:\n- `turn` is 1: set it to 2 when the tree is ready"
+    );
+    assert_eq!(wrote("g2", &tree(json!({"turn": 2}))), json!({}));
+}
+
+/// A round of more decisions than one pop-up takes offers to settle the rest with the
+/// recommendations, which the human sees first.
+#[test]
+fn the_rest_of_a_round_can_take_the_recommendations() {
+    let mut all: Vec<Value> = (1..=9).map(|i| plain(&format!("D{i}"))).collect();
+    all[8]["adr"] = json!(true);
+    all[3]["options"][0]["drops"] = json!(["D5"]);
+    let all = json!(all);
+    let session = || {
+        let r = Repo::new();
+        spec_session(&r);
+        r.write(SPEC_TREE, &tree_of(1, &all, false));
+        r
+    };
+    let answered = |r: &Repo, v: &Value, rest: &str| {
+        r.answer_all(v, |q| {
+            if q["header"] == "Rest" { rest } else { "No" }.into()
+        });
+    };
+
+    let r = session();
+    let v = spec_next(&r);
+    // The one that is hard to reverse comes first.
+    assert_eq!(headers(&v), ["D9", "D1", "D2", "Rest"]);
+    let rest = &action(&v, "ask")["questions"][3];
+    assert_eq!(
+        rest["question"],
+        "Ask the other 6 decisions of this round, or take the recommendation for each? [lmc spec-4]"
+    );
+    assert_eq!(rest["options"][0]["label"], "Ask me (Recommended)");
+    assert_eq!(rest["options"][1]["label"], "Take them all");
+    assert!(
+        intro(&v).contains("\n- D3 Which D3? → Yes\n- D4 Which D4? → Yes\n"),
+        "{v}"
+    );
+    let questions = action(&v, "ask")["questions"].clone();
+    assert_eq!(ask_gate(&r, json!({"questions": questions})), json!({}));
+    answered(&r, &v, "Take them all");
+    let p = prompt(&spec_next(&r));
+    assert!(
+        p.contains("- D2 Which D2? → No\n- D3 Which D3? → Yes\n- D4 Which D4? → Yes\n- D6 "),
+        "{p}"
+    );
+    r.write(SPEC_TREE, &tree_of(2, &all, true));
+    let v = spec_next(&r);
+    let taken =
+        "\nTaken without a question of its own:\n- D3 Which D3? → Yes\n- D4 Which D4? → Yes\n- D6 ";
+    assert!(intro(&v).contains(taken), "{v}");
+    assert!(
+        intro(&v).contains("To change an answer, name its id."),
+        "{v}"
+    );
+    let spec = spec_confirmed(&r);
+    let part = "### D3: Which D3?\n\n- Answer, the recommendation the human took for the rest of a round: Yes\n";
+    assert!(spec.contains(part), "{spec}");
+    assert!(
+        spec.contains("### D2: Which D2?\n\n- Answer: No\n"),
+        "{spec}"
+    );
+
+    let r = session();
+    answered(&r, &spec_next(&r), "Ask me (Recommended)");
+    let v = spec_next(&r);
+    assert_eq!(headers(&v), ["D3", "D4", "D5", "Rest"]);
+    // Without an answer to it, what is left is asked.
+    for q in &action(&v, "ask")["questions"].as_array().unwrap()[..3] {
+        r.answer_q(q["question"].as_str().unwrap(), "No");
+    }
+    assert_eq!(headers(&spec_next(&r)), ["D6", "D7", "D8"]);
+
+    // Own words clear the round, and then no question is left about the rest of it.
+    let r = session();
+    r.answer(&spec_next(&r), "Whatever is cheap");
+    assert_eq!(headers(&spec_next(&r)), ["D1", "D2"]);
+
+    // Other words are an instruction, and the griller sees them before the next question.
+    let r = session();
+    answered(&r, &spec_next(&r), "Only ask about money");
+    let p = prompt(&spec_next(&r));
+    assert!(
+        p.contains("answers a decision:\n- Only ask about money\n"),
+        "{p}"
+    );
+}
+
+/// A safe decision takes its first option without a question. The human sees it before they
+/// confirm, and the spec does not call it their answer.
+#[test]
+fn a_safe_default_is_shown_and_not_asked() {
+    let files: [(&str, &[&str]); 2] = [("Yes", &["spec.md"]), ("No", &["spec.md"])];
+    let mut all = json!([plain("D1"), decision("D2", &["D1"], files), plain("D3")]);
+    for i in [0, 1] {
+        all[i]["safe"] = json!(true);
+    }
+    let mut r = Repo::new();
+    r.auto = true;
+    spec_session(&r);
+    let mut bad = all.clone();
+    bad[0]["adr"] = json!(true);
+    bad[1]["options"][0]["drops"] = json!(["D3"]);
+    assert_eq!(
+        tree_errors(&r, json!({"decisions": bad})),
+        json!([
+            "D1: a gate or an `adr` is never `safe`",
+            "D2: an option of a `safe` decision drops nothing",
+        ])
+    );
+    r.write(SPEC_TREE, &tree_of(1, &all, false));
+    let v = spec_next(&r);
+    assert_eq!(headers(&v), ["D3"]);
+    r.answer(&v, "No");
+    let p = prompt(&spec_next(&r));
+    let told = "\nThe human's answers:\n- D3 Which D3? → No\n\nTaken as defaults, because the tree calls them safe:\n\
+                - D1 Which D1? → Yes\n- D2 Which D2? → Yes\n";
+    assert!(p.contains(told), "{p}");
+    r.write(SPEC_TREE, &tree_of(2, &all, true));
+    let v = spec_next(&r);
+    assert!(
+        intro(&v).starts_with("1 decision answered, none open."),
+        "{v}"
+    );
+    let taken =
+        "\nTaken without a question of its own:\n- D1 Which D1? → Yes\n- D2 Which D2? → Yes\n";
+    assert!(intro(&v).contains(taken), "{v}");
+    let spec = spec_confirmed(&r);
+    let part = "### D1: Which D1?\n\n- Default, shown to the human before they confirmed: Yes\n";
+    assert!(spec.contains(part), "{spec}");
+    commit_all(&r); // without a commit, init asks for the first one
+    r.lmc(&["init", SPEC_FILE]);
+    let p = prompt(&r.lmc(&["next"]));
+    assert!(
+        p.contains("or a default they saw before they confirmed"),
+        "{p}"
+    );
+
+    // The human reopened it: now it is asked. So is every one under the strict gates, and one
+    // that waited beside a gate is not.
+    r.lmc(&["spec", "reopen", "greet-in-french", "D1"]);
+    r.write(SPEC_TREE, &tree_of(3, &all, false));
+    assert_eq!(headers(&spec_next(&r)), ["D1"]);
+    let strict = Repo::new();
+    spec_session(&strict);
+    strict.write(SPEC_TREE, &tree_of(1, &all, false));
+    assert_eq!(headers(&spec_next(&strict)), ["D1", "D3"]);
+    let mut r = Repo::new();
+    r.auto = true;
+    all[2]["gate"] = json!(true);
+    spec_session(&r);
+    r.write(SPEC_TREE, &tree_of(1, &all, false));
+    let v = spec_next(&r);
+    assert_eq!(headers(&v), ["D3"]);
+    r.answer(&v, "No");
+    assert!(prompt(&spec_next(&r)).contains("- D1 Which D1? → Yes\n"));
+
+    // The answer to the gate can drop a safe decision: no default is taken before it.
+    let mut scope = plain("D1");
+    scope["gate"] = json!(true);
+    scope["options"][1]["drops"] = json!(["D2"]);
+    let mut safe = plain("D2");
+    safe["safe"] = json!(true);
+    let mut r = Repo::new();
+    r.auto = true;
+    spec_session(&r);
+    r.write(SPEC_TREE, &tree_of(1, &json!([scope, safe]), false));
+    r.answer(&spec_next(&r), "No");
+    let p = prompt(&spec_next(&r));
+    assert!(
+        p.contains("- D1 Which D1? → No\n") && !p.contains("D2"),
+        "{p}"
+    );
+}
+
+/// The griller writes the scope decision first. The human answers it while the griller goes on,
+/// and the whole tree is read with that answer: no second griller is needed for it.
+#[test]
+fn the_scope_question_is_asked_while_the_griller_works() {
+    let mut scope = plain("D1");
+    scope["gate"] = json!(true);
+    scope["options"][1]["drops"] = json!(["D2"]);
+    let draft = |decisions: Value| tree(json!({"draft": true, "decisions": decisions}));
+    let all = json!([scope, plain("D2"), plain("D3")]);
+    let session = || {
+        let r = Repo::new();
+        let v = spec_session(&r);
+        r.write(SPEC_TREE, &draft(json!([scope])));
+        (r, v)
+    };
+
+    let (r, first) = session();
+    assert!(prompt(&first).contains("with `draft` true"), "{first}");
+    let message = first["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("A griller reads `repo` and maps the decisions."),
+        "{message}"
+    );
+    let v = spec_next(&r);
+    assert_eq!(headers(&v), ["D1"]);
+    r.answer(&v, "No");
+    assert_eq!(spec_next(&r)["waiting"], true);
+    r.write(SPEC_TREE, &tree_of(1, &all, false));
+    let v = spec_next(&r);
+    assert_eq!(headers(&v), ["D3"]);
+    r.answer(&v, "No");
+    let v = spec_next(&r);
+    assert!(
+        prompt(&v).contains("- D1 Which D1? → No\n- D3 Which D3? → No\n"),
+        "{v}"
+    );
+    assert!(!v["message"].as_str().unwrap().contains("minutes"), "{v}");
+
+    // The answer leaves nothing to ask: the griller writes the requirements for it in a new turn.
+    let (r, _) = session();
+    r.answer(&spec_next(&r), "No");
+    r.write(SPEC_TREE, &tree_of(1, &json!([scope, plain("D2")]), false));
+    let v = spec_next(&r);
+    assert!(prompt(&v).contains("`turn` set to 2"), "{v}");
+
+    // The human's own words: the griller ends, and the next one reads them.
+    let (r, _) = session();
+    r.answer(&spec_next(&r), "Only the docs");
+    assert_eq!(spec_next(&r)["waiting"], true);
+    griller_ends(&r, "greet-in-french");
+    assert!(prompt(&spec_next(&r)).contains("→ Only the docs\n"));
+    // Its whole tree may ask what those words rule out: the next griller comes first here too.
+    let (r, _) = session();
+    r.answer(&spec_next(&r), "Only the docs");
+    r.write(SPEC_TREE, &tree_of(1, &all, false));
+    assert!(prompt(&spec_next(&r)).contains("→ Only the docs\n"));
+
+    // A griller that ends with a draft goes back, and so does a draft without its gate.
+    let (r, _) = session();
+    r.answer(&spec_next(&r), "No");
+    griller_ends(&r, "greet-in-french");
+    assert_eq!(
+        spec_next(&r)["errors"],
+        json!(["`draft` is still true: write the whole tree and leave `draft` out"])
+    );
+    let r = Repo::new();
+    spec_session(&r);
+    assert_eq!(
+        tree_errors(&r, json!({"draft": true})),
+        json!(["a draft holds the scope decision, with `gate`"])
+    );
+}
+
+/// A session that lmc 0.8.0 began goes on, and the spec of one that it ended is still settled.
+#[test]
+fn a_session_of_0_8_0_goes_on() {
+    let r = Repo::new();
+    let option = |label: &str| json!({"label": label, "effect": "Greets.", "changes": ["spec.md"], "risk": "None.", "sketch": ""});
+    let old = |id: &str| {
+        json!({"id": id, "header": "", "question": format!("Which {id}?"), "after": [], "adr": false,
+               "options": [option("Yes"), option("No")]})
+    };
+    let session = |over: Value| {
+        let mut s = json!({"idea": "Greet in French", "settled": [], "asked": {}, "round": [], "rounds": 1, "by_graph": false,
+            "news": false, "turn": 1, "open": null, "sent": 0, "confirm": null, "verdict": null, "done": false});
+        for (k, v) in over.as_object().unwrap() {
+            s[k] = v.clone();
+        }
+        s
+    };
+    let book = json!({"seq": 3, "graphed": [], "sessions": {
+        "greet-in-french": session(json!({"settled": [{"decision": old("D1"), "answer": "No"}],
+            "asked": {"2": old("D2")}, "round": [old("D3")], "news": true})),
+        "done": session(json!({"idea": "Done", "done": true})),
+        "out": session(json!({"idea": "Out", "sent": 1}))}});
+    fs::create_dir_all(r.root.join(".checkpoint")).unwrap();
+    fs::create_dir_all(r.root.join("lmc/specs/done")).unwrap();
+    r.write(".checkpoint/specs.json", &book.to_string());
+    r.write("lmc/specs/done/done.md", "# Done\n\nPrints hello.\n");
+
+    let v = spec_next(&r);
+    assert_eq!(question(&v), "Which D2? [lmc spec-2]");
+    r.answer(&v, "Yes (Recommended)");
+    let v = spec_next(&r);
+    assert_eq!(question(&v), "Which D3? [lmc spec-4]");
+    r.answer(&v, "Yes (Recommended)");
+    let p = prompt(&spec_next(&r));
+    assert!(
+        p.contains("- D1 Which D1? → No\n- D2 Which D2? → Yes\n- D3 "),
+        "{p}"
+    );
+    let all = json!([plain("D1"), plain("D2"), plain("D3")]);
+    r.write(SPEC_TREE, &tree_of(2, &all, true));
+    assert!(spec_confirmed(&r).contains("### D1: Which D1?\n\n- Answer: No\n"));
+    // Nobody knows whether that griller is still at work: it is sent again, as 0.8.0 did.
+    assert_eq!(kinds(&r.lmc(&["spec", "out"])), ["agent"]);
+    let v = r.lmc(&["spec", "done"]);
+    assert_eq!(v["spec"], "lmc/specs/done/done.md", "{v}");
+    assert!(settled_in(&r, &r.root, "lmc/specs/done/done.md"));
+}
+
+/// A stage of a spec: the places of its requirements, from 1.
+fn stage(name: &str, requirements: &[usize]) -> Value {
+    json!({"name": name, "goal": format!("{name} works."), "requirements": requirements})
+}
+
+/// The tree that closes a spec in three stages.
+fn three_stages(turn: u32) -> String {
+    let stages = json!([
+        stage("The link", &[1, 3]),
+        stage("Screens", &[2]),
+        stage("Sync & history", &[4])
+    ]);
+    tree(json!({"turn": turn, "stages": stages,
+                "requirements": ["It links.", "It shows.", "It links again.", "It syncs."]}))
+}
+
+const STAGES: [&str; 3] = [
+    "lmc/specs/greet-in-french/1-greet-in-french-the-link.md",
+    "lmc/specs/greet-in-french/2-greet-in-french-screens.md",
+    "lmc/specs/greet-in-french/3-greet-in-french-sync-history.md",
+];
+
+/// One session can write a spec for each stage: every requirement is in exactly one of them, and
+/// each has its own plan.
+#[test]
+fn a_spec_in_three_stages_gives_three_plans() {
+    let r = Repo::new();
+    spec_session(&r);
+    assert_eq!(
+        tree_errors(&r, json!({"stages": [stage("All", &[1])]})),
+        json!(["`stages` stay empty while a decision is open: D1, D2"])
+    );
+    let r = Repo::new();
+    spec_answered(&r, json!({}));
+    let mut nameless = stage("Screens", &[1, 2]);
+    nameless["goal"] = json!(" ");
+    let bad = |stages: Value| {
+        let requirements = json!(["It links.", " ", "It syncs."]);
+        tree_errors(
+            &r,
+            json!({"turn": 3, "requirements": requirements, "stages": stages}),
+        )
+    };
+    assert_eq!(
+        bad(json!([stage("The link", &[1, 9]), nameless])),
+        json!([
+            "requirement 2 is empty",
+            "stage `The link` names requirement 9, and the last one is 3",
+            "stage `Screens` has no name, goal or requirement",
+            "requirement 1 is in more than one stage",
+            "requirement 3 is in no stage",
+        ])
+    );
+    assert_eq!(
+        bad(json!([stage("All", &[1, 2, 3])])),
+        json!([
+            "requirement 2 is empty",
+            "`stages` has 2 entries or more, or is left out",
+        ])
+    );
+
+    r.write(SPEC_TREE, &three_stages(3));
+    let v = spec_next(&r);
+    let grouped = "The spec requires:\nStage 1, The link: The link works.\n- R1: It links.\n- R3: It links again.\n\
+                   - R5: The project's glossary";
+    assert!(intro(&v).contains(grouped), "{v}");
+    let grouped = ": D1.\nStage 2, Screens: Screens works.\n- R2: It shows.\nStage 3, Sync & history: Sync & history \
+                   works.\n- R4: It syncs.\n";
+    assert!(intro(&v).contains(grouped), "{v}");
+    assert_eq!(
+        action(&v, "ask")["questions"][0]["options"][0]["description"],
+        "Writes 3 specs, one per stage, in lmc/specs/greet-in-french/ and starts /lmc-sdlc:plan on the first."
+    );
+    r.answer(&v, "Write spec, then plan (Recommended)");
+    let v = spec_next(&r);
+    assert_eq!(
+        v["actions"],
+        json!([{"kind": "skill", "skill": "lmc-sdlc:plan", "args": STAGES[0]}])
+    );
+    let listed: String = STAGES
+        .iter()
+        .map(|file| format!("\n- `/lmc-sdlc:plan {file}`"))
+        .collect();
+    let message =
+        format!("3 specs, one per stage. Plan each one when the one before is merged:{listed}");
+    assert_eq!(v["message"], message);
+    let v = spec_next(&r);
+    assert_eq!(v["message"], message);
+    assert!(kinds(&v).is_empty(), "{v}");
+
+    let specs = STAGES.map(|file| fs::read_to_string(r.root.join(file)).unwrap());
+    let mut required: Vec<&str> = specs
+        .iter()
+        .flat_map(|spec| spec.lines().filter(|l| l.starts_with("- R")))
+        .map(|l| l.split(':').next().unwrap())
+        .filter(|id| *id != "- Risk")
+        .collect();
+    required.sort();
+    assert_eq!(
+        required,
+        ["- R1", "- R2", "- R3", "- R4", "- R5", "- R6"],
+        "each one once"
+    );
+    assert!(
+        specs[0].starts_with(
+            "# Greet in French: The link\n\nThe link works.\n\nThis is stage 1 of 3. The human chose the stages. The \
+             other requirements are in `2-greet-in-french-screens.md` and `3-greet-in-french-sync-history.md`, and \
+             a decision below may be about one of them.\n\n## Requirements\n\n- R1: It links.\n"
+        ),
+        "{}",
+        specs[0]
+    );
+    assert!(
+        specs[1].contains(" about one of them. This stage starts when stage 1 is merged.\n\n"),
+        "{}",
+        specs[1]
+    );
+    for spec in &specs {
+        assert!(
+            spec.contains("\n### D2: What is printed for an unknown language?\n"),
+            "{spec}"
+        );
+    }
+
+    for (i, file) in STAGES.iter().enumerate() {
+        if i > 0 {
+            assert_eq!(
+                r.lmc(&["init", file])["reason"],
+                format!(
+                    "stage {} starts when stage {i} is merged: `/lmc-sdlc:plan {}`. When you merged it and lmc cannot \
+                     see that, plan again with --merged",
+                    i + 1,
+                    STAGES[i - 1]
+                )
+            );
+        }
+        let v = r.lmc(&["init", file, "--merged"]);
+        assert_eq!(v["spec"].as_str().unwrap().matches('/').count(), 2, "{v}");
+        let p = prompt(&r.lmc(&["next"]));
+        assert!(
+            p.contains(PLANNED_AS_SETTLED) && p.contains("A spec that is one stage of several"),
+            "{p}"
+        );
+        r.answer(&r.lmc(&["abandon"]), "Abandon");
+    }
+
+    // With other stages, a spec that is none of them any more must not look like one.
+    r.lmc(&["spec", "note", "greet-in-french", "Two stages"]);
+    let stages = json!([stage("The link", &[1]), stage("The rest", &[2])]);
+    r.write(
+        SPEC_TREE,
+        &tree(json!({"turn": 4, "stages": stages, "requirements": ["It links.", "It shows."]})),
+    );
+    r.answer(&spec_next(&r), "Write spec only");
+    let v = spec_next(&r);
+    let message = v["message"].as_str().unwrap();
+    assert!(
+        message
+            .contains(" The files that were there are now `lmc/specs/greet-in-french/1-greet-in-french-the-link."),
+        "{v}"
+    );
+    assert!(r.root.join(STAGES[0]).is_file());
+    for old in [STAGES[1], STAGES[2]] {
+        assert!(!r.root.join(old).exists(), "{old}");
+        assert!(message.contains(&old.replace(".md", ".")), "{v}");
+    }
+}
+
+/// The session writes its spec in three stages.
+fn stages_written(r: &Repo) {
+    spec_answered(r, json!({}));
+    r.write(SPEC_TREE, &three_stages(3));
+    r.answer(&spec_next(r), "Write spec only");
+    spec_next(r);
+}
+
+/// The first stage of a spec in three, built and delivered as the feature of the other tests.
+fn first_stage_delivered(r: &Repo) {
+    stages_written(r);
+    feature_delivered(r, STAGES[0]);
+}
+
+/// The feature of the other tests, built from `spec` and delivered.
+fn feature_delivered(r: &Repo, spec: &str) {
+    feature_built(r, spec);
+    assert_eq!(r.lmc(&["deliver"])["ok"], true);
+    assert_eq!(kinds(&r.lmc(&["next"])), ["done"]);
+}
+
+fn feature_built(r: &Repo, spec: &str) {
+    r.lmc(&["init", spec, "--slug", SLUG]);
+    r.plan(json!({"tasks": one_task(), "checks": ["sh greet.sh"], "baseline": {"check": "git diff --check"}}));
+    r.answer(&r.lmc(&["next", "--stage", "plan"]), "Approve");
+    r.lmc(&["next", "--stage", "build"]);
+    let tree = if r.worktree { r.tree() } else { r.root.clone() };
+    fs::write(tree.join("greet.sh"), "echo hello\n").unwrap();
+    passes(r, "T1");
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    r.lmc(&["next"]);
+}
+
+fn second_stage(r: &Repo) -> Value {
+    r.lmc(&["init", STAGES[1]])
+}
+
+/// A stage is planned once the one before it is merged: as the same commit, or squashed into
+/// another one.
+#[test]
+fn a_stage_waits_for_the_one_before() {
+    let r = Repo::hands_off();
+    first_stage_delivered(&r);
+    let waits = "stage 2 starts when stage 1 is merged: https://example.com/pull/7. When you merged it and lmc cannot see \
+                 that, plan again with --merged";
+    // Refused at once: the human is not asked first whether one more feature starts.
+    assert_eq!(second_stage(&r)["reason"], waits);
+    r.mark("merged", "");
+    let v = second_stage(&r);
+    // The base branch has no commit of the first stage, so that question comes now.
+    assert!(
+        question(&v).contains("Start another feature anyway?"),
+        "{v}"
+    );
+    r.answer(&v, "Start");
+    assert_eq!(second_stage(&r)["slug"], "2-greet-in-french-screens");
+    r.answer(&r.lmc(&["abandon"]), "Abandon");
+    r.unmark("merged");
+    assert_eq!(second_stage(&r)["reason"], waits);
+    git(&r, &["push", "-q", "origin", "feat/add-greeting:main"]);
+    assert_eq!(second_stage(&r)["slug"], "2-greet-in-french-screens");
+
+    // With no remote the branch is named. It is checked out here, and the trunk has a name that
+    // lmc does not know: that branch is not its own base.
+    let mut r = Repo::new();
+    r.auto = true;
+    commit_all(&r);
+    git(&r, &["branch", "-M", "trial"]);
+    git(&r, &["config", "user.name", "test"]);
+    git(&r, &["config", "user.email", "test@example.com"]);
+    first_stage_delivered(&r);
+    let v = second_stage(&r);
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .contains(" is merged: the branch `feat/add-greeting`. When"),
+        "{v}"
+    );
+    git(&r, &["switch", "-q", "trial"]);
+    assert_eq!(second_stage(&r)["ok"], false);
+    git(&r, &["merge", "-q", "feat/add-greeting"]);
+    assert_eq!(second_stage(&r)["slug"], "2-greet-in-french-screens");
+
+    // Another spec under the slug of an abandoned stage is not that stage.
+    let r = Repo::hands_off();
+    stages_written(&r);
+    r.lmc(&["init", STAGES[0], "--slug", SLUG]);
+    r.answer(&r.lmc(&["abandon"]), "Abandon");
+    feature_delivered(&r, "spec.md");
+    r.mark("merged", "");
+    let v = second_stage(&r);
+    let waits = format!(
+        "stage 2 starts when stage 1 is merged: `/lmc-sdlc:plan {}`.",
+        STAGES[0]
+    );
+    assert!(v["reason"].as_str().unwrap().starts_with(&waits), "{v}");
+
+    // Nor is a feature that was open beside the stage and is merged before it.
+    let r = Repo::hands_off();
+    on_rung_5(&r);
+    stages_written(&r);
+    feature_built(&r, "spec.md");
+    let v = r.lmc(&["init", STAGES[0]]);
+    assert_eq!(v["slug"], "1-greet-in-french-the-link", "{v}");
+    assert_eq!(r.lmc(&["deliver", "--feature", SLUG])["ok"], true);
+    r.mark("merged", "");
+    assert_eq!(r.lmc(&["ladder", "--json"])["rung"], 5);
+    let v = second_stage(&r);
+    assert!(v["reason"].as_str().unwrap().starts_with(&waits), "{v}");
+}
+
+/// A feature that began before the repository had a remote has the local trunk as its base. Once its
+/// pull request is merged on the remote its work has landed, also while the local trunk is behind.
+#[test]
+fn a_feature_merged_on_the_remote_is_on_its_base() {
+    let r = Repo::hands_off();
+    stages_written(&r);
+    let remote = r._tmp.0.join("remote.git").display().to_string();
+    git(&r, &["remote", "remove", "origin"]);
+    feature_built(&r, STAGES[0]);
+    git(&r, &["remote", "add", "origin", &remote]);
+    git(&r, &["fetch", "-q", "origin"]);
+    assert_eq!(r.lmc(&["deliver"])["ok"], true);
+    assert_eq!(kinds(&r.lmc(&["next"])), ["done"]);
+    git(&r, &["push", "-q", "origin", "feat/add-greeting:main"]);
+    let v = second_stage(&r);
+    assert_eq!(v["slug"], "2-greet-in-french-screens", "{v}");
+}
+
+/// A project that lmc never ran in has no lock to wait for.
+#[test]
+fn the_first_call_in_a_project_does_not_wait() {
+    let r = Repo::new();
+    let start = std::time::Instant::now();
+    r.lmc(&["spec", "Greet in French"]);
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(4), "{took:?}");
+}
+
+/// A research agent ends: its final message names its notes.
+fn researcher_ends(r: &Repo, name: &str) {
+    let notes = format!("lmc/specs/greet-in-french/research/{name}.md");
+    let ev = json!({"agent_type": "lmc-sdlc:researcher", "agent_id": name, "last_assistant_message": notes});
+    assert_eq!(r.hook("subagent-stop", ev), json!({}));
+}
+
+/// The prompts of the agents a verdict starts.
+fn prompts(v: &Value) -> Vec<&str> {
+    let actions = v["actions"].as_array().unwrap();
+    actions
+        .iter()
+        .filter_map(|a| a["prompt"].as_str())
+        .collect()
+}
+
+/// Each reference folder and the web are read by an agent of their own. The griller starts when all
+/// of them have ended, and reads their notes.
+#[test]
+fn references_are_read_by_their_own_agents() {
+    let r = Repo::new();
+    let old = folder_beside(&r, "old", &[("docs/PRD.md", "# Old\n")]);
+    let from = old.to_str().unwrap();
+    let first = r.lmc(&["spec", "Greet in French", "--ref", from]);
+    assert_eq!(kinds(&first), ["agent", "agent"]);
+    let message = first["message"].as_str().unwrap();
+    assert!(
+        message.contains("This can take 5 to 10 minutes."),
+        "{first}"
+    );
+    assert!(
+        first["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["agent"] == "lmc-sdlc:researcher"),
+        "{first}"
+    );
+    let notes = |name: &str| format!("lmc/specs/greet-in-french/research/{name}.md");
+    let (folder, web) = (prompts(&first)[0], prompts(&first)[1]);
+    assert_eq!(
+        folder,
+        format!(
+            "Collect the facts for the idea below from the folder {from}. Read nothing else.\nNotes: {}. Write that file \
+             and no other.\nThe source of a fact is `old:<path>:<line>`, or `old:<path>.pdf#page=<n>` for a page of a \
+             PDF. The path is relative to the folder.\n\nIdea:\nGreet in French\n\nYour final message is the path of \
+             the notes and nothing else.",
+            notes("old")
+        )
+    );
+    assert!(
+        web.starts_with("Collect the facts for the idea below from the web. Read nothing else.\n")
+            && web.contains(&notes("web"))
+            && web.contains("{\"url\": \"<url>\", \"read_on\": \"20"),
+        "{web}"
+    );
+
+    // A researcher writes in lmc/specs/ only, and its notes are no tree.
+    let write = |event: &str, path: String| {
+        r.hook(
+            event,
+            json!({"agent_type": "lmc-sdlc:researcher", "agent_id": "old", "tool_name": "Write",
+                   "tool_input": {"file_path": path}}),
+        )
+    };
+    assert_eq!(write("pre-tool", r.path(&notes("old"))), json!({}));
+    assert_eq!(
+        deny_reason(&write("pre-tool", format!("{from}/docs/PRD.md"))),
+        "lmc-sdlc: a researcher writes under lmc/specs/ and nothing else"
+    );
+    fs::create_dir_all(r.root.join("lmc/specs/greet-in-french/research")).unwrap();
+    r.write(&notes("old"), "- It greets. (old:docs/PRD.md:1)\n");
+    assert_eq!(write("post-edit", r.path(&notes("old"))), json!({}));
+
+    // An agent of that name that is not lmc's is free, and its end is not the end of one of lmc's.
+    researcher_ends(&r, "old");
+    for agent in ["researcher", "other-plugin:researcher"] {
+        let ev = |message: &str| {
+            json!({"agent_type": agent, "agent_id": "x", "tool_name": "Bash", "tool_input": {"command": "ls"},
+                   "last_assistant_message": message})
+        };
+        assert_eq!(r.hook("pre-tool", ev("")), json!({}), "{agent}");
+        r.hook("subagent-stop", ev("Done."));
+        let v = spec_next(&r);
+        assert!(
+            v["message"].as_str().unwrap().contains("on the web."),
+            "{v}"
+        );
+    }
+    let r = Repo::new();
+    r.lmc(&["spec", "Greet in French", "--ref", from]);
+    fs::create_dir_all(r.root.join("lmc/specs/greet-in-french/research")).unwrap();
+    r.write(&notes("old"), "- It greets. (old:docs/PRD.md:1)\n");
+
+    // A file alone does not end the wait: its agent may still be writing it.
+    let waits = |on: &str| {
+        let v = spec_next(&r);
+        assert_eq!(v["waiting"], true, "{v}");
+        let message = format!("The research agents are still at work on {on}. ");
+        assert!(v["message"].as_str().unwrap().starts_with(&message), "{v}");
+    };
+    waits("`old` and the web");
+    researcher_ends(&r, "old");
+    waits("the web");
+    // One that ends without naming its notes is known by its prompt.
+    let transcript = r._tmp.0.join("agent.jsonl");
+    let line = json!({"type": "user", "message": {"content": web}});
+    fs::write(&transcript, format!("{line}\n")).unwrap();
+    let ev = json!({"agent_type": "lmc-sdlc:researcher", "agent_id": "web", "last_assistant_message": "Done.",
+                    "agent_transcript_path": transcript});
+    r.hook("subagent-stop", ev);
+
+    let v = spec_next(&r);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:griller");
+    let p = prompt(&v);
+    let told = format!(
+        "\nResearch notes: {}. Take the facts from them, and open a reference folder only to check a line you cite.\n\
+         No notes on the web: read it yourself.\n",
+        notes("old")
+    );
+    assert!(p.contains(&told), "{p}");
+    assert!(!p.contains("Answered before"), "{p}");
+    r.write(SPEC_TREE, &tree(json!({})));
+    r.answer(&spec_next(&r), "Flag --lang (Recommended)");
+    let p = prompt(&spec_next(&r));
+    let new = "\nThe human's answers:\n- D1 How is the language chosen? → Flag --lang\n";
+    assert!(p.contains(new) && !p.contains("Answered before"), "{p}");
+    r.write(SPEC_TREE, &tree(json!({"turn": 2})));
+    r.answer(&spec_next(&r), "English (Recommended)");
+
+    // Only the answers the griller has not seen are told in full, also when it is sent again.
+    let v = spec_next(&r);
+    let p = prompt(&v);
+    let told = "\nThe human's answers:\n- D2 What is printed for an unknown language? → English\n\nAnswered before, and in \
+                the tree already:\n- D1 → Flag --lang\nWork on the new answers and the decisions they touch. Do not read \
+                again what the facts and the research notes hold.\n";
+    assert!(p.contains(told), "{p}");
+    griller_ends(&r, "greet-in-french");
+    assert_eq!(spec_next(&r), v);
+    // A griller that ended without its tree has put no answer in it.
+    griller_ends(&r, "greet-in-french");
+    let p = prompt(&r.lmc(&["spec", "note", "greet-in-french", "Be brief"]));
+    assert!(p.contains("set to 4,") && p.contains(told), "{p}");
+
+    // A folder named later is read before the next griller turn. That turn maps the tree again.
+    let site = folder_beside(&r, "site", &[]);
+    let v = r.lmc(&["spec", "greet-in-french", "--ref", site.to_str().unwrap()]);
+    assert_eq!(prompts(&v).len(), 1, "{v}");
+    assert!(prompts(&v)[0].contains(&notes("site")), "{v}");
+    griller_ends(&r, "greet-in-french");
+    waits("`site`");
+    researcher_ends(&r, "site");
+    let p = prompt(&spec_next(&r));
+    assert!(
+        p.contains("set to 5,") && p.contains(new) && !p.contains("Answered before"),
+        "{p}"
+    );
+
+    // A tree that is gone holds no answer.
+    fs::remove_dir_all(r.root.join("lmc/specs/greet-in-french")).unwrap();
+    griller_ends(&r, "greet-in-french");
+    let p = prompt(&r.lmc(&["spec", "note", "greet-in-french", "Be kind"]));
+    assert!(p.contains(new) && !p.contains("Answered before"), "{p}");
+
+    // A new Claude Code process and `--again` end the wait: the griller reads the folder itself.
+    let spanish = |more: &[&str]| r.lmc(&[&["spec", "Greet in Spanish"], more].concat());
+    let alone = |v: &Value| {
+        let p = prompt(v);
+        assert!(
+            p.contains(
+                "\nNo notes on `old`: read it yourself.\nNo notes on the web: read it yourself.\n"
+            ),
+            "{p}"
+        );
+    };
+    assert_eq!(kinds(&spanish(&["--ref", from])).len(), 2);
+    assert_eq!(spanish(&[])["waiting"], true);
+    alone(&spanish(&["--again"]));
+    let german = || r.lmc(&["spec", "Greet in German", "--ref", from]);
+    assert_eq!(kinds(&german()).len(), 2);
+    r.hook("session-start", json!({"source": "startup"}));
+    alone(&german());
+}
+
+/// The human confirms the tree they saw. One that a griller wrote after the question was shown, as a
+/// repair or by itself, is put before them again, and an answer to the old question counts for
+/// nothing.
+#[test]
+fn only_the_tree_the_human_saw_becomes_the_spec() {
+    let closing = |requirements: Value, note: &str| {
+        let facts = json!([{"fact": "It greets.", "source": note}]);
+        let decisions = json!([plain("D1")]);
+        tree(
+            json!({"turn": 2, "facts": facts, "decisions": decisions, "requirements": requirements}),
+        )
+    };
+    let session = |r: &Repo| {
+        r.write("notes.md", "1\n2\n3\n");
+        spec_session(r);
+        r.write(SPEC_TREE, &tree_of(1, &json!([plain("D1")]), false));
+        r.answer(&spec_next(r), "Yes (Recommended)");
+        spec_next(r);
+        r.write(SPEC_TREE, &closing(json!(["It is short."]), "notes.md:3"));
+        question(&spec_next(r))
+    };
+    let more = json!(["It is short.", "Every account is deleted."]);
+    let asks_again = |r: &Repo, old: &str| {
+        let v = spec_next(r);
+        assert!(
+            intro(&v).contains("- R2: Every account is deleted.\n"),
+            "{v}"
+        );
+        assert_ne!(question(&v), old);
+        assert!(!r.root.join(SPEC_FILE).exists());
+    };
+
+    // A file the tree cites gets shorter, and the repair changes more than its source.
+    let r = Repo::new();
+    let old = session(&r);
+    r.write("notes.md", "1\n");
+    r.answer_q(&old, "Write spec only");
+    assert_eq!(kinds(&spec_next(&r)), ["agent"]);
+    r.write(SPEC_TREE, &closing(more.clone(), "notes.md:1"));
+    asks_again(&r, &old);
+
+    // A griller in the background writes its valid tree again, before the answer and after it.
+    let r = Repo::new();
+    let old = session(&r);
+    r.answer_q(&old, "Write spec only");
+    r.write(SPEC_TREE, &closing(more.clone(), "notes.md:3"));
+    asks_again(&r, &old);
+    r.answer_q(&old, "Write spec only");
+    asks_again(&r, &old);
+    assert!(spec_confirmed(&r).contains("- R2: Every account is deleted.\n"));
+}
+
+/// The repair of a tree does not take the place of the turn that reshapes it for the early answer.
+#[test]
+fn an_early_answer_is_still_owed_a_turn_after_a_repair() {
+    let mut scope = plain("D1");
+    scope["gate"] = json!(true);
+    scope["options"][1]["drops"] = json!(["D2"]);
+    let r = Repo::new();
+    spec_session(&r);
+    r.write(
+        SPEC_TREE,
+        &tree(json!({"draft": true, "decisions": [scope]})),
+    );
+    r.answer(&spec_next(&r), "No");
+    let whole = |source: &str| {
+        let facts = json!([{"fact": "It greets.", "source": source}]);
+        json!({"facts": facts, "decisions": [scope, plain("D2")]})
+    };
+    let errors = tree_errors(&r, whole("spec.md:99"));
+    assert_eq!(errors.as_array().unwrap().len(), 1, "{errors}");
+    r.write(SPEC_TREE, &tree(whole("spec.md:1")));
+    let p = prompt(&spec_next(&r));
+    assert!(
+        p.starts_with("Reshape the design tree") && p.contains("`turn` set to 2"),
+        "{p}"
+    );
+}
+
+/// The slug of a session continues it, also when a file in the folder has that name.
+#[test]
+fn a_slug_is_read_before_a_file_of_that_name() {
+    let r = Repo::new();
+    r.write("deploy", "#!/bin/sh\necho deployed\n");
+    let idea = ["spec", "Make the deploy faster", "--slug", "deploy"];
+    assert_eq!(r.lmc(&idea)["session"], "deploy");
+    let v = r.lmc(&["spec", "deploy"]);
+    assert_eq!(
+        (&v["session"], &v["waiting"]),
+        (&json!("deploy"), &json!(true)),
+        "{v}"
+    );
+}
+
+/// A griller that still runs after its tree was read ends late: the wait for the next one goes on.
+#[test]
+fn the_end_of_an_earlier_griller_does_not_end_the_wait() {
+    let r = Repo::new();
+    spec_session(&r);
+    let tree_file = json!({"file_path": r.path(SPEC_TREE)});
+    griller(&r, "g1", "post-edit", "Write", tree_file);
+    r.answer(&spec_next(&r), "Env LANG");
+    assert_eq!(kinds(&spec_next(&r)), ["agent"]);
+    let ends = |agent: &str| {
+        let ev = json!({"agent_type": "lmc-sdlc:griller", "agent_id": agent, "last_assistant_message": SPEC_TREE});
+        r.hook("subagent-stop", ev);
+    };
+    ends("g1");
+    assert_eq!(spec_next(&r)["waiting"], true);
+    ends("g2");
+    assert_eq!(kinds(&spec_next(&r)), ["agent"]);
+}
+
+/// A griller that a later one has followed has not seen the newer answers: it writes no tree any more,
+/// and nothing tells it to give its old tree the new turn.
+#[test]
+fn a_griller_that_was_followed_writes_no_tree() {
+    let r = Repo::new();
+    spec_session(&r);
+    let tree_file = json!({"file_path": r.path(SPEC_TREE)});
+    let event =
+        |agent: &str, event: &str, tool: &str| griller(&r, agent, event, tool, tree_file.clone());
+    assert_eq!(event("g1", "pre-tool", "Write"), json!({}));
+    assert_eq!(event("g1", "post-edit", "Write"), json!({}));
+    r.answer(&spec_next(&r), "Never translate");
+    assert_eq!(kinds(&spec_next(&r)), ["agent"]);
+    for tool in ["Write", "Edit"] {
+        let h = event("g1", "pre-tool", tool);
+        assert_eq!(deny_of(&h), "deny", "{h}");
+        assert!(
+            deny_reason(&h).contains("a later griller writes this tree now"),
+            "{h}"
+        );
+    }
+    // A write that began before the later griller was sent.
+    assert_eq!(event("g1", "post-edit", "Write"), json!({}));
+    assert_eq!(spec_next(&r)["waiting"], true);
+    assert_eq!(event("g2", "pre-tool", "Write"), json!({}));
+    let h = event("g2", "post-edit", "Write");
+    assert!(h["reason"].as_str().unwrap().contains("set it to 2"), "{h}");
+}
+
+/// What the human types at the closing question and then at the Close question both reach the griller.
+#[test]
+fn words_at_two_questions_are_both_kept() {
+    let r = Repo::new();
+    spec_answered(&r, json!({}));
+    r.write(SPEC_TREE, &closing_tree(json!({})));
+    r.answer(&spec_next(&r), "The audit log is missing");
+    let v = r.lmc(&["spec", "close", "greet-in-french"]);
+    r.answer(&v, "No, go on, and also cover retention");
+    let p = prompt(&spec_next(&r));
+    let told = "still open:\nThe audit log is missing\nNo, go on, and also cover retention\n";
+    assert!(p.contains(told), "{p}");
+}
+
+/// Each of several instructions in one note can be taken back alone, and one that the human gives
+/// again is an instruction and nothing else.
+#[test]
+fn an_instruction_is_taken_back_alone_and_given_again() {
+    let r = Repo::new();
+    spec_session(&r);
+    let call = |command: &str, text: &str| {
+        let mut c = r.cmd();
+        c.args(["spec", command, "greet-in-french", "-"]);
+        last_json(&piped(c, text))
+    };
+    let next = || {
+        griller_ends(&r, "greet-in-french");
+        prompt(&spec_next(&r)).to_string()
+    };
+    call("note", "Use the old header.\n \nNo emoji\nin the output.\n");
+    let v = call("forget", "No emoji in the output.");
+    assert_eq!(v["ok"], true, "{v}");
+    let p = next();
+    let told = "None of them answers a decision:\n- Use the old header.\n\nInstructions the human took back. Take out \
+                what only they asked for:\n- No emoji\nin the output.\n";
+    assert!(p.contains(told), "{p}");
+    call("note", "No emoji in the output.");
+    let p = next();
+    assert!(
+        p.contains("\n- Use the old header.\n- No emoji in the output.\n"),
+        "{p}"
+    );
+    assert!(!p.contains("took back"), "{p}");
+}
+
+/// What the human says before there is a tree changes nothing for the first griller: it maps the whole
+/// tree, with the scope question first.
+#[test]
+fn a_note_before_the_first_tree_leaves_the_first_griller_its_task() {
+    let r = Repo::new();
+    let old = folder_beside(&r, "old", &[]);
+    let note = |text: &str| r.lmc(&["spec", "note", "greet-in-french", text]);
+    r.lmc(&["spec", "Greet in French", "--ref", old.to_str().unwrap()]);
+    assert_eq!(note("Keep it small")["waiting"], true);
+    for name in ["old", "web"] {
+        researcher_ends(&r, name);
+    }
+    let v = spec_next(&r);
+    let p = prompt(&v);
+    assert!(
+        p.starts_with("Map the design tree") && p.contains("\n- Keep it small\n"),
+        "{p}"
+    );
+    let message = v["message"].as_str().unwrap();
+    assert!(message.contains("This can take 5 to 10 minutes."), "{v}");
+
+    r.write(SPEC_TREE, &tree(json!({})));
+    let tree_file = json!({"file_path": r.path(SPEC_TREE)});
+    griller(&r, "g1", "post-edit", "Write", tree_file);
+    let p = prompt(&note("Be kind")).to_string();
+    assert!(p.starts_with("Reshape the design tree"), "{p}");
+}
+
+/// Another repository has other facts and other code: the next griller maps the whole tree for it, and
+/// is told that the tree on disk is about the folders before.
+#[test]
+fn a_tree_of_other_folders_is_mapped_again() {
+    let r = Repo::new();
+    let [there, beyond] = ["there", "beyond"]
+        .map(|name| folder_beside(&r, name, &[("spec.md", "# Greet\n\nHello.\n")]));
+    let target =
+        |dir: &Path| r.lmc(&["spec", "greet-in-french", "--target", dir.to_str().unwrap()]);
+    let changed = "\nThe folders above changed since that tree was written. Check every fact, path and option of it \
+                   against them.\n";
+    assert!(!prompt(&spec_session(&r)).contains(changed));
+    let tree_file = json!({"file_path": r.path(SPEC_TREE)});
+    griller(&r, "first", "post-edit", "Write", tree_file);
+    assert_eq!(headers(&spec_next(&r)), ["D1"]);
+    let v = target(&there);
+    let p = prompt(&v);
+    assert!(
+        p.starts_with("Map the design tree") && p.contains(changed),
+        "{p}"
+    );
+    let message = v["message"].as_str().unwrap();
+    assert!(message.starts_with("A griller reads `there`"), "{v}");
+
+    // Its tree is about the new folders. The answers stay when the human names others again.
+    let all = json!([plain("D1"), plain("D2")]);
+    r.write(SPEC_TREE, &tree_of(2, &all, false));
+    r.answer_all(&spec_next(&r), |_| "No".into());
+    let p = prompt(&spec_next(&r)).to_string();
+    assert!(
+        p.starts_with("Reshape the design tree") && !p.contains(changed),
+        "{p}"
+    );
+    r.write(SPEC_TREE, &tree_of(3, &all, true));
+    spec_next(&r);
+    for dir in [&beyond, &r.root] {
+        let p = prompt(&target(dir)).to_string();
+        let project = format!("\nProject: {}. ", dir.display());
+        assert!(
+            p.starts_with("Reshape the design tree")
+                && p.contains(changed)
+                && p.contains(&project)
+                && p.contains("- D2 Which D2? → No\n"),
+            "{p}"
+        );
+        griller_ends(&r, "greet-in-french");
+    }
+}
+
+/// The human names another repository while the first griller is at work: the tree that it then writes
+/// is about the folders before.
+#[test]
+fn a_tree_of_a_griller_that_was_out_when_the_folders_changed_is_mapped_again() {
+    let r = Repo::new();
+    let there = folder_beside(&r, "there", &[("spec.md", "# Greet\n\nHello.\n")]);
+    r.lmc(&["spec", "Greet in French"]);
+    let target = there.to_str().unwrap();
+    let v = r.lmc(&["spec", "greet-in-french", "--target", target]);
+    assert_eq!(v["waiting"], true, "{v}");
+    r.write(SPEC_TREE, &tree(json!({})));
+    let tree_file = json!({"file_path": r.path(SPEC_TREE)});
+    griller(&r, "g1", "post-edit", "Write", tree_file);
+    griller_ends(&r, "greet-in-french");
+    let p = prompt(&spec_next(&r)).to_string();
+    assert!(
+        p.starts_with("Map the design tree")
+            && p.contains("\nThe folders above changed since that tree was written."),
+        "{p}"
+    );
+}
+
+/// A decision that the human reopened and answered again is like any other: the griller can drop it
+/// when a later answer rules it out.
+#[test]
+fn a_decision_answered_again_is_reopened_no_more() {
+    let r = Repo::new();
+    let files: [(&str, &[&str]); 2] = [("Yes", &["spec.md"]), ("No", &["spec.md"])];
+    let all = json!([plain("D1"), decision("D2", &["D1"], files)]);
+    let reopen = |id: &str| r.lmc(&["spec", "reopen", "greet-in-french", id]);
+    let answers = |turn: u32, id: &str, text: &str| {
+        r.write(SPEC_TREE, &tree_of(turn, &all, false));
+        let v = spec_next(&r);
+        assert_eq!(headers(&v), [id]);
+        r.answer(&v, text);
+        prompt(&spec_next(&r)).to_string()
+    };
+    spec_session(&r);
+    answers(1, "D1", "Yes");
+    answers(2, "D2", "Yes");
+    r.write(SPEC_TREE, &tree_of(3, &all, true));
+    spec_next(&r);
+    reopen("D2");
+    answers(4, "D2", "No");
+    r.write(SPEC_TREE, &tree_of(5, &all, true));
+    spec_next(&r);
+    let p = prompt(&reopen("D1")).to_string();
+    assert!(
+        p.contains("reopened D1:") && !p.contains("reopened D2:"),
+        "{p}"
+    );
+    let p = answers(6, "D1", "Never fall back");
+    assert!(!p.contains("reopened"), "{p}");
+    r.write(SPEC_TREE, &tree_of(7, &json!([plain("D1")]), true));
+    assert_eq!(headers(&spec_next(&r)), ["Spec"]);
+}
+
+/// A gate D1 whose second option has these `drops`, D4, and D5 that waits for it.
+fn scope_over(drops: &[&str]) -> Value {
+    let files: [(&str, &[&str]); 2] = [("Yes", &["spec.md"]), ("No", &["spec.md"])];
+    let mut all = json!([plain("D1"), plain("D4"), decision("D5", &["D4"], files)]);
+    all[0]["gate"] = json!(true);
+    all[0]["options"][1]["drops"] = json!(drops);
+    all[1]["adr"] = json!(true);
+    all
+}
+
+/// A session whose three decisions of `scope_over` are answered. The human reopens D1 and answers it
+/// "No" from the tree `reshaped`. Returns the prompt of the griller that follows.
+fn scope_answered_again(r: &Repo, reshaped: &Value) -> String {
+    let all = scope_over(&["D4", "D5"]);
+    spec_session(r);
+    r.write(SPEC_TREE, &tree_of(1, &all, false));
+    for id in ["D1", "D4"] {
+        let v = spec_next(r);
+        assert_eq!(headers(&v), [id]);
+        r.answer(&v, "Yes");
+    }
+    spec_next(r);
+    r.write(SPEC_TREE, &tree_of(2, &all, false));
+    r.answer(&spec_next(r), "No");
+    spec_next(r);
+    r.write(SPEC_TREE, &tree_of(3, &all, true));
+    spec_next(r);
+
+    r.lmc(&["spec", "reopen", "greet-in-french", "D1"]);
+    r.write(SPEC_TREE, &tree_of(4, reshaped, false));
+    let v = spec_next(r);
+    assert_eq!(headers(&v), ["D1"]);
+    r.answer(&v, "No");
+    prompt(&spec_next(r)).to_string()
+}
+
+/// An answer hangs off what the tree says now, and not off what it said when the human gave it.
+#[test]
+fn an_answer_that_hangs_off_a_dropped_one_no_more_stays() {
+    let r = Repo::new();
+    let mut reshaped = scope_over(&["D4"]);
+    reshaped[2]["after"] = json!([]);
+    let p = scope_answered_again(&r, &reshaped);
+    assert!(
+        p.contains("- D1 Which D1? → No\n")
+            && p.contains("in the tree already:\n- D5 → No\nWork on"),
+        "{p}"
+    );
+}
+
+/// The human's answer takes a default back that it rules out, also one of the same round.
+#[test]
+fn an_answer_takes_back_a_default_of_its_round() {
+    let r = Repo {
+        auto: true,
+        ..Repo::new()
+    };
+    let mut all = json!([plain("D1"), plain("D5")]);
+    all[0]["options"][1]["drops"] = json!(["D5"]);
+    all[1]["safe"] = json!(true);
+    spec_session(&r);
+    r.write(SPEC_TREE, &tree_of(1, &all, false));
+    let v = spec_next(&r);
+    assert_eq!(headers(&v), ["D1"]);
+    r.answer(&v, "No");
+    let p = prompt(&spec_next(&r)).to_string();
+    assert!(
+        p.contains("- D1 Which D1? → No\n") && !p.contains("- D5"),
+        "{p}"
+    );
+    r.write(SPEC_TREE, &tree_of(2, &all, true));
+    let v = spec_next(&r);
+    let told = "\nNot asked, because an answer ruled it out:\n- D5 Which D5?\n";
+    assert!(intro(&v).contains(told), "{v}");
+    r.write(SPEC_TREE, &tree_of(2, &json!([plain("D1")]), true));
+    assert!(!spec_confirmed(&r).contains("Which D5?"));
+}
+
+/// A new answer to a reopened decision takes the answers that its option drops with it, and those that
+/// hang off them.
+#[test]
+fn a_new_answer_takes_back_what_it_rules_out() {
+    let r = Repo::new();
+    let p = scope_answered_again(&r, &scope_over(&["D4"]));
+    assert!(
+        p.contains("- D1 Which D1? → No\n") && !p.contains("- D4") && !p.contains("- D5"),
+        "{p}"
+    );
+    let kept = scope_over(&["D4", "D5"]);
+    r.write(SPEC_TREE, &tree_of(5, &kept, true));
+    let v = spec_next(&r);
+    let told = "\nYour answers:\n- D1 Which D1? → No\nNot asked, because an answer ruled it out:\n- D4 Which D4?\n- D5 ";
+    assert!(intro(&v).contains(told), "{v}");
+    r.write(SPEC_TREE, &tree_of(5, &json!([plain("D1")]), true));
+    let spec = spec_confirmed(&r);
+    assert!(
+        !spec.contains("Which D4?") && !spec.contains("decision records"),
+        "{spec}"
+    );
+}
+
+/// An option that drops an answered decision leaves what waits for it open: that one can be asked
+/// now. Once the option is chosen it is asked no more.
+#[test]
+fn a_dropped_decision_with_an_answer_holds_nothing_back() {
+    let r = Repo::new();
+    let files: [(&str, &[&str]); 2] = [("Yes", &["spec.md"]), ("No", &["spec.md"])];
+    let mut all = json!([plain("D1"), plain("D4")]);
+    spec_session(&r);
+    r.write(SPEC_TREE, &tree_of(1, &all, false));
+    r.answer_all(&spec_next(&r), |_| "Yes".into());
+    spec_next(&r);
+    r.lmc(&["spec", "reopen", "greet-in-french", "D1"]);
+    griller_ends(&r, "greet-in-french");
+    spec_next(&r);
+    all[0]["options"][1]["drops"] = json!(["D4"]);
+    all.as_array_mut()
+        .unwrap()
+        .push(decision("D5", &["D4"], files));
+    r.write(SPEC_TREE, &tree_of(3, &all, false));
+    let v = spec_next(&r);
+    assert_eq!(headers(&v), ["D1", "D5"]);
+    r.answer(&v, "No");
+    assert_eq!(kinds(&spec_next(&r)), ["agent"]);
+}
+
+/// The name of a reference folder that became the target is free again. The next folder of that name is
+/// read by an agent of its own: the notes there are not about it.
+#[test]
+fn a_folder_with_a_used_name_is_read_again() {
+    let r = Repo::new();
+    let [first, second] = ["a/old", "b/old"].map(|name| folder_beside(&r, name, &[]));
+    let call =
+        |idea: &str, flag: &str, dir: &Path| r.lmc(&["spec", idea, flag, dir.to_str().unwrap()]);
+    call("Greet in French", "--ref", &first);
+    for name in ["old", "web"] {
+        researcher_ends(&r, name);
+    }
+    assert_eq!(action(&spec_next(&r), "agent")["agent"], "lmc-sdlc:griller");
+    call("greet-in-french", "--target", &first);
+    let v = call("greet-in-french", "--ref", &second);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:researcher", "{v}");
+    assert!(
+        prompt(&v).contains(&format!("the folder {}.", second.display())),
+        "{v}"
+    );
+}
+
+/// "Not yet" is an option of the closing question, and not what the human says is still open.
+#[test]
+fn not_yet_is_no_open_point() {
+    let r = Repo::new();
+    let there = folder_beside(&r, "there", &[]);
+    let to = there.to_str().unwrap();
+    r.lmc(&["spec", "Greet in French", "--target", to]);
+    let closing = json!({"facts": [], "decisions": [], "requirements": ["It greets."]});
+    r.write(SPEC_TREE, &tree(closing));
+    r.answer(&spec_next(&r), "Not yet");
+    let v = r.lmc(&["spec", "note", "greet-in-french", "Be brief"]);
+    let p = prompt(&v);
+    assert!(
+        p.contains("\n- Be brief\n") && !p.contains("still open"),
+        "{p}"
+    );
+}
+
+/// Two sessions can each have a stage of the same name. Each is a feature with a branch of its own, also
+/// when the names of the sessions begin alike.
+#[test]
+fn stages_of_two_sessions_never_share_a_branch() {
+    let r = Repo::with_worktree();
+    let stages = json!([stage("Data model", &[1]), stage("Screens", &[2])]);
+    let branches = [
+        "Invoices",
+        "Calendar",
+        "Add a dark mode to the settings",
+        "Add a dark mode to the reports",
+    ]
+    .map(|idea| {
+        let v = r.lmc(&["spec", idea]);
+        let slug = v["session"].as_str().unwrap();
+        r.write(
+            &format!("lmc/specs/{slug}/tree.json"),
+            &tree(
+                json!({"decisions": [], "stages": stages, "requirements": ["It stores.", "It shows."]}),
+            ),
+        );
+        r.answer(&r.lmc(&["spec", slug]), "Write spec only");
+        let v = r.lmc(&["spec", slug]);
+        let v = r.lmc(&["init", v["spec"].as_str().unwrap()]);
+        assert_eq!(v["worktree"]["created"], true, "{v}");
+        r.answer(&r.lmc(&["abandon"]), "Abandon");
+        v["worktree"]["branch"].as_str().unwrap().to_string()
+    });
+    assert_eq!(
+        branches,
+        [
+            "feat/1-invoices-data-model",
+            "feat/1-calendar-data-model",
+            "feat/1-add-a-dark-mode-to-the-settings-data-model",
+            "feat/1-add-a-dark-mode-to-the-reports-data-model",
+        ]
+    );
+}
+
+/// A spec that is written again with the same text stays in its place.
+#[test]
+fn a_spec_with_the_same_text_stays() {
+    let r = Repo::new();
+    stages_written(&r);
+    fs::remove_file(r.root.join(STAGES[1])).unwrap();
+    assert_eq!(kinds(&spec_next(&r)), ["agent"]);
+    r.write(SPEC_TREE, &three_stages(4));
+    r.answer(&spec_next(&r), "Write spec only");
+    let v = spec_next(&r);
+    assert!(!v["message"].as_str().unwrap().contains("there"), "{v}");
+    let files = fs::read_dir(r.root.join("lmc/specs/greet-in-french")).unwrap();
+    let specs = files.filter(|f| {
+        f.as_ref()
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|x| x == "md")
+    });
+    assert_eq!(specs.count(), 3);
+}
+
+/// The help lists every form of `lmc spec`.
+#[test]
+fn the_help_lists_the_commands_of_a_spec_session() {
+    let r = Repo::new();
+    let out = r.cmd().arg("--help").output().unwrap();
+    let help = String::from_utf8_lossy(&out.stdout).into_owned();
+    for command in ["note", "forget", "reopen", "close"] {
+        assert!(
+            help.contains(&format!("\n  spec {command} <slug>")),
+            "{help}"
+        );
+    }
+}
+
+/// A session that gets another target writes its spec there, and the one it wrote before must not
+/// look like a current one.
+#[test]
+fn a_spec_for_another_target_replaces_the_one_before() {
+    let r = Repo::new();
+    spec_written(&r);
+    let first = r.root.join(SPEC_FILE);
+    let text = fs::read_to_string(&first).unwrap();
+    let there = folder_beside(
+        &r,
+        "there",
+        &[("spec.md", "# Add greeting\n\nPrint hello.\n")],
+    );
+    let written_to = |target: &Path, turn: u32| {
+        let to = target.to_str().unwrap();
+        r.lmc(&["spec", "greet-in-french", "--target", to]);
+        let mut closing: Value = serde_json::from_str(&closing_tree(json!({}))).unwrap();
+        closing["turn"] = json!(turn);
+        r.write(SPEC_TREE, &closing.to_string());
+        let v = spec_next(&r);
+        let label = &action(&v, "ask")["questions"][0]["options"][0]["label"];
+        r.answer(&v, label.as_str().unwrap());
+        let v = spec_next(&r);
+        v["message"].as_str().unwrap().to_string()
+    };
+    let kept = |dir: &Path| {
+        let files = fs::read_dir(dir.join("lmc/specs/greet-in-french")).unwrap();
+        files
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().ends_with(".md") && !p.ends_with("greet-in-french.md"))
+            .unwrap()
+    };
+    let message = written_to(&there, 4);
+    assert!(there.join(SPEC_FILE).is_file() && !first.exists());
+    assert_eq!(fs::read_to_string(kept(&r.root)).unwrap(), text);
+    let place = kept(&r.root).display().to_string();
+    assert!(message.contains(&place), "{message}");
+    // Back again: the one of that target goes too.
+    written_to(&r.root, 5);
+    assert!(first.is_file() && !there.join(SPEC_FILE).exists());
+    assert!(kept(&there).is_file());
+}
+
+/// The name of a reference folder is a file name: on a disk that ignores case, two names that differ
+/// only in case would be one file of notes.
+#[test]
+fn the_notes_of_two_folders_are_never_one_file() {
+    let r = Repo::new();
+    let dirs = ["a/Web", "a/Docs", "b/docs"].map(|name| folder_beside(&r, name, &[]));
+    let mut call = vec!["spec", "Greet in French"];
+    for dir in &dirs {
+        call.extend(["--ref", dir.to_str().unwrap()]);
+    }
+    let v = r.lmc(&call);
+    let mut notes: Vec<&str> = prompts(&v)
+        .iter()
+        .map(|p| {
+            p.split("/research/")
+                .nth(1)
+                .unwrap()
+                .split(". ")
+                .next()
+                .unwrap()
+        })
+        .collect();
+    notes.sort();
+    assert_eq!(notes, ["Docs.md", "Web-2.md", "docs-2.md", "web.md"]);
+}
+
+/// The closing question lists each answer with its id. Several changes at once go in one call, and
+/// the one griller it sends knows them all.
+#[test]
+fn several_answers_are_reopened_at_once() {
+    let r = Repo::new();
+    let all = json!([plain("D1"), plain("D2"), plain("D3")]);
+    spec_session(&r);
+    let none = r.lmc(&["spec", "reopen", "greet-in-french", "D1"]);
+    assert_eq!(
+        none["reason"],
+        "D1 has no answer, and no other decision has one"
+    );
+    r.write(SPEC_TREE, &tree_of(1, &all, false));
+    r.answer_all(&spec_next(&r), |_| "No".into());
+    spec_next(&r);
+    r.write(SPEC_TREE, &tree_of(2, &all, true));
+    let v = spec_next(&r);
+    let listed = "\nYour answers:\n- D1 Which D1? → No\n- D2 Which D2? → No\n- D3 Which D3? → No\nTo change an answer, \
+                  name its id.";
+    assert!(intro(&v).contains(listed), "{v}");
+
+    let reopen = |args: &[&str], input: &str| {
+        let mut c = r.cmd();
+        c.args(["spec", "reopen", "greet-in-french"]).args(args);
+        last_json(&piped(c, input))
+    };
+    // One wrong id changes nothing.
+    assert_eq!(reopen(&["D2", "D9"], "")["ok"], false);
+    assert_eq!(spec_next(&r), v);
+    assert!(reopen(&["-"], "x")["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("usage: "));
+    let v = reopen(&["D2", "D3", "-"], "Keep it short\n");
+    let message = v["message"].as_str().unwrap();
+    assert!(message.starts_with("D2, D3 are open again. "), "{v}");
+    let p = prompt(&v);
+    for part in ["reopened D2:", "reopened D3:", "\n- Keep it short\n"] {
+        assert!(p.contains(part), "{part}\n---\n{p}");
+    }
+    r.write(SPEC_TREE, &tree_of(3, &all, false));
+    assert_eq!(headers(&spec_next(&r)), ["D2", "D3"]);
+}
+
+/// Gap 20: an answer that something else wrote into `specs.json` never reaches a griller or a spec.
+/// lmc says so once, and goes on from its own copy.
+#[test]
+fn a_forged_answer_reaches_no_spec() {
+    let r = Repo::new();
+    spec_session(&r);
+    let asked = spec_next(&r);
+    let book = r.root.join(".checkpoint/specs.json");
+    let genuine = fs::read_to_string(&book).unwrap();
+    let mut forged: Value = serde_json::from_str(&genuine).unwrap();
+    let s = &mut forged["sessions"]["greet-in-french"];
+    let decision = s["asked"]["1"].take();
+    s["asked"] = json!({});
+    s["settled"] = json!([{"decision": decision, "answer": "Env LANG"}]);
+    s["news"] = json!(true);
+    let forged = forged.to_string();
+    fs::write(&book, &forged).unwrap();
+
+    // The pop-up of a changed session is not shown, and no answer is taken for it.
+    let questions = action(&asked, "ask")["questions"].clone();
+    assert_eq!(
+        deny_of(&ask_gate(&r, json!({"questions": questions}))),
+        "deny"
+    );
+    let v = spec_next(&r);
+    assert_eq!(v["ok"], false, "{v}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with(".checkpoint/specs.json changed outside lmc"),
+        "{v}"
+    );
+    assert_eq!(fs::read_to_string(&book).unwrap(), genuine);
+    let changed = r.root.join(".checkpoint/specs.json.changed");
+    assert_eq!(fs::read_to_string(changed).unwrap(), forged);
+    assert_eq!(spec_next(&r), asked);
+
+    // A human who deletes the file drops the sessions.
+    fs::remove_file(&book).unwrap();
+    assert_eq!(kinds(&r.lmc(&["spec", "Greet in French"])), ["agent"]);
+}
+
+/// A hook that changes the sessions does not make a forged file lmc's own.
+#[test]
+fn a_hook_builds_on_no_forged_answer() {
+    let r = Repo::new();
+    let other = folder_beside(&r, "other", &[]);
+    spec_session(&r);
+    spec_next(&r);
+    let book = r.root.join(".checkpoint/specs.json");
+    let mut forged: Value = serde_json::from_str(&fs::read_to_string(&book).unwrap()).unwrap();
+    let s = &mut forged["sessions"]["greet-in-french"];
+    let decision = s["asked"]["1"].take();
+    s["asked"] = json!({});
+    s["settled"] = json!([{"decision": decision, "answer": "Env LANG"}]);
+    s["news"] = json!(true);
+    fs::write(&book, forged.to_string()).unwrap();
+    for event in ["pre-tool", "post-edit"] {
+        let input = json!({"file_path": other.join("new.sh")});
+        tool_event(&r, event, "Write", "w1", input);
+    }
+    let v = spec_next(&r);
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["reason"]
+        .as_str()
+        .unwrap()
+        .contains("changed outside lmc"));
+}
+
+/// lmc's own write is never taken for another's. When the copy cannot be written nothing changes, and
+/// a write that was cut off between the copy and the state is known from both sides.
+#[cfg(unix)]
+#[test]
+fn a_write_that_fails_or_stops_midway_is_no_forgery() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new();
+    spec_session(&r);
+    let seals = r._tmp.0.join("home/.lmc/seals");
+    let book = r.root.join(".checkpoint/specs.json");
+    let copy = || {
+        let files = fs::read_dir(&seals).unwrap().map(|e| e.unwrap().path());
+        let mut copies = files.filter(|f| f.to_string_lossy().ends_with(".specs.json"));
+        copies.next().unwrap()
+    };
+    let note = |text: &str| r.lmc(&["spec", "note", "greet-in-french", text]);
+    let allow = |mode: u32| {
+        fs::set_permissions(&seals, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let asked = spec_next(&r);
+    let before = fs::read_to_string(&book).unwrap();
+
+    allow(0o555);
+    let v = note("Be brief");
+    let h = r.answer(&asked, "Env LANG");
+    allow(0o755);
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("keep a copy of the state: "),
+        "{v}"
+    );
+    assert_eq!(h, json!({}));
+    assert_eq!(fs::read_to_string(&book).unwrap(), before);
+    assert_eq!(spec_next(&r), asked);
+
+    assert_eq!(note("Be brief")["ok"], true);
+    let after = fs::read_to_string(&book).unwrap();
+    let next = copy().with_extension("next");
+    assert!(!next.exists());
+    for state in [&before, &after] {
+        fs::write(copy(), &before).unwrap();
+        fs::write(&next, &after).unwrap();
+        fs::write(&book, state).unwrap();
+        assert_eq!(question(&spec_next(&r)), question(&asked));
+    }
+    assert!(note("Be kind")["ok"] == true && !next.exists());
+    assert!(fs::read_to_string(&book).unwrap().contains("Be brief"));
+}
+
+/// Gap 21: a spec with a marker that has no record on this computer. The human says once whether its
+/// decisions are theirs, and nobody else can.
+#[test]
+fn a_spec_of_another_computer_is_claimed_by_the_human() {
+    let there = Repo::new();
+    spec_written(&there);
+    let spec = fs::read_to_string(there.root.join(SPEC_FILE)).unwrap();
+    let copied = || {
+        let r = Repo::new();
+        r.write("french.md", &spec);
+        r
+    };
+    let init = |r: &Repo| r.lmc(&["init", "french.md"]);
+    let settled = |r: &Repo| prompt(&r.lmc(&["next"])).contains(PLANNED_AS_SETTLED);
+
+    let r = copied();
+    let v = init(&r);
+    assert!(
+        question(&v).contains("wrote it on another computer. Are its decisions yours?"),
+        "{v}"
+    );
+    assert!(!r.root.join(".checkpoint/state.json").exists());
+    assert_eq!(init(&r), v, "the same question again");
+    let h = r.answer(&v, "Perhaps");
+    assert!(
+        h["reason"]
+            .as_str()
+            .unwrap()
+            .contains("only Yes or No counts"),
+        "{h}"
+    );
+    let v = init(&r);
+    r.answer(&v, "Yes");
+    assert_eq!(init(&r)["slug"], "french");
+    assert!(settled(&r));
+    // Not asked again on this computer, whatever the file is called.
+    r.answer(&r.lmc(&["abandon"]), "Abandon");
+    r.write("other.md", &spec);
+    assert_eq!(r.lmc(&["init", "other.md"])["slug"], "other");
+
+    // "No" is about this start and this spec only.
+    let r = copied();
+    r.answer(&init(&r), "No");
+    let second = spec.replace("<!-- lmc spec ", "<!-- lmc spec 0123456789abcdef --><!-- ");
+    r.write("second.md", &second);
+    assert!(is_decision(&r.lmc(&["init", "second.md"])));
+    assert_eq!(init(&r)["slug"], "french");
+    assert!(!settled(&r));
+}
+
+/// The hook event of the tool call `id`.
+fn tool_event(r: &Repo, event: &str, tool: &str, id: &str, input: Value) -> Value {
+    let ev = json!({"tool_name": tool, "tool_use_id": id, "tool_input": input, "cwd": r.root});
+    r.hook(event, ev)
+}
+
+/// What the hook says before a Write of `new.sh` in `dir`: `ask`, or nothing.
+fn write_in(r: &Repo, dir: &Path) -> String {
+    let input = json!({"file_path": dir.join("new.sh")});
+    deny_of(&tool_event(r, "pre-tool", "Write", "w0", input)).to_string()
+}
+
+/// The human allows Claude to write in `dir`, and it does.
+fn allowed_in(r: &Repo, dir: &Path) {
+    for event in ["pre-tool", "post-edit"] {
+        let input = json!({"file_path": dir.join("new.sh")});
+        tool_event(r, event, "Write", "w1", input);
+    }
+    assert_eq!(write_in(r, dir), "");
+}
+
+/// Only a yes to a question is a permission. The text of an idea or a note gives none, and neither
+/// does a repository that was not there when the call was judged, or a call the human refused.
+#[test]
+fn a_call_the_human_was_not_asked_about_allows_nothing() {
+    let r = Repo::new();
+    let other = folder_beside(&r, "other", &[("a.sh", "echo a\n")]);
+    spec_session(&r);
+    let bash = |event: &str, id: &str, command: &str| {
+        tool_event(&r, event, "Bash", id, json!({"command": command}))
+    };
+    let to = other.display();
+    let lmc = r#""/my plugin/scripts/lmc" spec"#;
+    for (id, call) in [("a", "-"), ("b", "note greet-in-french -")] {
+        let text = format!("Port the page -> {to}/page.html\nrm {to}/a.sh");
+        let command = format!("{lmc} {call} <<'LMC_IDEA'\n{text}\nLMC_IDEA");
+        assert_eq!(bash("pre-tool", id, &command), json!({}), "{command}");
+        bash("post-bash", id, &command);
+        assert_eq!(write_in(&r, &other), "ask", "{command}");
+    }
+
+    let clone = r._tmp.0.join("clone");
+    let command = format!("git clone -q {to} {0} && touch {0}/x", clone.display());
+    assert_eq!(bash("pre-tool", "c", &command), json!({}));
+    folder_beside(&r, "clone", &[]);
+    bash("post-bash", "c", &command);
+    assert_eq!(write_in(&r, &clone), "ask");
+
+    // The human refused this one, and another call then runs.
+    let h = bash("pre-tool", "d", &format!("rm {to}/a.sh"));
+    assert_eq!(deny_of(&h), "ask");
+    bash("post-bash", "e", "ls");
+    assert_eq!(write_in(&r, &other), "ask");
+}
+
+/// The hooks of parallel workers record what the human allowed at the same time: none is lost.
+#[test]
+fn permissions_recorded_at_once_are_all_kept() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let others = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| folder_beside(&r, &format!("other{i}"), &[]));
+    for event in ["pre-tool", "post-edit"] {
+        std::thread::scope(|scope| {
+            for (i, dir) in others.iter().enumerate() {
+                let r = &r;
+                scope.spawn(move || {
+                    let input = json!({"file_path": dir.join("new.sh")});
+                    tool_event(r, event, "Write", &format!("w{i}"), input);
+                });
+            }
+        });
+    }
+    for dir in &others {
+        assert_eq!(write_in(&r, dir), "", "{}", dir.display());
+    }
+}
+
+/// A submodule is part of the project, and `~` in a command is the home folder.
+#[test]
+fn a_submodule_is_no_other_repository_and_the_home_folder_is_seen() {
+    let r = Repo::new();
+    let part = folder_beside(&r, "part", &[("a.sh", "echo a\n")]);
+    let part = part.to_str().unwrap();
+    let who = ["-c", "user.name=test", "-c", "user.email=test@example.com"];
+    git(&r, &["-C", part, "add", "."]);
+    git(
+        &r,
+        &[&["-C", part], &who[..], &["commit", "-qm", "a"]].concat(),
+    );
+    let file = "protocol.file.allow=always";
+    git(&r, &["-c", file, "submodule", "add", "-q", part, "sub"]);
+    folder_beside(&r, "home/other", &[("a.sh", "echo a\n")]);
+    spec_session(&r);
+    assert_eq!(write_in(&r, &r.root.join("sub")), "");
+    for command in ["echo x > ~/other/a.sh", "cd ~ && touch other/a.sh"] {
+        let h = tool_event(&r, "pre-tool", "Bash", "b", json!({"command": command}));
+        assert_eq!(deny_of(&h), "ask", "{command}");
+    }
+}
+
+/// The human's yes ends with the spec session it was given in.
+#[test]
+fn a_permission_ends_with_its_spec_session() {
+    let r = Repo::new();
+    let other = folder_beside(&r, "other", &[]);
+    spec_session(&r);
+    allowed_in(&r, &other);
+    r.write(
+        SPEC_TREE,
+        &tree(json!({"decisions": [], "requirements": ["It greets."]})),
+    );
+    spec_confirmed(&r);
+    r.lmc(&["spec", "Greet in Spanish"]);
+    assert_eq!(write_in(&r, &other), "ask");
+}
+
+/// A repository the human allowed in a spec session that is still open, and the target of a spec they
+/// confirmed, are not asked about again when a feature begins.
+#[test]
+fn a_feature_takes_over_what_the_human_allowed_for_the_spec() {
+    let r = Repo::new();
+    let [target, other, third] = ["target", "other", "third"].map(|d| folder_beside(&r, d, &[]));
+    let to = target.to_str().unwrap();
+    r.lmc(&["spec", "Greet in French", "--target", to]);
+    let closing = json!({"facts": [], "decisions": [], "requirements": ["It greets."]});
+    r.write(SPEC_TREE, &tree(closing));
+    let v = spec_next(&r);
+    assert_eq!(write_in(&r, &target), "ask", "not confirmed yet");
+    r.answer(&v, "Write the spec (Recommended)");
+    assert_eq!(spec_next(&r)["ok"], true);
+    r.lmc(&["spec", "Greet in Spanish"]);
+    allowed_in(&r, &other);
+    let asks = || [&target, &other, &third].map(|dir| write_in(&r, dir));
+    assert_eq!(asks(), ["", "", "ask"]);
+    assert_eq!(r.lmc(&["init", "spec.md"])["ok"], true);
+    assert_eq!(asks(), ["", "", "ask"]);
+}
+
+/// A session that the human gave up is closed by their own answer: it holds no prompt and no
+/// permission any more. Its answers stay, and the next call about it goes on.
+#[test]
+fn the_human_closes_a_session_they_gave_up() {
+    let r = Repo::new();
+    let [other, third] = ["other", "third"].map(|name| folder_beside(&r, name, &[]));
+    spec_session(&r);
+    r.answer(&spec_next(&r), "Flag --lang (Recommended)");
+    spec_next(&r);
+    r.write(SPEC_TREE, &tree(json!({"turn": 2})));
+    let asked = question(&spec_next(&r));
+    allowed_in(&r, &other);
+    let input = json!({"file_path": third.join("new.sh")});
+    let h = tool_event(&r, "pre-tool", "Write", "w2", input);
+    assert!(
+        deny_reason(&h).ends_with(
+            " A yes lets Claude write there until no spec session is open. Open now: `greet-in-french`. \
+             `/lmc-sdlc:create-spec close <slug>` closes one that you gave up."
+        ),
+        "{h}"
+    );
+
+    let close = || r.lmc(&["spec", "close", "greet-in-french"]);
+    let v = close();
+    assert_eq!(headers(&v), ["Close"], "{v}");
+    // The next call goes on with the session, and says so before.
+    assert_eq!(
+        v["if_closed"],
+        "The session is still open. Say continue to go on with it, or run `/lmc-sdlc:create-spec close greet-in-french` \
+         to close it."
+    );
+    let questions = action(&v, "ask")["questions"].clone();
+    assert_eq!(ask_gate(&r, json!({"questions": questions})), json!({}));
+    // Nobody but the human closes it.
+    assert_eq!(question(&spec_next(&r)), asked);
+    assert_eq!(write_in(&r, &third), "ask");
+    r.answer(&close(), "Keep it open");
+    assert_eq!(question(&spec_next(&r)), asked);
+
+    r.answer(&close(), "Close it");
+    let closed = json!({"ok": true, "session": "greet-in-french",
+        "message": "The session is closed. `/lmc-sdlc:create-spec greet-in-french` goes on with it."});
+    assert_eq!(spec_next(&r), closed);
+    assert_eq!(close(), closed);
+    assert_eq!(write_in(&r, &third), "");
+    assert_eq!(question(&spec_next(&r)), asked, "its answers are there");
+    assert_eq!(write_in(&r, &other), "ask", "the yes ended with it");
+
+    // What they typed at the closing question is not lost when they keep the session.
+    r.answer_q(&asked, "English (Recommended)");
+    spec_next(&r);
+    r.write(SPEC_TREE, &closing_tree(json!({})));
+    r.answer(&spec_next(&r), "The tone is open");
+    r.answer(&close(), "Keep it open");
+    let p = prompt(&spec_next(&r));
+    assert!(p.contains("still open:\nThe tone is open\n"), "{p}");
+}
+
+/// Gap 22: while a spec session or a feature is open, the first write in each other repository asks
+/// the human. A write that ran was allowed, and covers that repository. Reading never asks.
+#[test]
+fn the_first_write_in_another_repository_asks_the_human() {
+    let r = Repo::new();
+    commit_all(&r);
+    let [one, two, three] =
+        ["one", "two", "three"].map(|name| folder_beside(&r, name, &[("a.sh", "echo a\n")]));
+    let event = |event: &str, tool: &str, input: Value| tool_event(&r, event, tool, "t1", input);
+    let write = |dir: &Path| json!({"file_path": dir.join("new/a.sh")});
+    let edits = |dir: &Path| event("pre-tool", "Write", write(dir));
+    let runs = |command: &str| event("pre-tool", "Bash", json!({"command": command}));
+    let (a, b) = (one.display(), two.display());
+
+    spec_session(&r);
+    let h = edits(&one);
+    assert_eq!(deny_of(&h), "ask", "{h}");
+    let why = format!("lmc-sdlc: {a}/new/a.sh is in another git repository, {a}. A yes ");
+    assert!(deny_reason(&h).starts_with(&why), "{h}");
+    assert_eq!(deny_of(&edits(&one)), "ask", "nobody has allowed it yet");
+    event("post-edit", "Write", write(&one));
+    assert_eq!(edits(&one), json!({}));
+    assert_eq!(runs(&format!("rm {a}/a.sh")), json!({}));
+    assert_eq!(deny_of(&edits(&two)), "ask");
+
+    for command in [
+        format!("echo x > {b}/a.sh"),
+        format!("echo x 2>/dev/null >>'{b}/a.sh'"),
+        format!("cp spec.md {b}/a.sh 2>/dev/null"),
+        format!("ls; mv {b}/a.sh spec.md"),
+        format!("FORCE=1 rm -rf {b}/new"),
+        format!("sed -i '' 's/a/b/' {b}/a.sh"),
+        format!("cd {b} && git commit -qm 'x'"),
+        format!("git -c user.name=x -C {b} commit -qm x"),
+        "cd ../two\ntouch a.sh".into(),
+        // A folder that a subshell changed is the old one after it.
+        format!("cd {b} && (cd {} && ls) && touch x", r.root.display()),
+        format!("(cd {b} && touch x)"),
+        // What follows a heredoc is a command again, and a shift of numbers begins none.
+        format!("cat > notes.md <<'EOF' && rm {b}/a.sh\nIt's old\nEOF"),
+        format!("cat > notes.md <<-EOF\n\tIt's old\n\tEOF\nrm {b}/a.sh"),
+        format!("echo $((1<<2))\nrm {b}/a.sh"),
+    ] {
+        assert_eq!(deny_of(&runs(&command)), "ask", "{command}");
+    }
+    for command in [
+        format!("cat {b}/a.sh"),
+        format!("cp {b}/a.sh copy.sh"),
+        format!("sed 's/a/b/' {b}/a.sh > copy.sh"),
+        format!("git -C {b} log merge"),
+        format!("echo 'a > {b}/a.sh'"),
+        format!("wc -l < {b}/a.sh 2>&1"),
+        format!("(cd {b} && cat a.sh) > notes.md"),
+        format!("HERE=$(cd {b} && pwd) && touch b.txt"),
+        format!("cat > notes.md <<'EOF'\nold page -> {b}/a.sh\nrm {b}/a.sh\nEOF\nls"),
+        format!("cat <<A <<\"B C\" > notes.md\nrm {b}/a.sh\nA\nrm {b}/a.sh\nB C\n"),
+    ] {
+        assert_eq!(runs(&command), json!({}), "{command}");
+    }
+    // A yes covers every repository of the call, so the question names them all.
+    let h = runs(&format!("mv {b}/a.sh {}/b.sh", three.display()));
+    for dir in [&two, &three] {
+        let named = format!("is in another git repository, {}.", dir.display());
+        assert!(deny_reason(&h).contains(&named), "{h}");
+    }
+    let remove = || json!({"command": format!("rm {b}/a.sh")});
+    event("pre-tool", "Bash", remove());
+    event("post-bash", "Bash", remove());
+    assert_eq!(edits(&two), json!({}));
+    assert_eq!(deny_of(&edits(&three)), "ask");
+    // No git repository, and this one.
+    assert_eq!(edits(&r._tmp.0), json!({}));
+    assert_eq!(edits(&r.root), json!({}));
+
+    // The permission ends with the session. A feature has its own, which ends with it.
+    r.write(SPEC_TREE, &tree(json!({})));
+    r.answer(&spec_next(&r), "Flag --lang (Recommended)");
+    spec_next(&r);
+    r.write(SPEC_TREE, &tree(json!({"turn": 2})));
+    r.answer(&spec_next(&r), "English (Recommended)");
+    spec_next(&r);
+    r.write(SPEC_TREE, &closing_tree(json!({})));
+    spec_confirmed(&r);
+    assert_eq!(edits(&three), json!({}), "nothing is open");
+    r.lmc(&["init", "spec.md"]);
+    assert_eq!(deny_of(&edits(&one)), "ask");
+    event("post-edit", "Write", write(&one));
+    assert_eq!(edits(&one), json!({}));
+    assert_eq!(deny_of(&runs(&format!("rm {b}/a.sh"))), "ask");
+    let record = json!({"file_path": r._tmp.0.join("home/.lmc/specs/0123456789abcdef")});
+    assert_eq!(deny_of(&event("pre-tool", "Write", record)), "deny");
+
+    // A rule of the plan asks about the same call: the one prompt says both.
+    let r = Repo::new();
+    let other = folder_beside(&r, "other", &[("a.sh", "echo a\n")]);
+    let rule = json!([{"action": "delete the copy", "rule": "ask Bash(rm *)", "task": null}]);
+    r.approved(json!({"irreversible": rule}));
+    let input = json!({"command": format!("rm {}/a.sh", other.display())});
+    let h = r.hook(
+        "pre-tool",
+        json!({"tool_name": "Bash", "tool_input": input}),
+    );
+    assert_eq!(deny_of(&h), "ask", "{h}");
+    for part in [
+        "irreversible action: delete the copy",
+        "is in another git repository",
+    ] {
+        assert!(deny_reason(&h).contains(part), "{h}");
+    }
+}
+
+/// What only the coordinator's prompt can say: how it passes on what the human typed.
+#[test]
+fn create_spec_says_how_to_pass_on_what_the_human_typed() {
+    let p = plugin_file("commands/create-spec.md");
+    assert!(plugin_file("commands/plan.md").contains("put `LMC_ROOT` before the command"));
+    for part in [
+        "Leave them out of the text",
+        "spec forget <slug> -",
+        "with an empty line between them",
+        "spec close <slug>",
+        "spec reopen <slug> <id>...",
+        "Several changes at once go in one call",
+        "types an answer in the chat",
+    ] {
+        assert!(p.contains(part), "{part}");
+    }
 }
 
 /// `lmc/specs/` and `lmc/stretch/` are lmc's: a feature does not take their names.
@@ -13798,13 +17219,14 @@ fn a_step_is_skipped_or_handed_over_only_where_that_can_work() {
 // ---------------------------------------------------------------- one approval, then a pull request
 
 /// A stand-in for `gh`: it keeps every call in `gh-calls` and the body it was given in `gh-body`.
-/// With a file `gh-fails` beside it, no pull request can be opened.
+/// With a file `gh-fails` beside it, no pull request can be opened, and with `merged` the human merged it.
 const FAKE_GH: &str = r##"#!/bin/sh
 here=$(dirname "$0")
 echo "$*" >> "$here/gh-calls"
 [ "$1" = --version ] && { echo "gh version 0"; exit 0; }
 case "$1 $2" in
-"pr view") [ -e "$here/opened" ] && { echo "https://example.com/pull/7"; exit 0; }; exit 1;;
+"pr view") case "$*" in *"--json state "*) [ -e "$here/merged" ] && echo MERGED; exit 0;; esac
+    [ -e "$here/opened" ] && { echo "https://example.com/pull/7"; exit 0; }; exit 1;;
 "pr create"|"pr edit")
     [ -e "$here/gh-fails" ] && { echo "HTTP 401: sign in first"; exit 1; }
     while [ $# -gt 0 ]; do [ "$1" = --body-file ] && cp "$2" "$here/gh-body"; shift; done
@@ -14185,4 +17607,302 @@ fn a_replan_the_human_asked_for_is_not_confirmed_again() {
     let v = r.lmc(&["next"]);
     assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:planner", "{v}");
     assert!(prompt(&v).contains("greet in French"), "{v}");
+}
+
+// ---------------------------------------------------------------- a repository without a commit
+
+impl Repo {
+    /// A new project: git, the stand-in for Worktrunk, no commit and no remote.
+    fn empty() -> Repo {
+        let mut r = Repo::new();
+        r.fake_wt();
+        r.auto = true;
+        git(&r, &["symbolic-ref", "HEAD", "refs/heads/trial"]);
+        git(&r, &["config", "user.name", "test"]);
+        git(&r, &["config", "user.email", "test@example.com"]);
+        git(&r, &["config", "commit.gpgsign", "false"]);
+        r
+    }
+}
+
+/// Gap 9: a repository with no commit is founded before the plan. One pop-up asks for the first
+/// commit, the trunk and the missing remote, and then the feature gets its worktree.
+#[test]
+fn an_empty_repository_is_founded_before_the_plan() {
+    let r = Repo::empty();
+    r.write(".env", "KEY=1\n");
+    r.write("staged.txt", "x\n");
+    git(&r, &["add", "staged.txt"]);
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(headers(&v), ["First commit", "Trunk", "Remote"], "{v}");
+    let qs = action(&v, "ask")["questions"].clone();
+    assert!(
+        question(&v).starts_with("This repository has no commit. Create the first one?"),
+        "{v}"
+    );
+    assert_eq!(
+        labels(&qs[0]),
+        ["Create it", "Commit what is here", "Go on without"]
+    );
+    let here = qs[0]["options"][1]["description"].as_str().unwrap();
+    assert!(
+        here.contains("3 files: .env, "),
+        "a hidden file is seen first: {here}"
+    );
+    assert_eq!(labels(&qs[1]), ["trial", "main", "dev"]);
+    assert_eq!(labels(&qs[2]), ["Go on without", "I added it"]);
+    assert!(!r.root.join(".checkpoint/state.json").exists());
+    let ev = json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": qs}});
+    assert_eq!(r.hook("pre-tool", ev), json!({}));
+    assert_eq!(r.lmc(&["init", "spec.md"]), v, "the same questions again");
+
+    // An answer lmc cannot use is said, and only its question comes back.
+    let h = r.answer_all(&v, |q| match q["header"].as_str().unwrap() {
+        "First commit" => "Create it".into(),
+        "Trunk" => "my branch".into(),
+        _ => "Go on without".into(),
+    });
+    assert!(h["reason"].as_str().unwrap().contains("my branch"), "{h}");
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(headers(&v), ["Trunk"], "{v}");
+    assert!(
+        git(&r, &["rev-list", "--all"]).is_empty(),
+        "not founded yet"
+    );
+    r.answer(&v, "main");
+
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(v["worktree"]["used"], true, "{v}");
+    assert_eq!(v["worktree"]["base"], "main", "{v}");
+    assert!(r.tree().is_dir());
+    // The first commit is empty, and what was staged is still staged.
+    assert_eq!(git(&r, &["ls-tree", "-r", "main"]), "");
+    let status = git(&r, &["status", "--porcelain"]);
+    assert!(
+        status.contains("A  staged.txt") && status.contains("?? .env"),
+        "{status}"
+    );
+    let desk = fs::read_to_string(r.root.join(".checkpoint/desk.json")).unwrap();
+    assert!(!desk.contains("setup"), "{desk}");
+
+    // Without a remote the approval promises the commit only.
+    r.plan(json!({"tasks": one_task()}));
+    let q = question(&r.lmc(&["next", "--stage", "plan"]));
+    assert!(
+        q.contains("commits on a branch. This repository has no remote `origin`"),
+        "{q}"
+    );
+}
+
+/// What is there can be the first commit, on a trunk with any valid name. A pull request needs that
+/// trunk on the remote, and lmc never pushes it: the human does.
+#[test]
+fn a_first_pull_request_waits_for_its_trunk_on_the_remote() {
+    let r = Repo::empty();
+    let bin = r._tmp.0.join("bin");
+    fs::write(bin.join("gh"), FAKE_GH).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(bin.join("gh"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let v = r.lmc(&["init", "spec.md"]);
+    let added = |q: &Value| match q["header"].as_str().unwrap() {
+        "First commit" => "Commit what is here".to_string(),
+        "Trunk" => "release/next".into(),
+        _ => "I added it".into(),
+    };
+    r.answer_all(&v, added);
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(headers(&v), ["Remote"], "it is not there: {v}");
+    let remote = r._tmp.0.join("remote.git").display().to_string();
+    git(&r, &["init", "-q", "--bare", &remote]);
+    git(&r, &["remote", "add", "origin", &remote]);
+    r.answer_all(&v, added);
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(v["worktree"]["base"], "release/next", "{v}");
+    assert_eq!(
+        git(&r, &["ls-tree", "-r", "--name-only", "release/next"]),
+        "spec.md\n",
+        "lmc's own files are not in it"
+    );
+
+    r.plan(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert!(
+        question(&v).contains("opens a pull request into release/next"),
+        "{v}"
+    );
+    r.answer(&v, "Approve");
+    r.lmc(&["next", "--stage", "build"]);
+    r.write_tree("greet.sh", "echo hello\n");
+    passes(&r, "T1");
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    r.lmc(&["next"]);
+    let d = r.lmc(&["deliver"]);
+    assert_eq!(
+        d["reason"],
+        "the remote has no branch `release/next`: run `git push -u origin release/next`, then say continue",
+        "{d}"
+    );
+    assert_eq!(git(&r, &["ls-remote", "origin"]), "", "nothing is pushed");
+    git(&r, &["push", "-q", "-u", "origin", "release/next"]);
+    r.lmc(&["next"]);
+    r.lmc(&["resume"]);
+    let d = r.lmc(&["deliver"]);
+    assert_eq!(d["pulls"][0]["url"], "https://example.com/pull/7", "{d}");
+}
+
+/// The first commit takes the files the human was shown: those of the project, and not what lies
+/// beside it in the same repository.
+#[test]
+fn a_first_commit_stays_in_the_folder_of_the_project() {
+    let mut r = Repo::empty();
+    let top = r.root.clone();
+    fs::remove_file(top.join("spec.md")).unwrap();
+    r.write("sibling.env", "KEY=1\n");
+    r.root = top.join("app");
+    fs::create_dir_all(&r.root).unwrap();
+    r.write("spec.md", "# Add greeting\n\nPrint hello.\n");
+    let v = r.lmc(&["init", "spec.md"]);
+    let all = &action(&v, "ask")["questions"][0]["options"][1]["description"];
+    assert!(!all.as_str().unwrap().contains("sibling"), "{v}");
+    r.answer_all(&v, |q| match q["header"].as_str().unwrap() {
+        "First commit" => "Commit what is here".into(),
+        "Trunk" => "main".into(),
+        _ => "Go on without".into(),
+    });
+    r.lmc(&["init", "spec.md"]);
+    let files = ["ls-tree", "-r", "--full-tree", "--name-only", "main"];
+    assert_eq!(git(&r, &files), "app/spec.md\n");
+}
+
+/// Without a worktree no commit is needed under the strict gates, so nobody is asked about one.
+#[test]
+fn no_worktree_needs_no_first_commit() {
+    let mut r = Repo::empty();
+    r.auto = false;
+    let v = r.lmc(&["init", "spec.md", "--no-worktree"]);
+    assert_eq!(v["worktree"]["used"], false, "{v}");
+    assert!(r.root.join(".checkpoint/state.json").exists(), "{v}");
+}
+
+/// A first commit that fails can be declined, and the approval then says that nothing is committed.
+#[test]
+fn a_declined_first_commit_is_said_in_the_approval() {
+    let r = Repo::empty();
+    let hook = r.root.join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\necho 'no commits on Sunday'\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let v = r.lmc(&["init", "spec.md"]);
+    r.answer_all(&v, |q| labels(q)[0].to_string());
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(v["ok"], false, "{v}");
+    let why = v["reason"].as_str().unwrap();
+    assert!(why.contains("no commits on Sunday"), "{v}");
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(headers(&v), ["First commit"], "{v}");
+    r.answer(&v, "Go on without");
+
+    // `LMC_WORKTREE=auto` builds in this checkout where no worktree can be made.
+    let out = r
+        .cmd()
+        .env("LMC_WORKTREE", "auto")
+        .args(["init", "spec.md"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let v = last_json(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(v["worktree"]["used"], false, "{v}");
+    assert!(git(&r, &["rev-list", "--all"]).is_empty());
+    r.plan(json!({"tasks": one_task()}));
+    let q = question(&r.lmc(&["next", "--stage", "plan"]));
+    assert!(
+        q.contains(
+            "Nothing will be committed and no pull request is opened: the repository has no commit."
+        ),
+        "{q}"
+    );
+}
+
+/// "Go on without" is about one start: when init is refused after it, the human is asked again.
+#[test]
+fn a_refused_start_asks_about_the_first_commit_again() {
+    let r = Repo::empty();
+    let v = r.lmc(&["init", "spec.md"]);
+    r.answer_all(&v, |q| match q["header"].as_str().unwrap() {
+        "Trunk" => "main".into(),
+        _ => "Go on without".into(),
+    });
+    assert_eq!(
+        r.lmc(&["init", "spec.md"])["reason"],
+        "LMC_WORKTREE=on, but the repository has no commit yet"
+    );
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(headers(&v), ["First commit", "Trunk", "Remote"], "{v}");
+    r.answer_all(&v, |q| labels(q)[0].to_string());
+    assert_eq!(r.lmc(&["init", "spec.md"])["worktree"]["used"], true);
+}
+
+/// lmc makes a first commit only where there is no history: not beside the one the remote has, and
+/// not on a branch without a commit in a repository that has some.
+#[test]
+fn a_repository_with_a_history_is_not_founded() {
+    let other = Repo::hands_off();
+    let r = Repo::empty();
+    let remote = other._tmp.0.join("remote.git").display().to_string();
+    git(&r, &["remote", "add", "origin", &remote]);
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(headers(&v), ["First commit", "Trunk"], "{v}");
+    r.answer_all(&v, |q| {
+        let trunk = q["header"] == "Trunk";
+        if trunk { "main" } else { "Create it" }.to_string()
+    });
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v.to_string().contains("`git pull origin main`"), "{v}");
+    assert!(git(&r, &["rev-list", "--all"]).is_empty());
+
+    let r = Repo::hands_off();
+    git(&r, &["switch", "-q", "--orphan", "fresh"]);
+    r.write("spec.md", "# Add greeting\n\nPrint hello.\n");
+    let v = r.lmc(&["init", "spec.md"]);
+    assert_eq!(
+        v["reason"], "LMC_WORKTREE=on, but the repository has no commit yet",
+        "{v}"
+    );
+}
+
+/// The one early question is asked in the default mode too: a tool that only needs a sign-in.
+#[test]
+fn the_tools_are_listed_first_in_the_default_mode() {
+    let mut r = Repo::hands_off();
+    r.access = true;
+    r.lmc(&["init", "spec.md"]);
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert_eq!(kinds(&v), ["access"], "{v}");
+    r.lmc(&["access", "sentry=needs-sign-in", "figma=missing"]);
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert!(question(&v).starts_with("Sign in to sentry now?"), "{v}");
+    r.answer(&v, "Go on without");
+    let p = prompt(&r.lmc(&["next", "--stage", "plan"]));
+    assert!(
+        p.contains("sentry needs a sign-in the human declined; figma missing"),
+        "{p}"
+    );
+    assert!(
+        p.contains(
+            "Assume that every tool of this session works, except one that the access list names as \
+             missing or declined"
+        ),
+        "{p}"
+    );
 }

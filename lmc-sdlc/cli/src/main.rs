@@ -11,6 +11,7 @@ mod ctx;
 mod decide;
 mod deliver;
 mod diagram;
+mod elsewhere;
 mod experiment;
 mod faults;
 mod flow;
@@ -40,7 +41,7 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
     (
         "init",
         flow::cmd_init,
-        "init <spec> [--slug s] [--branch b] [--no-worktree] [--kind feature|batch|experiment]\n                              start a feature in its git worktree; protects .checkpoint/",
+        "init <spec> [--slug s] [--branch b] [--no-worktree] [--merged] [--kind feature|batch|experiment]\n                              start a feature in its git worktree; protects .checkpoint/",
     ),
     (
         "next",
@@ -145,7 +146,7 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
     (
         "spec",
         spec::cmd_spec,
-        "spec <idea | idea-file | slug>   an idea into a spec: its open decisions, each with its impact on the code",
+        "spec <idea | idea-file | slug | -> [--target <repo>] [--ref <folder>]... [--slug <slug>] [--again]\n                              an idea into a spec: its open decisions, each with its impact on the code\n  spec note <slug> <text | ->   an instruction of the human during a spec session\n  spec forget <slug> <text | ->   take such an instruction back\n  spec close <slug>             ask the human to end a spec session without a spec\n  spec reopen <slug> <id>... [-]   ask answered decisions of a spec session again",
     ),
     (
         "knowledge",

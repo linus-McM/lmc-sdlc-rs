@@ -29,8 +29,9 @@ pub const PLANNER: &str = "\nThe human reads this plan and its diagram once and 
     before they approve. Add a question only when a wrong choice is costly to undo and neither the spec nor the code \
     settles it. Write an `ask` rule for an irreversible action whose rule nobody stated. Ask no stretch question, \
     and keep every process step the spec requires: list no `inherited` entry.\n\
-    Assume that every tool of this session works: its MCP servers, `gh` and the other command-line tools. A worker \
-    that meets a sign-in starts it then, so a step such a tool can do is a worker's task and never the human's.\n";
+    Assume that every tool of this session works, except one that the access list names as missing or declined: its \
+    MCP servers, `gh` and the other command-line tools. A worker that meets a sign-in starts it then, so a step such a \
+    tool can do is a worker's task and never the human's.\n";
 
 pub fn record(ctx: &Ctx, st: &State, kind: &str, what: &str, task: Option<&str>) {
     ctx.record(

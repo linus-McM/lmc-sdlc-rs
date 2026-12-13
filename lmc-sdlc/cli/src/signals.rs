@@ -172,6 +172,16 @@ fn window(feats: &[Feature], size: usize) -> Vec<usize> {
     finished[finished.len().saturating_sub(size)..].to_vec()
 }
 
+/// Where the work of a feature with the base `base` lands: the remote's copy of a local branch that is
+/// behind it, because pull requests are merged there.
+fn landed_base(ctx: &Ctx, base: &str) -> String {
+    let remote = format!("origin/{base}");
+    match ctx.git(&["merge-base", "--is-ancestor", base, &remote]) {
+        Some(_) => remote,
+        None => base.into(),
+    }
+}
+
 /// Looks on the base branch for the work of every finished feature of the window. A feature whose
 /// claimed files are back at their approved content, or whose commit git reverted, gets its
 /// `revert` row. Returns the features whose work never reached the base branch.
@@ -189,10 +199,11 @@ fn detect(ctx: &Ctx, feats: &mut [Feature], win: &[usize]) -> Vec<usize> {
             continue;
         };
         let paths: Vec<&str> = c.files.iter().map(String::as_str).collect();
-        let range = format!("{}..{}", c.head, c.base);
+        let base = landed_base(ctx, &c.base);
+        let range = format!("{}..{base}", c.head);
         let on = |args: &[&str]| ctx.git(&[args, &["--"], &paths].concat());
         // No answer: the approved commit or the base branch is gone, so nothing can be said.
-        let Some(diff) = on(&["diff", "--name-only", &c.head, &c.base]) else {
+        let Some(diff) = on(&["diff", "--name-only", &c.head, &base]) else {
             continue;
         };
         let same = diff.trim().is_empty();

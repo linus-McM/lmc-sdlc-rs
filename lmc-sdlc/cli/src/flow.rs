@@ -18,6 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const PRE_APPROVAL: [&str; 3] = ["planning", "questions", "ready"];
 pub const CLI: &str = ".checkpoint/lmc";
 const SLUG_MAX: usize = 24;
+/// The longest slug of a feature that the human or a spec session named.
+const SLUG_GIVEN: usize = 48;
 /// Spec file names that say nothing about the feature; the slug then comes from the spec's heading.
 const GENERIC_STEMS: [&str; 9] = [
     "spec",
@@ -744,7 +746,7 @@ fn replan_note(ctx: &Ctx, st: &State, plan: &Plan) -> String {
 pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
     let Some(spec_arg) = args.first().filter(|a| !a.starts_with("--")) else {
         return fail(
-            "usage: lmc init <spec-path> [--kind <feature|batch|experiment>] [--slug <slug>] [--branch <name>] [--no-worktree]",
+            "usage: lmc init <spec-path> [--kind <feature|batch|experiment>] [--slug <slug>] [--branch <name>] [--no-worktree] [--merged]",
         );
     };
     let spec = {
@@ -825,9 +827,18 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
             waits.join("; ")
         ));
     }
+    if let Some(ask) = crate::worktree::found(ctx, args)? {
+        return Ok(ask);
+    }
     // SG-7: with enough waiting on the human already, they say first whether one more starts.
     let (desk, mut asked) = ctx.desk();
     let call = args.join(" ");
+    crate::spec::stage_ready(ctx, &spec, args)?;
+    if let Some(ask) = crate::spec::unknown(ctx, (&desk, &mut asked), &spec, &text) {
+        desk.save(&asked)?;
+        return Ok(json!({"ok": true, "actions": [ask],
+            "after": "when the human has answered, run this same command again"}));
+    }
     if asked.memo.as_deref() == Some(format!("start {call}").as_str()) {
         asked.memo = None;
         desk.save(&asked)?;
@@ -868,20 +879,24 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
                 .unwrap_or_default()
         });
     // A short, readable slug: the spec's file name, or its heading when the file name says nothing.
+    // A spec session gave its spec a name that no other session has: cut short, two could be the same.
+    let grilled = crate::spec::settled(ctx, &spec);
     let stem = slugify(
         &spec
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        SLUG_MAX,
+        if grilled { SLUG_GIVEN } else { SLUG_MAX },
     );
-    let slug = opt("--slug").map(|s| slugify(s, 48)).unwrap_or_else(|| {
-        if GENERIC_STEMS.contains(&stem.as_str()) {
-            slugify(&title, SLUG_MAX)
-        } else {
-            stem
-        }
-    });
+    let slug = opt("--slug")
+        .map(|s| slugify(s, SLUG_GIVEN))
+        .unwrap_or_else(|| {
+            if GENERIC_STEMS.contains(&stem.as_str()) {
+                slugify(&title, SLUG_MAX)
+            } else {
+                stem
+            }
+        });
     // `lmc/knowledge/` is the knowledge bundle, `lmc/impossible/` the impossible list, `lmc/specs/`
     // and `lmc/stretch/` the spec sessions and the stretch briefs, and `desk` the job of the desk's
     // rows: none is a feature.
@@ -907,7 +922,12 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
             "the feature `{slug}` is active or watched: name this one with `--slug <slug>`"
         ));
     }
-    let grilled = crate::spec::settled(ctx, &spec);
+    // The answers were about this start. They go before the worktree: when that is refused, the human
+    // is asked again and can answer something else.
+    if !asked.setup.is_empty() {
+        asked.setup.clear();
+        desk.save(&asked)?;
+    }
     // The feature's worktree comes first: a refusal leaves nothing of the feature behind.
     let prepared = crate::worktree::prepare(ctx, &slug, &spec, args)?;
     let split = prepared.worktree.as_ref().is_some_and(|w| !w.here);
@@ -1399,7 +1419,7 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
         actions.push(crate::deliver::open_plan(ctx, st));
     }
     let approve = if auto {
-        "Build it to the end and open the pull request"
+        "Build it to the end, as the question says"
     } else if st.stage.as_deref() == Some("plan") {
         "Approve the plan; you then run /lmc-sdlc:run to build it"
     } else {
@@ -4335,7 +4355,7 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
 }
 
 /// Every id: `R1`, `R1 and R2`, `R1, R2 and R3`.
-fn all_ids(ids: &[&str]) -> String {
+pub(crate) fn all_ids(ids: &[&str]) -> String {
     match ids {
         [] => String::new(),
         [a] => a.to_string(),
@@ -4550,6 +4570,10 @@ fn apply(ctx: &Ctx, st: &mut State, asked: &Pending, answer: &str) -> Res<Option
         // `lmc init` asked, and runs again: the memo says the human let it start.
         ("start", "Start") => st.memo = st.memo.take().map(|m| m.replacen("init", "start", 1)),
         ("ladder" | "start", _) => st.memo = None,
+        ("commit" | "trunk" | "remote", text) => {
+            return Ok(crate::worktree::answered(ctx, st, asked, text))
+        }
+        (crate::spec::YOURS, text) => return crate::spec::claimed(st, asked, text),
         ("claim", "Wait") => st.held = true,
         ("claim", "Replan") => {
             let shared = load_plan(ctx, st)

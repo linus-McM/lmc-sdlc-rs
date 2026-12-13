@@ -21,6 +21,12 @@ pub const SEAL_DIR: &str = ".lmc/seals";
 /// The seal line that keeps why a broken seal broke.
 const BROKEN: &str = "broken\t";
 
+/// A folder of lmc's own under $HOME, outside every project.
+pub fn own_home(sub: &str) -> PathBuf {
+    let home = std::env::var("HOME").map_or_else(|_| PathBuf::from("/tmp"), PathBuf::from);
+    home.join(sub)
+}
+
 /// An expected refusal. `main` turns it into `{"ok": false, "reason": ..., ...extra}`.
 #[derive(Debug)]
 pub struct Blocked {
@@ -350,6 +356,13 @@ pub struct State {
     /// What a question of the desk is about: the spec of an `lmc init`, or a change of the ladder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo: Option<String>,
+    /// The desk's: the answers to the questions `lmc init` asks in a repository without a commit and
+    /// about a spec of another computer, by their kind, until the next try to begin a feature.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub setup: BTreeMap<String, String>,
+    /// The other repositories the human let Claude write in during this feature.
+    #[serde(default, skip_serializing_if = "crate::elsewhere::Permits::is_empty")]
+    pub elsewhere: crate::elsewhere::Permits,
     /// The `integration` row the human answered `Continue` to: the build goes on past it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrated: Option<u64>,
@@ -517,7 +530,12 @@ impl Ctx {
                 }
             }
         }
-        let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Ctx::from(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    }
+
+    /// The project a command that runs in the folder `here` is about, with nothing in the
+    /// environment that names one.
+    pub fn from(here: &Path) -> Ctx {
         for d in here.ancestors() {
             if d.join(GATE).join("state.json").exists() {
                 return Ctx::at(d.to_path_buf());
@@ -528,7 +546,7 @@ impl Ctx {
                 return Ctx::at(d.to_path_buf());
             }
         }
-        Ctx::at(here)
+        Ctx::at(here.to_path_buf())
     }
 
     pub fn at(root: PathBuf) -> Ctx {
@@ -741,8 +759,18 @@ impl Ctx {
     }
 
     pub fn save(&self, st: &State) -> Res<()> {
-        let body = serde_json::to_string_pretty(st).expect("state serialises") + "\n";
-        self.write_own(&self.file, &body)
+        self.write_own(&self.file, &own_text(st))
+    }
+
+    /// Change the state of the feature under one lock from read to write, as `update_own` does. `f`
+    /// says whether it changed it.
+    pub fn update(&self, f: impl FnOnce(&mut State) -> bool) -> Res<()> {
+        let _lock = self.lock();
+        let mut st = self.state()?;
+        if f(&mut st) {
+            self.replace_own(&self.file, &own_text(&st))?;
+        }
+        Ok(())
     }
 
     /// Write the gate-owned `file` as lmc's own write: under the lock, with the seal kept.
@@ -752,10 +780,30 @@ impl Ctx {
             fs::create_dir_all(file.parent().unwrap_or(&self.gate)),
         )?;
         let _lock = self.lock();
+        self.replace_own(file, body)
+    }
+
+    /// The write of `write_own`, for a caller that holds the lock.
+    fn replace_own(&self, file: &Path, body: &str) -> Res<()> {
         let intact = self.hold_seal();
+        let copied = *file == self.gate.join(crate::spec::STATE);
+        if copied {
+            // Before the state: when this fails nothing has changed, and when lmc is stopped after
+            // it, `forged` knows the old text and the new one.
+            let next = self.next_copy_path();
+            let dir = next.parent().unwrap_or(&self.gate);
+            io("create the folder of the seals", fs::create_dir_all(dir))?;
+            io("keep a copy of the state", fs::write(&next, body))?;
+        }
         let tmp = PathBuf::from(format!("{}.tmp", file.display()));
         io("write state", fs::write(&tmp, body))?;
         io("replace state", fs::rename(&tmp, file))?;
+        if copied {
+            io(
+                "replace the copy of the state",
+                fs::rename(self.next_copy_path(), self.copy_path()),
+            )?;
+        }
         if intact {
             self.reseal();
         }
@@ -766,19 +814,89 @@ impl Ctx {
     /// file lmc cannot read is an error: saving over it would drop what it holds.
     pub fn load_own<T: DeserializeOwned + Default>(&self, name: &str) -> Res<T> {
         match fs::read_to_string(self.gate.join(name)) {
-            Ok(text) => serde_json::from_str(&text).or_else(|e| {
-                fail(format!(
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(_) if self.forged(name, &text).is_some() => fail(format!(
+                    ".checkpoint/{name} changed outside lmc: the next `lmc spec` puts lmc's copy back"
+                )),
+                Ok(value) => Ok(value),
+                Err(e) => fail(format!(
                     ".checkpoint/{name} is not what lmc wrote ({e}): repair it, or delete it to drop what it holds"
-                ))
-            }),
+                )),
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
             Err(e) => io(&format!("read .checkpoint/{name}"), Err(e)),
         }
     }
 
+    /// Where lmc keeps its copy of `specs.json`, beside the seal. The seal itself does not cover
+    /// that file: where lmc 0.8.0 wrote both, it would read as broken.
+    fn copy_path(&self) -> PathBuf {
+        self.seal_path().with_extension(crate::spec::STATE)
+    }
+
+    /// The copy of the text that lmc is about to write in `specs.json`. It becomes the copy once the
+    /// file has that text.
+    fn next_copy_path(&self) -> PathBuf {
+        self.copy_path().with_extension("next")
+    }
+
+    /// lmc's copy of the state file `name`, when `text` is not what lmc wrote there. `None` also for
+    /// a file without a copy, as lmc 0.8.0 left it.
+    fn forged(&self, name: &str, text: &str) -> Option<String> {
+        let copy = || fs::read_to_string(self.copy_path()).ok();
+        let next = || fs::read_to_string(self.next_copy_path()).is_ok_and(|next| next == text);
+        (name == crate::spec::STATE)
+            .then(copy)?
+            .filter(|copy| copy != text && !next())
+    }
+
+    /// Puts lmc's copy of `name` back when something else changed the file, and refuses once to say
+    /// so: no answer of the human is taken from the changed file, which is kept beside it. A file that
+    /// is no JSON is left for the human.
+    pub fn restore_own(&self, name: &str) -> Res<()> {
+        let file = self.gate.join(name);
+        let _lock = file.exists().then(|| self.lock());
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        let Some(copy) = self
+            .forged(name, &text)
+            .filter(|_| serde_json::from_str::<Value>(&text).is_ok())
+        else {
+            return Ok(());
+        };
+        let changed = format!("{name}.changed");
+        io(
+            "keep the changed file",
+            fs::rename(&file, self.gate.join(&changed)),
+        )?;
+        io("put lmc's copy back", fs::write(&file, copy))?;
+        fail(format!(
+            ".checkpoint/{name} changed outside lmc, and no answer in that file counts. lmc put its own copy back and \
+             kept the changed file as .checkpoint/{changed}. Run the same command again: lmc asks what its copy has no \
+             answer to."
+        ))
+    }
+
     pub fn save_own<T: Serialize>(&self, name: &str, value: &T) -> Res<()> {
-        let body = serde_json::to_string_pretty(value).expect("lmc's own state serialises") + "\n";
-        self.write_own(&self.gate.join(name), &body)
+        self.write_own(&self.gate.join(name), &own_text(value))
+    }
+
+    /// Change a state file of lmc's own under one lock from read to write: two hooks at once both
+    /// keep what they record. `f` runs under that lock, so it may write no state itself.
+    pub fn update_own<T: Serialize + DeserializeOwned + Default, R>(
+        &self,
+        name: &str,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Res<R> {
+        io("create .checkpoint", fs::create_dir_all(&self.gate))?;
+        let _lock = self.lock();
+        let mut value: T = self.load_own(name)?;
+        let before = own_text(&value);
+        let out = f(&mut value);
+        let after = own_text(&value);
+        if after != before {
+            self.replace_own(&self.gate.join(name), &after)?;
+        }
+        Ok(out)
     }
 
     /// Where a running `lmc verify` says that it runs: `{pid, started, done, total}`.
@@ -896,11 +1014,8 @@ impl Ctx {
     /// Where the tamper seal lives: outside the project, so a write that slips past the
     /// permission deny and the hook into `.checkpoint/` still breaks the seal.
     pub fn seal_path(&self) -> PathBuf {
-        let home = std::env::var("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/tmp"));
         let key = sha_str(&self.root.display().to_string());
-        home.join(SEAL_DIR).join(&key[..16])
+        own_home(SEAL_DIR).join(&key[..16])
     }
 
     fn digest(&self) -> String {
@@ -946,7 +1061,8 @@ impl Ctx {
     /// `Some(reason)` when state or ledger changed outside lmc. A broken seal stays broken (lmc's
     /// own writes do not heal it) until the human accepts the current state.
     pub fn broken_seal(&self) -> Option<String> {
-        let _lock = self.lock();
+        // No other call writes where lmc has never run, and a lock has no folder there.
+        let _lock = self.gate.is_dir().then(|| self.lock());
         self.seal_problem()
     }
 
@@ -1100,6 +1216,11 @@ impl Ctx {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     }
+}
+
+/// The text of a state file of lmc's own.
+fn own_text<T: Serialize>(value: &T) -> String {
+    serde_json::to_string_pretty(value).expect("lmc's own state serialises") + "\n"
 }
 
 /// A short-lived lock so parallel hooks never see a write and its reseal apart.

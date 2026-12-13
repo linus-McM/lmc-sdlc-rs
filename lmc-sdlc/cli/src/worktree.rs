@@ -2,13 +2,15 @@
 //!
 //! `lmc init` creates the worktree and runs its setup hooks, so the session's checkout stays as it
 //! is. The plan's checks run in the worktree, and `lmc verify` ends with its pre-merge gate. lmc
-//! never merges, removes or commits: those are the human's, and the PreToolUse hook refuses them
-//! to every agent while the feature is active.
+//! never merges or removes: those are the human's, and the PreToolUse hook refuses them to every
+//! agent while the feature is active. It commits here only to found a repository (`found`).
 
 use crate::ctx::*;
+use crate::decide::{self, Ask};
 use crate::flow::{own_path, CLI};
 use regex::Regex;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
@@ -29,7 +31,7 @@ const NO_GATE: [&str; 3] = [
 static AUTO_GATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bwt-auto\s+gate\s*$").unwrap());
 static SEGMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||[;&|\n]").unwrap());
 /// Words that may stand before the command of a shell segment.
-const WRAPPERS: [&str; 5] = ["command", "exec", "env", "time", "nohup"];
+pub(crate) const WRAPPERS: [&str; 5] = ["command", "exec", "env", "time", "nohup"];
 
 #[derive(PartialEq)]
 enum Switch {
@@ -342,6 +344,166 @@ pub fn second(ctx: &Ctx, there: &Ctx, slug: &str) -> Res<Worktree> {
     w.here = false;
     list(ctx, &mut w)?;
     Ok(w)
+}
+
+// ------------------------------------------------------------------ the first commit
+
+const CREATE: &str = "Create it";
+const COMMIT_ALL: &str = "Commit what is here";
+const WITHOUT: &str = "Go on without";
+const ADDED: &str = "I added it";
+
+/// `lmc init` in a repository without any commit: no worktree, commit or pull request is possible
+/// there. The human says first whether lmc makes the first commit, on which branch, and whether
+/// `origin` is there. Returns the verdict that asks them, or `None` when init can go on.
+///
+/// The init after the answers makes the commit, not the hook that records them: the project's
+/// commit hooks may take longer than a hook of Claude Code may run.
+pub fn found(ctx: &Ctx, args: &[String]) -> Res<Option<Value>> {
+    let git = |a: &[&str]| ctx.git(a).map(|s| s.trim().to_string());
+    // A new branch in a repository that has commits is not founded: a first commit on the trunk
+    // would replace everything the trunk holds.
+    let empty = git(&["rev-list", "--all", "--max-count=1"]).is_some_and(|c| c.is_empty());
+    let needed =
+        || crate::auto::on() || (available() && !args.iter().any(|a| a == "--no-worktree"));
+    if !empty || !needed() {
+        return Ok(None);
+    }
+    let (desk, mut asked) = ctx.desk();
+    if asked.setup.get("commit").is_some_and(|a| a == WITHOUT) {
+        return Ok(None);
+    }
+    let origin = git(&["remote", "get-url", "origin"]).is_some();
+    if !origin && asked.setup.get("remote").is_some_and(|a| a == ADDED) {
+        asked.setup.remove("remote");
+    }
+    // Before the files are counted: the human sees every file the commit would take.
+    crate::flow::exclude_own_paths(ctx, false);
+    let mut here = ctx.dirty_in(&ctx.root);
+    let hidden = |f: &String| f.split('/').any(|part| part.starts_with('.'));
+    here.sort_by_key(|f| !hidden(f));
+    let all = format!("{}: {}", files(here.len()), some(&here));
+    let mut commit = vec![(
+        CREATE,
+        "An empty commit. Files here stay uncommitted, and a worktree does not have them",
+    )];
+    if !here.is_empty() {
+        commit.push((COMMIT_ALL, &all));
+    }
+    commit.push((WITHOUT, "lmc builds in this folder and commits nothing"));
+    let now = git(&["symbolic-ref", "--short", "HEAD"]).unwrap_or_else(|| "main".into());
+    let mut trunk = vec![(now.as_str(), "The branch that is checked out here")];
+    let others = ["main", "dev"].into_iter().filter(|b| *b != now);
+    trunk.extend(others.map(|b| (b, "lmc makes the first commit on it")));
+    let question = |kind, header, prompt, options| Ask {
+        kind,
+        about: None,
+        header,
+        prompt,
+        options,
+    };
+    let mut asks = vec![
+        question(
+            "commit",
+            "First commit",
+            "This repository has no commit. Create the first one? Without it lmc makes no worktree, no commit and no \
+             pull request.",
+            &commit[..],
+        ),
+        question(
+            "trunk",
+            "Trunk",
+            "Which branch do pull requests go into? Pick one, or type its name.",
+            &trunk[..],
+        ),
+    ];
+    if !origin {
+        asks.push(question(
+            "remote",
+            "Remote",
+            "There is no remote `origin`, so no pull request can be opened.",
+            &[
+                (WITHOUT, "lmc commits on a branch and pushes nothing"),
+                (ADDED, "lmc looks for `origin` again"),
+            ],
+        ));
+    }
+    asks.retain(|a| !asked.setup.contains_key(a.kind));
+    if !asks.is_empty() {
+        let popup = decide::popup(&desk, &mut asked, &asks);
+        desk.save(&asked)?;
+        return Ok(Some(json!({"ok": true, "actions": [popup],
+            "after": "when the human has answered, run this same command again"})));
+    }
+    if let Err(why) = first_commit(ctx, &asked.setup) {
+        // The question comes again: the same commit could fail on every init.
+        asked.setup.remove("commit");
+        desk.save(&asked)?;
+        return Err(why);
+    }
+    Ok(None)
+}
+
+/// Make the first commit as the human chose it. The project's hooks run.
+fn first_commit(ctx: &Ctx, setup: &BTreeMap<String, String>) -> Res<()> {
+    let trunk = &setup["trunk"];
+    if on_origin(&ctx.root, trunk) == Some(true) {
+        return fail(format!(
+            "`origin` has the branch `{trunk}` already, and a first commit here would start a second history. Run \
+             `git pull origin {}`, then plan again.",
+            q(trunk)
+        ));
+    }
+    let head = format!(
+        "git symbolic-ref HEAD {}",
+        q(&format!("refs/heads/{trunk}"))
+    );
+    let commit = if setup["commit"] == COMMIT_ALL {
+        "git add -A -- . && git commit -q -m 'Initial commit' -- .".to_string()
+    } else {
+        // With an index of its own the commit is empty, and what the human staged stays staged.
+        let index = q(&ctx.gate.join("first-commit").display().to_string());
+        format!(
+            "export GIT_INDEX_FILE={index}; git commit -q --allow-empty -m 'Initial commit'; made=$?; rm -f {index}; \
+             exit $made"
+        )
+    };
+    match run_shell(&ctx.root, &format!("{head} && {{ {commit}; }}"), HOOK_SECS) {
+        (0, _) => Ok(()),
+        (code, out) => fail(format!(
+            "the first commit failed (exit {code}): {}\nFix that, then plan again: lmc asks about the commit again.",
+            tail(out.trim(), 12)
+        )),
+    }
+}
+
+/// The human's answer to a question of `found`. Returns what Claude must be told when lmc cannot
+/// use it.
+pub fn answered(ctx: &Ctx, st: &mut State, asked: &Pending, text: &str) -> Option<String> {
+    let label = asked.labels.iter().any(|l| l == text);
+    let branch = || {
+        ctx.git(&["check-ref-format", "--branch", text])
+            .is_some_and(|name| name.trim() == text)
+    };
+    if label || (asked.kind == "trunk" && branch()) {
+        st.setup.insert(asked.kind.clone(), text.into());
+        return None;
+    }
+    Some(format!(
+        "lmc did not use the human's answer {text:?}: it is neither an option nor a valid branch name. Tell the human \
+         so, then run the same `lmc init` again: the question comes again."
+    ))
+}
+
+/// Whether `origin` has `branch`. `None` when it does not answer (no remote, no network, no login).
+pub fn on_origin(dir: &Path, branch: &str) -> Option<bool> {
+    let name = format!("refs/heads/{branch}");
+    let ask = format!(
+        "GIT_TERMINAL_PROMPT=0 git ls-remote --heads origin {}",
+        q(&name)
+    );
+    let (code, out) = run_shell(dir, &ask, QUICK_SECS);
+    (code == 0).then(|| out.contains(&name))
 }
 
 /// `lmc init`: the worktree the feature is built in. lmc makes it with `wt switch --create` from

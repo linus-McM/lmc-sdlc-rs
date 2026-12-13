@@ -13,9 +13,57 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
-/// Shell calls that could forge a hook event (and so a human answer) or touch the tamper seals.
-static FORGE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\blmc(-bin)?["']?\s+hook\b|\.lmc/seals"#).unwrap());
+/// Shell calls that could forge a hook event, and so a human answer: the words `lmc hook`, with any
+/// quotes and escapes in them, and any redirects between them. A quote or a substitution in the
+/// target of a redirect can end at any later one, so this finds too much before too little. The case
+/// of the letters does not count here and below: on a disk that ignores it, `LMC` is `lmc`.
+static FORGE: LazyLock<Regex> = LazyLock::new(|| {
+    let word = |letters: &str| letters.split("").collect::<Vec<_>>().join(r#"["'$\\]*"#);
+    let target = r#"(?:\\.|[<>]?["'`(].*["'`)]|[^\s;&|<>"'`()\\])+"#;
+    let redirect = format!(r"(?:\d+|&|\{{\w+\}})?[<>]+[-&|!]*[\s\\]*{target}");
+    Regex::new(&format!(
+        r#"(?si)\b{}(?:{})?(?:[\s"'$\\]|{redirect})+{}\b"#,
+        word("lmc"),
+        word("-bin"),
+        word("hook")
+    ))
+    .unwrap()
+});
+/// The folder `.lmc` as a part of a path: the tamper seals and the records of the specs lmc wrote are
+/// in it. In the JSON of a connector's input, a line break before it is `\n`. A variable before it can
+/// end with the slash.
+static HOME_DIR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[^\w.-]|\\[nrt]|\$\w+)\.lmc(?:$|[^\w.-])|\.lmc/(?:seals|specs)").unwrap()
+});
+/// A word of a shell command that runs nothing itself and ends where it seems to: no substitution,
+/// no escape and no comment.
+const WORD: &str =
+    r##"(?:"(?:[^"`$\\]|\$(?:\w+|\{\w+\}))*"|'[^']*'|[^\s"'`$\\;&|<>()#]|\$(?:\w+|\{\w+\}))+"##;
+/// A call of lmc with the assignments before it (group 1).
+static ANY_CALL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"((?:[A-Za-z_]\w*={WORD}[ \t]+)*)(?:"(?:[^"`$\\]|\$\{{\w+\}})*/lmc(?:-bin)?"|(?:{WORD}/)?lmc(?:-bin)?)[ \t]+"#
+    )
+});
+/// The first `lmc spec` or `lmc init` (group 2) of a command, where a command can begin. Text in
+/// quotes is no call.
+static BEGINS: LazyLock<Regex> = LazyLock::new(|| {
+    let before = r#"^(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^'"\\])*?(?:^|[;&|\n])\s*"#;
+    Regex::new(&format!(r"(?s){before}{}(spec|init)(?:\s|$)", *ANY_CALL)).unwrap()
+});
+/// A command that begins with `lmc spec` and gives it the idea as a heredoc the shell changes
+/// nothing in.
+static IDEA: LazyLock<Regex> = LazyLock::new(|| {
+    let call = &*ANY_CALL;
+    Regex::new(&format!(
+        r"^\s*{call}spec(?:[ \t]+{WORD})*[ \t]+<<'LMC_IDEA'[ \t]*\n"
+    ))
+    .unwrap()
+});
+static CD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|[;&|\n(])\s*cd[ \t]+([^;&|\n]+)").unwrap());
+static ROOT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\bLMC_ROOT=("[^"]*"|'[^']*'|[^\s;&|]*)"#).unwrap());
 /// A shell segment that touches `.checkpoint` is allowed only as a bare `lmc` call or a plain read.
 static LMC_CALL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\./)?\.checkpoint/lmc(\s|$)").unwrap());
@@ -29,18 +77,27 @@ static NESTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\(|`|[<>]\(").u
 static SEGMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&&|\|\||[;&|\n]").unwrap());
 /// A file-descriptor duplication such as `2>&1`: it writes no file, and its `&` ends no command.
 /// `>&` followed by anything but a descriptor number is a redirect into a file and is not matched.
-static FD_DUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d*>&\d+(\s|$|[;|&)])").unwrap());
+pub(crate) static FD_DUP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\d*>&\d+(\s|$|[;|&)])").unwrap());
 
 fn emit(v: Value) -> i32 {
     println!("{v}");
     0
 }
 
+/// What a PreToolUse hook prints: `deny`, or `ask` for Claude Code's own permission prompt.
+fn permission(decision: &str, reason: &str) -> Value {
+    json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
+            "permissionDecisionReason": format!("lmc-sdlc: {reason}")}})
+}
+
 fn deny(reason: &str) -> i32 {
-    emit(
-        json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                "permissionDecisionReason": format!("lmc-sdlc: {reason}")}}),
-    )
+    emit(permission("deny", reason))
+}
+
+/// No gate refuses the call: the human is asked for the reason there is, if there is one.
+fn ask(why: Option<String>) -> i32 {
+    why.map_or(0, |why| emit(permission("ask", &why)))
 }
 
 const UNANSWERED: &str =
@@ -57,7 +114,7 @@ fn block(reason: &str) -> i32 {
 }
 
 /// The path a tool names, absolute and with its links resolved.
-fn absolute(ctx: &Ctx, p: &str) -> PathBuf {
+pub(crate) fn absolute(ctx: &Ctx, p: &str) -> PathBuf {
     let path = Path::new(p);
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -89,7 +146,7 @@ fn absolute(ctx: &Ctx, p: &str) -> PathBuf {
 }
 
 /// The file an Edit, Write or NotebookEdit names.
-fn edited(ti: &Value) -> Option<&str> {
+pub(crate) fn edited(ti: &Value) -> Option<&str> {
     ti["file_path"].as_str().or(ti["notebook_path"].as_str())
 }
 
@@ -178,6 +235,18 @@ fn gate_owned(r: &str) -> Option<String> {
         .then(|| ".checkpoint/ is gate-owned; only lmc writes there".into())
 }
 
+/// Why no tool writes `path`, if it is one of lmc's own files under the home folder. The permission
+/// deny of `lmc init` is not there yet in a project that has only a spec session.
+fn home_owned(ctx: &Ctx, path: &str) -> Option<String> {
+    // The disk tells the name of a file only once it is there.
+    let place = |p: &str| PathBuf::from(absolute(ctx, p).to_string_lossy().to_lowercase());
+    let file = place(path);
+    [SEAL_DIR, crate::spec::RECORDS]
+        .iter()
+        .any(|dir| file.starts_with(place(&own_home(dir).to_string_lossy())))
+        .then(|| "only lmc writes its seals and records".into())
+}
+
 /// The file a tool names, relative to the project, and whether it lies in the feature's own
 /// worktree rather than in the session's checkout. `None` for a file outside both.
 fn locate(ctx: &Ctx, p: &str) -> Option<(String, bool)> {
@@ -196,10 +265,10 @@ fn locate(ctx: &Ctx, p: &str) -> Option<(String, bool)> {
     under(&ctx.root).map(|r| (r, false))
 }
 
-/// The role of the agent a hook event names: `worker`, `reviewer`, `planner`, `stretcher` or
-/// `griller` for the plugin's agents (`lmc-sdlc:reviewer`), and empty for the coordinator, whose
-/// events name no agent.
-fn role(ev: &Value) -> &str {
+/// The role of the agent a hook event names: `worker`, `reviewer`, `planner`, `stretcher`,
+/// `griller` or `researcher` for the plugin's agents (`lmc-sdlc:reviewer`), and empty for the
+/// coordinator, whose events name no agent.
+pub(crate) fn role(ev: &Value) -> &str {
     ev["agent_type"]
         .as_str()
         .unwrap_or("")
@@ -208,25 +277,33 @@ fn role(ev: &Value) -> &str {
         .unwrap_or("")
 }
 
-/// A stretcher writes under `lmc/stretch/` and a griller under `lmc/specs/`, and nothing else
-/// (ST-2). Their events are about no feature (ST-1), so no other gate judges them. A connector's
-/// call is not judged: the agent reads with it where the project's hooks say so.
+/// A stretcher writes under `lmc/stretch/`, a griller and a researcher under `lmc/specs/`, and
+/// nothing else (ST-2). Their events are about no feature (ST-1), so no other gate judges them. A connector's
+/// call is refused only when it names lmc's own files or hooks: the agent reads with it where the project's hooks say
+/// so. A griller that a later one has followed writes nothing more.
 fn confined(ctx: &Ctx, ev: &Value, dir: &str) -> i32 {
+    if ev["tool_name"]
+        .as_str()
+        .is_some_and(|t| t.starts_with("mcp__"))
+    {
+        return connector_refusal(&ev["tool_input"]).map_or(0, |why| deny(&why));
+    }
     let own = ev["tool_input"]["file_path"]
         .as_str()
         .and_then(|p| locate(ctx, p))
         .is_some_and(|(r, in_tree)| !in_tree && r.starts_with(&format!("{dir}/")));
-    if own
-        || ev["tool_name"]
-            .as_str()
-            .is_some_and(|t| t.starts_with("mcp__"))
-    {
-        return 0;
+    if !own {
+        return deny(&format!(
+            "a {} writes under {dir}/ and nothing else",
+            role(ev)
+        ));
     }
-    deny(&format!(
-        "a {} writes under {dir}/ and nothing else",
-        role(ev)
-    ))
+    if crate::spec::followed(ctx, ev) {
+        return deny(
+            "a later griller writes this tree now, and knows what the human said since. Write nothing more, and end",
+        );
+    }
+    0
 }
 
 /// The tools a reviewer never gets. Its agent file withholds them (`disallowedTools`); this gate
@@ -254,19 +331,25 @@ fn named_feature(cmd: &str, root: &str) -> Option<String> {
         .map(|m| m[1].to_string())
 }
 
+/// True when a text names `.checkpoint`, in any case of its letters.
+fn names_gate(text: &str) -> bool {
+    text.to_lowercase().contains(GATE)
+}
+
 /// Why a Bash command may not run, if it may not.
 pub fn bash_refusal(cmd: &str, root: &str) -> Option<String> {
-    if FORGE.is_match(cmd) {
+    // The shell takes quotes and escapes away before it reads a word.
+    if FORGE.is_match(cmd) || HOME_DIR.is_match(&crate::elsewhere::unquoted(cmd)) {
         return Some(format!(
-            "only Claude Code runs lmc hooks, and only lmc touches its seals; refused while a feature is active in {root}. \
+            "only Claude Code runs lmc hooks, and only lmc touches its seals and records; refused in {root}. \
              Use `.checkpoint/lmc <command>`."
         ));
     }
-    if cmd.contains(GATE) {
+    if names_gate(cmd) {
         let plain = FD_DUP.replace_all(cmd, " $1");
         for seg in SEGMENT.split(&plain) {
             let seg = seg.trim();
-            if !seg.contains(GATE) {
+            if !names_gate(seg) {
                 continue;
             }
             let ok = (lmc_call(seg, root) || READ_ONLY.is_match(seg)) && !seg.contains('>');
@@ -283,6 +366,136 @@ pub fn bash_refusal(cmd: &str, root: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// True when a connector's input can run `lmc hook`: as a command in one string, as a list of words,
+/// or as a program in one field and its arguments in another. A field with the one word `hook` is a
+/// search for it.
+fn forges(input: &Value) -> bool {
+    let text = |v: &Value| {
+        let mut out = String::new();
+        crate::decide::strings(v, &mut out);
+        out
+    };
+    match input {
+        Value::String(s) => FORGE.is_match(s),
+        Value::Array(xs) => FORGE.is_match(&text(input)) || xs.iter().any(forges),
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            forges(value)
+                || value.as_str().is_some_and(|program| {
+                    fields
+                        .iter()
+                        .filter(|(other, args)| *other != key && !args.is_object())
+                        .map(|(_, args)| text(args))
+                        .filter(|args| args.split_whitespace().nth(1).is_some())
+                        .any(|args| FORGE.is_match(&format!("{program} {args}")))
+                })
+        }),
+        _ => false,
+    }
+}
+
+/// Why a connector call may not run, if it may not. Its input has no fixed shape, so every string
+/// of it is searched.
+fn connector_refusal(input: &Value) -> Option<String> {
+    let json = input.to_string();
+    let named = json.to_lowercase().contains(&format!("{GATE}/")) || HOME_DIR.is_match(&json);
+    (named || forges(input)).then(|| {
+        format!(
+            "{GATE}/ is gate-owned, only lmc touches its seals and records, and only Claude Code runs lmc hooks; \
+             a connector call may not name them (CHECKPOINT D-3). Use `.checkpoint/lmc <command>`, or a plain read in the shell such as `cat`."
+        )
+    })
+}
+
+/// Why a tool may not run in a project without a feature, if it may not. What lmc keeps there,
+/// such as the ladder and the human's answers to a spec session, is still its own.
+fn refusal_without_feature(ctx: &Ctx, ev: &Value) -> Option<String> {
+    let input = &ev["tool_input"];
+    match ev["tool_name"].as_str().unwrap_or("") {
+        "Bash" => bash_refusal(
+            input["command"].as_str().unwrap_or(""),
+            &ctx.root.display().to_string(),
+        ),
+        tool if tool.starts_with("mcp__") => connector_refusal(input),
+        _ => {
+            let path = edited(input)?;
+            home_owned(ctx, path).or_else(|| gate_owned(&locate(ctx, path)?.0))
+        }
+    }
+}
+
+/// The command without the idea it gives `lmc spec`: the idea is the human's text, and nothing in
+/// it runs. What follows the heredoc stays.
+fn without_idea(cmd: &str) -> String {
+    let Some(call) = IDEA.find(cmd) else {
+        return cmd.to_string();
+    };
+    let after = cmd[call.end()..]
+        .split_inclusive('\n')
+        .skip_while(|line| line.trim_end_matches('\n') != "LMC_IDEA")
+        .skip(1);
+    std::iter::once(call.as_str()).chain(after).collect()
+}
+
+/// Why a call of `lmc spec` or `lmc init` may not run: it would keep its session or its feature in
+/// another project than the one whose hooks record the human's answers. The command cannot know that
+/// project, so the hook compares. A folder the hook cannot tell from the text is not judged.
+fn begins_elsewhere(ev: &Value) -> Option<String> {
+    if set("LMC_ROOT") || !set("CLAUDE_PROJECT_DIR") {
+        return None; // both find the same project
+    }
+    let cmd = ev["tool_input"]["command"].as_str()?;
+    let found = BEGINS.captures(cmd)?;
+    let call = found.get(1)?;
+    let folder = |from: &Path, word: &str| {
+        let word = word.trim().trim_matches(['"', '\'']);
+        let known = !word.contains(['$', '`', '~']);
+        known.then(|| from.join(word))?.canonicalize().ok()
+    };
+    let cwd = Path::new(ev["cwd"].as_str()?).canonicalize().ok()?;
+    let dir = CD
+        .captures_iter(&cmd[..call.start()])
+        .try_fold(cwd, |dir, cd| folder(&dir, &cd[1]))?;
+    let there = match ROOT.captures_iter(&cmd[..call.end()]).last() {
+        Some(root) => Ctx::at(folder(&dir, &root[1])?),
+        None => Ctx::from(&dir),
+    }
+    .root;
+    let here = Ctx::discover().root;
+    if here == there {
+        return None;
+    }
+    let way = if here.starts_with(&there) {
+        format!(
+            " {} is a folder inside {}: put `LMC_ROOT=\"{0}\"` before the command.",
+            here.display(),
+            there.display()
+        )
+    } else {
+        String::new()
+    };
+    let (what, instead) = if &found[2] == "spec" {
+        (
+            "spec session",
+            format!(
+                "Run it from {}, and name the repository to build in with `--target \"{}\"`.",
+                here.display(),
+                there.display()
+            ),
+        )
+    } else {
+        (
+            "feature",
+            format!("To plan in {}, start Claude Code there.", there.display()),
+        )
+    };
+    Some(format!(
+        "a {what} belongs to the project of this Claude Code session, {}, and this command would use {}: its answers \
+         could not be recorded. {instead}{way}",
+        here.display(),
+        there.display()
+    ))
 }
 
 fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
@@ -318,13 +531,8 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
         note_session(ctx, ev, &root);
     }
     if tool.starts_with("mcp__") {
-        // A connector's input has no fixed shape, so every string of it is searched.
-        let input = ti.to_string();
-        if input.contains(&format!("{GATE}/")) || input.contains(".lmc/seals") {
-            return Ok(deny(&format!(
-                "{GATE}/ is gate-owned and only lmc touches its seals; a connector call may not name them (CHECKPOINT D-3). \
-                 Use `.checkpoint/lmc <command>`, or a plain read in the shell such as `cat`."
-            )));
+        if let Some(why) = connector_refusal(ti) {
+            return Ok(deny(&why));
         }
     }
     let rule = irreversible_rule(ctx, &st, tool, ti, &root);
@@ -332,7 +540,16 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
         return Ok(emit(out));
     }
     // An `ask` rule hands the call to the human; the edit gates below still judge it.
-    let pass = |rule: Option<(bool, Value)>| rule.map_or(0, |(_, out)| emit(out));
+    // A yes to the rule also covers the other repository that the call writes in, so both are said.
+    let pass = |rule: Option<(bool, Value)>| match (rule, crate::elsewhere::question(ctx, ev)) {
+        (Some((_, mut out)), Some(why)) => {
+            let reason = &mut out["hookSpecificOutput"]["permissionDecisionReason"];
+            *reason = json!(format!("{} {why}", reason.as_str().unwrap_or_default()));
+            emit(out)
+        }
+        (Some((_, out)), None) => emit(out),
+        (None, why) => ask(why),
+    };
     if tool.starts_with("mcp__") {
         // A connector call may write files, and its input does not say which. The edit gates
         // judge it as they judge a shell command: the tree is kept now, and `post-mcp` compares.
@@ -538,6 +755,9 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
 /// project-relative file when the reason is a code edit before approval.
 fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<String>)> {
     let path = edited(ti)?;
+    if let Some(why) = home_owned(ctx, path) {
+        return Some((why, None));
+    }
     let found = locate(ctx, path);
     if found.is_none() {
         // Outside the project: Worktrunk's own configuration and the checkout of a second
@@ -682,7 +902,7 @@ fn irreversible_rule(
         (
             "deny",
             format!(
-                "lmc-sdlc: the approved plan denies this irreversible action to every agent: {} (rule `{}`). Do not run \
+                "the approved plan denies this irreversible action to every agent: {} (rule `{}`). Do not run \
                  it another way. A human does this step. If your task cannot finish without it, end with \
                  `BLOCKED: <id> a human must do this step`.",
                 a.action, a.rule
@@ -692,16 +912,12 @@ fn irreversible_rule(
         (
             "ask",
             format!(
-                "lmc-sdlc: irreversible action: {} (rule `{}`). The approved plan asks you before each call.",
+                "irreversible action: {} (rule `{}`). The approved plan asks you before each call.",
                 a.action, a.rule
             ),
         )
     };
-    Some((
-        denied,
-        json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
-                "permissionDecisionReason": reason}}),
-    ))
+    Some((denied, permission(decision, &reason)))
 }
 
 fn post_edit(ctx: &Ctx, ev: &Value) -> Res<i32> {
@@ -997,7 +1213,7 @@ static BLOCKED_LINE: LazyLock<Regex> =
 
 /// The agent's own transcript: the path the event names, or the one Claude Code keeps beside the
 /// session transcript (`<session>/subagents/agent-<agent_id>.jsonl`).
-fn agent_transcript(ev: &Value) -> Option<PathBuf> {
+pub(crate) fn agent_transcript(ev: &Value) -> Option<PathBuf> {
     if let Some(p) = ev["agent_transcript_path"]
         .as_str()
         .filter(|p| !p.is_empty())
@@ -1270,10 +1486,11 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
 /// The agent has ended and its result is recorded: `lmc next` takes it (see `State::ended`). The
 /// state is read again, so a `lmc next` that ran meanwhile for another agent is not undone.
 fn ended(ctx: &Ctx) -> Res<i32> {
-    let mut st = ctx.state()?;
-    st.ended = true;
-    st.ended_n += 1;
-    ctx.save(&st)?;
+    ctx.update(|st| {
+        st.ended = true;
+        st.ended_n += 1;
+        true
+    })?;
     Ok(0)
 }
 
@@ -1357,11 +1574,7 @@ fn launched(ev: &Value) -> u64 {
 /// The Stop hook lets the turn end: the session is idle until the next prompt (`State::idle`).
 /// The state is read again, so the rows and the state written since are kept.
 fn let_end(ctx: &Ctx) -> Res<i32> {
-    let mut st = ctx.state()?;
-    if !st.idle {
-        st.idle = true;
-        ctx.save(&st)?;
-    }
+    ctx.update(|st| !std::mem::replace(&mut st.idle, true))?;
     Ok(0)
 }
 
@@ -1464,13 +1677,18 @@ fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
     )))
 }
 
-/// SessionStart. A Claude Code process that starts or resumes (`claude --resume` keeps the
-/// session id) has no agent of the process before: they died with it. The session is no longer
+/// A Claude Code process that starts or resumes (`claude --resume` keeps the session id) has no
+/// agent of the process before: they died with it.
+fn new_process(ev: &Value) -> bool {
+    matches!(ev["source"].as_str(), Some("startup" | "resume"))
+}
+
+/// SessionStart. In a new process no agent is at work (`new_process`). The session is no longer
 /// idle, so the next message from the human writes an `interrupt` row, which says `why: restart`,
 /// and a task in progress starts again. A compaction or a `/clear` keeps the process and its
 /// agents. Prints one line when tasks on the impossible list are worth another run.
 fn session_start(ctx: &Ctx, ev: &Value) -> Res<i32> {
-    if matches!(ev["source"].as_str(), Some("startup" | "resume")) {
+    if new_process(ev) {
         let lines = [crate::impossible::due(ctx), crate::streams::owed(ctx)];
         for line in lines.into_iter().flatten() {
             println!("{line}");
@@ -1488,17 +1706,34 @@ fn session_start(ctx: &Ctx, ev: &Value) -> Res<i32> {
     Ok(0)
 }
 
+/// True when the environment variable has a value.
+fn set(key: &str) -> bool {
+    std::env::var(key).is_ok_and(|v| !v.is_empty())
+}
+
 pub fn run(name: &str) -> i32 {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     // With the project named in the environment the payload cannot change where the state is,
-    // so a project without a feature skips parsing it (a Write payload can be megabytes).
-    let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty());
-    if (set("LMC_ROOT") || set("CLAUDE_PROJECT_DIR")) && !Ctx::discover().in_use() {
+    // so a project without a feature skips parsing it (a Write payload can be megabytes). The
+    // first call of `lmc spec` or `lmc init` is judged there too: nothing of lmc is in the project yet.
+    let begins = name == "pre-tool"
+        && input.contains("\"Bash\"")
+        && [" spec", " init"].iter().any(|word| input.contains(word));
+    if (set("LMC_ROOT") || set("CLAUDE_PROJECT_DIR")) && !begins && !Ctx::discover().in_use() {
         return 0;
     }
-    let ev: Value = serde_json::from_str(&input).unwrap_or(json!({}));
-    if std::env::var("CLAUDE_PROJECT_DIR").map_or(true, |v| v.is_empty()) {
+    let mut ev: Value = serde_json::from_str(&input).unwrap_or(json!({}));
+    if begins && ev["tool_name"] == "Bash" {
+        if let Some(why) = begins_elsewhere(&ev) {
+            return deny(&why);
+        }
+        // Every check below reads the command without the idea.
+        if let Some(cmd) = ev["tool_input"]["command"].as_str().map(without_idea) {
+            ev["tool_input"]["command"] = json!(cmd);
+        }
+    }
+    if !set("CLAUDE_PROJECT_DIR") {
         if let Some(cwd) = ev["cwd"].as_str() {
             let _ = std::env::set_current_dir(cwd);
         }
@@ -1510,13 +1745,22 @@ pub fn run(name: &str) -> i32 {
     let own = match role(&ev) {
         "stretcher" => Some(crate::stretch::DIR),
         "griller" => Some(crate::spec::DIR),
+        // Other plugins and the human have agents of this name too.
+        "researcher" if ev["agent_type"] == "lmc-sdlc:researcher" => Some(crate::spec::DIR),
         _ => None,
     };
     if let Some(dir) = own {
         return match name {
             "pre-tool" => confined(&ctx, &ev, dir),
-            "post-edit" | "post-mcp" if dir == crate::spec::DIR => {
-                crate::spec::graphed(&ctx, &ev);
+            "post-edit" | "post-mcp" if role(&ev) == "griller" => crate::spec::wrote(&ctx, &ev)
+                .map_or(0, |errors| {
+                    block(&format!(
+                        "The tree fails its check:\n- {}",
+                        errors.join("\n- ")
+                    ))
+                }),
+            "subagent-stop" if dir == crate::spec::DIR => {
+                crate::spec::ended(&ctx, &ev);
                 0
             }
             _ => 0,
@@ -1544,18 +1788,25 @@ pub fn run(name: &str) -> i32 {
             Err(b) => return closed(&b),
         }
     }
+    if name == "session-start" && new_process(&ev) {
+        crate::spec::restarted(&ctx);
+    }
     let (ctx, foreign) = bind(ctx, &ev);
     if let Some(why) = foreign.filter(|_| name == "pre-tool") {
         return deny(&why);
     }
     let ctx = crate::experiment::rebind(ctx, &ev);
+    if ["post-edit", "post-bash"].contains(&name) {
+        crate::elsewhere::wrote(&ctx, &ev);
+    }
     if !ctx.has_state() && name != "session-start" {
-        // No feature, and the ladder is still lmc's: `lmc ladder set` changes it, no tool does.
-        let why = edited(&ev["tool_input"])
-            .filter(|_| name == "pre-tool")
-            .and_then(|p| locate(&ctx, p))
-            .and_then(|(r, _)| gate_owned(&r));
-        return why.map_or(0, |w| deny(&w));
+        if name != "pre-tool" {
+            return 0;
+        }
+        return match refusal_without_feature(&ctx, &ev) {
+            Some(why) => deny(&why),
+            None => ask(crate::elsewhere::question(&ctx, &ev)),
+        };
     }
     if !["pre-tool", "post-ask"].contains(&name) && ctx.broken_seal().is_some() {
         return 0; // `lmc next` reports the broken seal to the human; gates record nothing on top of it
