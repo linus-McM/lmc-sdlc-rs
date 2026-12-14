@@ -523,15 +523,23 @@ fn change_no(id: &str) -> Option<(usize, usize)> {
 /// begins an item at the start of a line or after the end of a sentence: elsewhere it is a value. What
 /// stands before the list goes with each of them. A text without such a list is one item.
 fn change_items(text: &str) -> Vec<String> {
-    static MARK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:^|\n|[.!?:;,]\s)\s*((\d{1,2})[.)]\s+)").expect("a valid pattern")
-    });
+    static MARK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(\d{1,2})([.)])\s+").expect("a valid pattern"));
     let mut marks: Vec<(usize, usize)> = vec![];
     for m in MARK.captures_iter(text) {
-        if let (Some(mark), Ok(n)) = (m.get(1), m[2].parse::<usize>()) {
-            if n == marks.len() + 1 {
-                marks.push((mark.start(), mark.end()));
-            }
+        let Some(mark) = m.get(0).filter(|_| m[1].parse() == Ok(marks.len() + 1)) else {
+            continue;
+        };
+        let lead = &text[..mark.start()];
+        let before = lead.trim_end();
+        let begins = before.is_empty() || lead[before.len()..].contains('\n');
+        // `1) a 2) b`: a text that is a list from its start needs no sentence ends.
+        let listed = marks.first().is_some_and(|first| first.0 == 0) && &m[2] == ")";
+        let after = if marks.is_empty() { ".!?:" } else { ".!?;" };
+        let parted =
+            before.len() < lead.len() && (listed || before.ends_with(|c| after.contains(c)));
+        if begins || parted {
+            marks.push((mark.start(), mark.end()));
         }
     }
     if marks.len() < 2 {
@@ -557,8 +565,15 @@ fn names_change(plan: &Plan, id: &str) -> bool {
     plan.requirements.iter().any(cites) || plan.assumptions.iter().any(|a| word.is_match(a))
 }
 
+/// How the plan names a change: `Change request C1`, or several ids after those words. The id alone may
+/// be a label of the spec.
 fn id_pattern(id: &str) -> Regex {
-    Regex::new(&format!(r"\b{}\b", regex::escape(id))).expect("an id is a valid pattern")
+    let others = r"(?:C[\d.]+(?:\s*,\s*|\s+and\s+|\s+))*";
+    let id = regex::escape(id);
+    Regex::new(&format!(
+        r"(?i)\bchanges?(?:\s+requests?)?:?\s+{others}{id}\b"
+    ))
+    .expect("an id is a valid pattern")
 }
 
 /// The changes the human asked for before approval, oldest first: (`C<n>`, their words).
@@ -1146,6 +1161,9 @@ pub fn refresh_shim(ctx: &Ctx) -> Res<()> {
     Ok(())
 }
 
+/// The planner's name in `State::awaiting`. No task has it.
+pub const PLAN: &str = "plan";
+
 /// The planner that `lmc next` sent last and that has not ended.
 #[derive(PartialEq)]
 pub enum Planner {
@@ -1272,6 +1290,12 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
         return Ok(v);
     }
     if std::mem::take(&mut st.aside) {
+        note_commits(ctx, &mut st);
+        // Work may have come while the question was open.
+        if let Some(why) = crate::streams::uncommitted(ctx, &st) {
+            ctx.save(&st)?;
+            return fail(why);
+        }
         let message = crate::streams::set_aside(ctx, st)?;
         return Ok(json!({"ok": true, "actions": [wait_human(message, vec![])]}));
     }
@@ -1409,7 +1433,8 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
     let sent = planner(st, &led);
     if sent == Planner::AtWork {
         // A second planner would edit the same plan.json.
-        if let Agent::AtWork = agent_state(ctx, st, &led, "plan", st.planner_at, "plan-wait") {
+        if let Agent::AtWork = agent_state(ctx, st, &led, PLAN, st.planner_at, "plan-wait") {
+            st.awaiting.insert(PLAN.into());
             let message = "The planner may still be at work on the plan, so no second one is sent. Its end starts \
                            the next step. If it has stopped, run `/lmc-sdlc:plan`: it is sent again.";
             return Ok(verdict(
@@ -1471,6 +1496,7 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
     st.revise = false;
     st.revise_from = None;
     st.planner_at = None;
+    st.awaiting.remove(PLAN);
     // The plan is valid and no change waits: it reflects every answer whose question it no
     // longer holds. Those answers are not sent to the planner again.
     let waiting: BTreeSet<&str> = pending.iter().map(|q| q.id.as_str()).collect();
@@ -1652,6 +1678,7 @@ fn planner_round(
         ));
     }
     st.planner_rounds += 1;
+    st.awaiting.remove(PLAN);
     st.planner_at = ctx.ledger().last().and_then(|r| r["seq"].as_u64());
     // The planner revises for answers given since the round began: the points its revision
     // raises are a new round, counted from 1.
@@ -2023,40 +2050,28 @@ fn changed_files(ctx: &Ctx, st: &State, dirty: &[String]) -> Vec<String> {
 }
 
 /// Every file of the change: `dirty`, which is not committed, and what was committed since the first
-/// approval, by a human or an agent. The commits of the base branch that came in meanwhile are not the
-/// change's, and neither is what was committed while the feature was set aside (`State::gaps`).
+/// approval, whoever did it. Commits of the base branch that came in meanwhile count too: nothing that
+/// an agent can move, such as a remote branch, takes a file out of the final review. Only what was
+/// committed while the feature was set aside (`State::gaps`) is not its work.
 pub(crate) fn touched(ctx: &Ctx, st: &State, dirty: &[String]) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = dirty.iter().cloned().collect();
-    let Some(since) = st.base() else {
+    let Some(first) = st.base() else {
         return out;
     };
-    // A rename is a file that is gone and a new one.
-    let names =
-        |args: &[&str]| ctx.names(&[args, &["--no-renames", "--name-only", "--relative"]].concat());
-    let committed = names(&["diff", since, "HEAD"]).unwrap_or_default();
-    if committed.is_empty() {
-        return out;
+    let starts = std::iter::once(first.as_str()).chain(st.gaps.iter().map(|g| g.1.as_str()));
+    let ends = st.gaps.iter().map(|g| g.0.as_str()).chain(["HEAD"]);
+    for (from, to) in starts.zip(ends) {
+        // A rename is a file that is gone and a new one.
+        let names = [
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "--relative",
+            from,
+            to,
+        ];
+        out.extend(ctx.names(&names).unwrap_or_default());
     }
-    let base = match &st.worktree {
-        Some(w) => Some(w.base.clone()).filter(|b| !b.is_empty()),
-        // The local trunk may be the branch the feature is built on.
-        None => Some(crate::worktree::known_base(ctx)).filter(|b| b.starts_with("origin/")),
-    };
-    let not = base.map(|b| format!("^{b}"));
-    let mut from = since.clone();
-    let mut own = BTreeSet::new();
-    let ends = st.gaps.iter().map(|g| (g.0.clone(), Some(g.1.clone())));
-    for (to, next) in ends.chain([("HEAD".to_string(), None)]) {
-        let range = format!("{from}..{to}");
-        let mut log = vec!["log", "--no-merges", "--format=", range.as_str()];
-        log.extend(not.as_deref());
-        match names(&log) {
-            Some(files) => own.extend(files),
-            None => return out.into_iter().chain(committed).collect(),
-        }
-        from = next.unwrap_or_default();
-    }
-    out.extend(committed.intersection(&own).cloned());
     out
 }
 

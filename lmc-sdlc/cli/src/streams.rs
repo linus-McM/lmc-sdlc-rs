@@ -57,7 +57,8 @@ pub fn wait(ctx: &Ctx, st: &State, led: &[Value]) -> Wait {
         .collect();
     let own: Vec<Value> = rows().rev().cloned().collect();
     let planner = crate::flow::planner(st, &own);
-    let building = !agents.is_empty() || !st.awaiting.is_empty() || !st.review_sent.is_empty();
+    let awaited = st.awaiting.iter().any(|id| id != crate::flow::PLAN);
+    let building = !agents.is_empty() || awaited || !st.review_sent.is_empty();
     let (what, human) = if st.held || st.paused {
         ("the human: it is paused".into(), true)
     } else if st.handoff {
@@ -174,34 +175,40 @@ pub fn cmd_shelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
             agents.join(", ")
         ));
     }
-    // In the session's own checkout the next feature would build on top of what is not committed.
-    if crate::worktree::split(&st).is_none() {
-        let plan = crate::flow::load_plan(ctx, &st).unwrap_or_default();
-        let dirty = ctx.dirty();
-        // Only a task that started has changed something.
-        let begun = |t: &&crate::plan::Task| st.tasks.get(&t.id).is_some_and(|s| s.start.is_some());
-        let files: BTreeSet<&String> = plan
-            .tasks
-            .iter()
-            .filter(begun)
-            .flat_map(|t| &t.files)
-            .collect();
-        let left: Vec<String> = files
-            .into_iter()
-            .filter(|f| dirty.contains(f))
-            .cloned()
-            .collect();
-        if !left.is_empty() {
-            return fail(format!(
-                "{} is built in this checkout, and {} not committed: {}. Commit first, so that the next feature does \
-                 not mix with it. lmc still counts that work as this feature's",
-                st.title,
-                if left.len() == 1 { "a file is" } else { "files are" },
-                left.join(", ")
-            ));
-        }
+    if let Some(why) = uncommitted(ctx, &st) {
+        return fail(why);
     }
     crate::flow::confirm_cmd(ctx, "shelve", &[])
+}
+
+/// Why the feature cannot be set aside yet: in the session's own checkout the next feature would build
+/// on top of work that is not committed.
+pub fn uncommitted(ctx: &Ctx, st: &State) -> Option<String> {
+    let led = ctx.ledger_of(&st.slug);
+    let begun = led.iter().any(|r| r["gate"] == "task-start");
+    if !begun || crate::worktree::split(st).is_some() {
+        return None;
+    }
+    // The files of every plan that was approved: a replan may have dropped a task that wrote one.
+    let mut files: BTreeSet<String> = led
+        .iter()
+        .filter(|r| r["gate"] == "claim")
+        .filter_map(|r| serde_json::from_value::<Vec<String>>(r["files"].clone()).ok())
+        .flatten()
+        .collect();
+    files.extend(crate::flow::load_plan(ctx, st).map_or(vec![], |p| p.files()));
+    let dirty = ctx.dirty();
+    files.retain(|f| dirty.contains(f));
+    let left: Vec<String> = files.into_iter().collect();
+    (!left.is_empty()).then(|| {
+        format!(
+            "{} is built in this checkout, and {} not committed: {}. Commit first, so that the next feature does not \
+             mix with it. lmc still counts that work as this feature's",
+            st.title,
+            if left.len() == 1 { "a file is" } else { "files are" },
+            left.join(", ")
+        )
+    })
 }
 
 /// The human set the feature aside: its answers, its approval and its passed tasks stay. Returns what
@@ -267,7 +274,9 @@ pub fn cmd_unshelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
         ));
     }
     if let (Some(then), Some(now)) = (st.head_seen.take(), shelf.head()) {
-        if st.base().is_some() && then != now {
+        // What is committed in a worktree of its own is its work, whenever that was.
+        let shared = crate::worktree::split(&st).is_none();
+        if shared && st.base().is_some() && then != now {
             st.gaps.push((then, now.clone()));
         }
         st.head_seen = Some(now);

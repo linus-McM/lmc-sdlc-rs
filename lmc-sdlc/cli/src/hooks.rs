@@ -1573,6 +1573,7 @@ fn ended(ctx: &Ctx) -> Res<i32> {
         st.ended_n += 1;
         // The planner works alone: whichever agent ended, no planner is at work.
         st.planner_at = None;
+        st.awaiting.remove(crate::flow::PLAN);
         true
     })?;
     Ok(0)

@@ -149,22 +149,15 @@ fn linked(ctx: &Ctx) -> bool {
 /// target. That is `develop` or `dev` where it exists, else the default branch; the remote's copy
 /// after a fetch, or the local branch when there is no remote.
 pub(crate) fn base_of(ctx: &Ctx) -> String {
-    if ctx.git(&["remote", "get-url", "origin"]).is_some() {
+    let git = |a: &[&str]| ctx.git(a).map(|s| s.trim().to_string());
+    let has = |r: &str| git(&["rev-parse", "--verify", "--quiet", r]).is_some();
+    if git(&["remote", "get-url", "origin"]).is_some() {
         // A fetch that fails (no network, no login) leaves the copy lmc already has.
         let _ = run_shell(
             &ctx.root,
             "GIT_TERMINAL_PROMPT=0 git fetch --quiet origin",
             QUICK_SECS,
         );
-    }
-    known_base(ctx)
-}
-
-/// `base_of`, without a fetch.
-pub(crate) fn known_base(ctx: &Ctx) -> String {
-    let git = |a: &[&str]| ctx.git(a).map(|s| s.trim().to_string());
-    let has = |r: &str| git(&["rev-parse", "--verify", "--quiet", r]).is_some();
-    if git(&["remote", "get-url", "origin"]).is_some() {
         for b in ["origin/develop", "origin/dev"] {
             if has(b) {
                 return b.into();

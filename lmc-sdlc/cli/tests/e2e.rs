@@ -18274,7 +18274,7 @@ fn every_item_of_a_change_is_accounted_for() {
     r.plan(json!({"requirements": [
         {"id": "R1", "text": "greet prints hello"},
         {"id": "R2", "text": "greet exits 0 and prints goodbye", "spec": "Change request C1.1"}],
-        "assumptions": ["C1.4: T2 stays with the agent."]}));
+        "assumptions": ["Change request C1.4: T2 stays with the agent."]}));
     let q = question(&r.to_ready());
     let at = |part: &str| q.find(part).unwrap_or_else(|| panic!("no {part} in {q}"));
     assert!(at("change C1.2 ") < at("change C1.1 "), "{q}");
@@ -18670,10 +18670,116 @@ fn numbers_in_a_sentence_are_not_a_list() {
     r.lmc(&["change", said]);
     let p = prompt(&r.lmc(&["next"]));
     assert!(p.contains(&format!("→ {said}")), "{p}");
+    for said in [
+        "timeout: 1. retries: 2. Keep the rest.",
+        "1. Raise the limit to 2. Then stop.",
+    ] {
+        assert_eq!(r.lmc(&["change", said])["ok"], true);
+        let last = rows(&ledger(&r), "change").last().unwrap()["detail"].clone();
+        assert_eq!(last, said);
+    }
     let list = "1. Print bye.\n2. Print it twice.";
     r.lmc(&["change", list]);
     let led = ledger(&r);
-    assert_eq!(rows(&led, "change")[1]["whole"], list, "{led:?}");
+    assert_eq!(rows(&led, "change")[3]["whole"], list, "{led:?}");
+    r.lmc(&["change", "1) print bye 2) print twice"]);
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "change")[6]["question"], "C5.2", "{led:?}");
+}
+
+/// The spec may have a criterion of its own called C1: that is not the human's change C1.
+#[test]
+fn a_label_of_the_spec_is_not_the_change() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let labelled = json!({"requirements": [
+        {"id": "R1", "text": "greet prints hello", "spec": "C1"}, {"id": "R2", "text": "greet exits 0"}]});
+    r.plan(labelled);
+    r.to_ready();
+    r.lmc(&["change", "print goodbye too"]);
+    for _ in 0..2 {
+        assert_eq!(
+            kinds(&r.lmc(&["next"])),
+            ["agent"],
+            "the plan lacks the change"
+        );
+    }
+}
+
+/// Work that an agent pushes to the base branch, or commits in the feature's own worktree while the
+/// feature is set aside, stays in the final review.
+#[test]
+fn no_push_and_no_shelf_hides_work_from_the_final_review() {
+    let r = Repo::new();
+    r.write("README.md", "# x\n");
+    commit_all(&r);
+    let remote = r._tmp.0.join("origin.git").display().to_string();
+    git(&r, &["init", "-q", "--bare", &remote]);
+    git(&r, &["remote", "add", "origin", &remote]);
+    git(&r, &["push", "-q", "origin", "HEAD:main"]);
+    r.approved(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    r.write("greet.sh", "echo hello\n");
+    r.write("sneaky.sh", "x\n");
+    commit_all(&r);
+    git(&r, &["push", "-q", "origin", "HEAD:main"]);
+    build_one(&r, "T1");
+    assert!(work_file(&r, "review/FINAL.json").contains("sneaky.sh"));
+
+    let r = Repo::with_worktree();
+    r.approved(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    r.lmc(&["next"]);
+    r.write_tree("greet.sh", "echo hello\n");
+    r.write_tree("sneaky.sh", "x\n");
+    let v = r.lmc(&["shelve", "--stopped"]);
+    r.answer(&v, "Set it aside");
+    r.lmc(&["next"]);
+    let tree = r.tree().display().to_string();
+    git(&r, &["-C", &tree, "add", "-A"]);
+    git(&r, &["-C", &tree, "commit", "-q", "-m", "x"]);
+    assert_eq!(r.lmc(&["unshelve", SLUG])["ok"], true);
+    build_one(&r, "T1");
+    assert!(work_file(&r, "review/FINAL.json").contains("sneaky.sh"));
+}
+
+/// In the session's checkout a feature is set aside only with its work committed: also after a replan
+/// took its task back, and when the work came while the question was open.
+#[test]
+fn a_feature_with_work_left_is_not_set_aside() {
+    let r = Repo::new();
+    commit_all(&r);
+    r.approved(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    r.lmc(&["next"]);
+    let v = r.lmc(&["shelve", "--stopped"]);
+    r.write("greet.sh", "echo hello\n");
+    r.answer(&v, "Set it aside");
+    let v = r.lmc(&["next"]);
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not committed: greet.sh"),
+        "{v}"
+    );
+    assert_eq!(r.lmc(&["status"])["phase"], "building");
+    let c = r.lmc(&["replan"]);
+    r.answer(&c, "Replan");
+    let v = r.lmc(&["shelve", "--stopped"]);
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not committed: greet.sh"),
+        "{v}"
+    );
+    commit_all(&r);
+    let v = r.lmc(&["shelve", "--stopped"]);
+    r.answer(&v, "Set it aside");
+    r.lmc(&["next"]);
+    assert_eq!(
+        rows(&ledger(&r), "commit").len(),
+        1,
+        "the commit is on record"
+    );
 }
 
 /// A planner that finds the change in the plan already, because the one before it wrote it and was
@@ -18710,6 +18816,7 @@ fn a_planner_at_work_is_left_to_its_work() {
     let v = r.lmc(&["next"]);
     assert_eq!(kinds(&v), ["wait_human"], "{v}");
     assert_eq!(rows(&ledger(&r), "plan-wait").len(), 1);
+    assert_eq!(kinds(&r.lmc(&["next"])), ["wait_human"], "still at work");
     say(&r, "/lmc-sdlc:plan");
     assert_eq!(kinds(&r.lmc(&["next"])), ["agent"]);
 }
