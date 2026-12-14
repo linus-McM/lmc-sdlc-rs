@@ -19344,6 +19344,9 @@ fn a_file_outside_the_plan_is_committed_before_the_feature_is_set_aside() {
     fs::create_dir_all(r.root.join("__pycache__")).unwrap();
     r.write("__pycache__/a.pyc", "x");
     r.write("helper.sh", "x\n");
+    // Another repository in the project is one entry for git, and nothing of it can be committed here.
+    git(&r, &["init", "-q", "vendor"]);
+    r.write("vendor/a.txt", "x\n");
     let v = r.lmc(&["shelve", "--stopped"]);
     let why = v["reason"].as_str().unwrap_or_default();
     assert!(why.contains("not committed: helper.sh."), "{v}");

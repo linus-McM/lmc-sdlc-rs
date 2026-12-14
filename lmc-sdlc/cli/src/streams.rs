@@ -229,6 +229,7 @@ fn uncommitted(ctx: &Ctx, st: &State) -> Option<String> {
             && !st.earlier.contains(f)
             && !crate::flow::own_path(f)
             && !crate::hooks::byproduct(f)
+            && !ctx.tree.join(f).is_dir()
     };
     let mut left = ctx.dirty();
     left.retain(|f| files.contains(f) || stray(f));
