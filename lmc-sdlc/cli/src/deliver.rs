@@ -94,22 +94,24 @@ fn copy_map(from: &Path, to: &Path) {
     copy(&from.join(MAP), &to.join(MAP));
 }
 
-/// The files of the project's tasks that the build changed or made, and the ones it deleted.
-fn changed(ctx: &Ctx, files: &[String]) -> (Vec<String>, Vec<String>) {
-    let dirty = ctx.dirty();
-    let mine = files.iter().filter(|f| dirty.contains(f)).cloned();
+/// The files of the project's tasks that the build changed or made, and the ones it deleted, also
+/// where someone has committed them already.
+fn changed(ctx: &Ctx, st: &State, files: &[String]) -> (Vec<String>, Vec<String>) {
+    let touched = flow::touched(ctx, st);
+    let mine = files.iter().filter(|f| touched.contains(*f)).cloned();
     mine.partition(|f| ctx.tree.join(f).exists())
 }
 
 /// Floorplan's "Recent work": what was asked, and for each file why the build changed it.
 fn recent_work(ctx: &Ctx, st: &State, plan: &Plan) -> Value {
     let led = ctx.ledger_of(&st.slug);
-    let (files, _) = changed(ctx, &plan.files());
+    let (files, _) = changed(ctx, st, &plan.files());
+    let before = st.first_head.as_deref().unwrap_or("HEAD");
     let items: Vec<Value> = files
         .iter()
         .map(|f| {
             let known = ctx
-                .git_in(&ctx.tree, &["cat-file", "-e", &format!("HEAD:./{f}")])
+                .git_in(&ctx.tree, &["cat-file", "-e", &format!("{before}:./{f}")])
                 .is_some();
             let why: Vec<String> = plan
                 .tasks
@@ -438,8 +440,11 @@ pub fn cmd_deliver(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     let plan = flow::load_plan(ctx, &st)?;
     let map = st.map_at.and_then(|at| drawn(ctx, at));
     let earlier = st.delivery.take().unwrap_or_default();
-    let (mut files, mut deleted) = changed(ctx, &plan.files());
-    let work: Vec<String> = files.iter().chain(&deleted).cloned().collect();
+    let (mut files, mut deleted) = changed(ctx, &st, &plan.files());
+    // What is left to commit.
+    let dirty = ctx.dirty();
+    let all = files.iter().chain(&deleted);
+    let work: Vec<String> = all.filter(|f| dirty.contains(f)).cloned().collect();
     // A delivery that goes on finds its files committed already.
     for (now, before) in [(&mut files, earlier.files), (&mut deleted, earlier.deleted)] {
         now.extend(before);
@@ -466,8 +471,8 @@ pub fn cmd_deliver(ctx: &Ctx, _args: &[String]) -> Res<Value> {
         let there = ctx.with_tree(PathBuf::from(&tree.worktree.dir));
         let tasks = plan.tasks.iter().filter(|t| t.repo.as_ref() == Some(repo));
         let listed: BTreeSet<String> = tasks.flat_map(|t| t.files.clone()).collect();
-        let (new, gone) = changed(&there, &listed.into_iter().collect::<Vec<_>>());
-        let work: Vec<String> = new.into_iter().chain(gone).collect();
+        let dirty = there.dirty();
+        let work: Vec<String> = listed.into_iter().filter(|f| dirty.contains(f)).collect();
         let w = &tree.worktree;
         pulls.push(Pull {
             repo: Some(repo.clone()),
@@ -488,6 +493,7 @@ pub fn cmd_deliver(ctx: &Ctx, _args: &[String]) -> Res<Value> {
         deleted,
         pulls: pulls.clone(),
     });
+    st.head_seen = ctx.head();
     ctx.save(&st)?;
     let after = json!(format!("run `{}`", next_cmd(&st)));
     if problems.is_empty() {

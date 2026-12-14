@@ -1,6 +1,7 @@
 //! Claude Code hooks: the L3 gates. Each reads the event JSON on stdin and prints a decision.
 
 use crate::ctx::*;
+use crate::flow::Planner;
 use crate::flow::{
     actionable, cli, load_plan, next_cmd, PLANNER_REPLY_MAX, PRE_APPROVAL, REVIEWER_REPLY_MAX,
     WORKER_REPLY_MAX,
@@ -67,8 +68,13 @@ static ROOT: LazyLock<Regex> =
 /// A shell segment that touches `.checkpoint` is allowed only as a bare `lmc` call or a plain read.
 static LMC_CALL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\./)?\.checkpoint/lmc(\s|$)").unwrap());
-static READ_ONLY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(cat|head|tail|grep|rg|jq|ls|wc|less|stat|file)\b").unwrap());
+static READ_ONLY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(cat|head|tail|grep|rg|jq|ls|wc|less|stat|file|find|git check-ignore)\b").unwrap()
+});
+/// What makes `find` more than a read: it runs a command, deletes, or writes a file. A variable may
+/// hold one of them.
+static FIND_ACTS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^find\b.*(\s-(delete|exec|ok|fprint|fls)|\$)").unwrap());
 /// The feature an lmc command names at its end.
 static FEATURE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"--feature\s+([a-z0-9-]+)").unwrap());
@@ -111,6 +117,18 @@ const UNDO: &str =
 
 fn block(reason: &str) -> i32 {
     emit(json!({"decision": "block", "reason": format!("lmc-sdlc: {reason}")}))
+}
+
+/// What a hook after a tool call says to Claude. For a call that failed, Claude Code takes only
+/// `additionalContext`.
+fn tell(ev: &Value, reason: &str) -> i32 {
+    if ev["hook_event_name"] != "PostToolUseFailure" {
+        return block(reason);
+    }
+    emit(
+        json!({"hookSpecificOutput": {"hookEventName": "PostToolUseFailure",
+                 "additionalContext": format!("lmc-sdlc: {reason}")}}),
+    )
 }
 
 /// The path a tool names, absolute and with its links resolved.
@@ -319,6 +337,11 @@ fn lmc_call(seg: &str, root: &str) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
+/// True when the shell segment only reads.
+fn read_only(seg: &str) -> bool {
+    READ_ONLY.is_match(seg) && !FIND_ACTS.is_match(&crate::elsewhere::unquoted(seg))
+}
+
 /// The feature a Bash command names: a lone call of lmc names one at its end. Words in any other
 /// command do not choose the feature whose gates judge it.
 fn named_feature(cmd: &str, root: &str) -> Option<String> {
@@ -352,7 +375,7 @@ pub fn bash_refusal(cmd: &str, root: &str) -> Option<String> {
             if !names_gate(seg) {
                 continue;
             }
-            let ok = (lmc_call(seg, root) || READ_ONLY.is_match(seg)) && !seg.contains('>');
+            let ok = (lmc_call(seg, root) || read_only(seg)) && !seg.contains('>');
             if !ok {
                 // The whole command as it was sent, so the refusal names what the caller ran.
                 let sent: String = cmd.chars().take(300).collect();
@@ -528,6 +551,10 @@ fn pre_tool(ctx: &Ctx, ev: &Value) -> Res<i32> {
         if let Some(r) = refusal {
             return Ok(deny(&r));
         }
+        // After `/reload-plugins` no session starts, and this plugin may be newer than the shim.
+        if SEGMENT.split(cmd).any(|seg| lmc_call(seg.trim(), &root)) {
+            crate::flow::refresh_shim(ctx)?;
+        }
         note_session(ctx, ev, &root);
     }
     if tool.starts_with("mcp__") {
@@ -671,7 +698,10 @@ fn note_session(ctx: &Ctx, ev: &Value, root: &str) {
     let tasks = crate::flow::in_flight(ctx, &st);
     let open = open_question(&st, &ctx.ledger_of(&st.slug));
     let points = crate::flow::open_points(ctx, &st);
-    let what = unfinished(&tasks, &open, &points);
+    let mut what = unfinished(&tasks, &open, &points);
+    if crate::flow::planner(ctx, &st) == Planner::AtWork {
+        what.push("the planner at work".into());
+    }
     let detail = if what.is_empty() {
         "another Claude Code session runs lmc".to_string()
     } else {
@@ -690,6 +720,9 @@ fn note_session(ctx: &Ctx, ev: &Value, root: &str) {
                "points": points_field(points)}),
     );
 }
+
+/// How much of a message of the human the state keeps (`State::said`).
+const SAID_MAX: usize = 8000;
 
 /// UserPromptSubmit. Every prompt starts a turn, so the session is no longer idle (`State::idle`).
 /// A message from the human while a task is in progress, or while a question is open, and with no
@@ -723,10 +756,12 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
     }
     let restarted = std::mem::take(&mut st.restarted);
     st.human_turn = true;
+    let said = clip_words(text, SAID_MAX);
+    let news = st.said.replace(said.clone()) != Some(said);
     if st.phase != "done" || st.watch.is_some() {
         st.prompted = true;
     }
-    if was != (st.idle, st.restarted, st.human_turn, st.prompted) {
+    if news || was != (st.idle, st.restarted, st.human_turn, st.prompted) {
         let _ = ctx.save(&st);
     }
     // Another session's first `lmc` call records the change of session, with the same facts.
@@ -803,7 +838,7 @@ fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<Str
                 None,
             ));
         }
-        if before_approval {
+        if before_approval && !ignored(ctx, &ctx.tree, &r) {
             return Some((no_code_yet(), Some(r)));
         }
         return wt_config(&r);
@@ -821,10 +856,11 @@ fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<Str
     if let Some(name) = own.iter().find(|f| r == format!("{work}{f}")) {
         return Some((format!("{name} is lmc's record: only lmc writes it"), None));
     }
-    if before_approval && !r.starts_with(&format!("{WORK}/")) {
+    let apart = r.starts_with(&format!("{WORK}/")) || ignored(ctx, &ctx.root, &r);
+    if before_approval && !apart {
         return Some((no_code_yet(), Some(r)));
     }
-    if st.phase == "building" && ctx.tree != ctx.root && !r.starts_with(&format!("{WORK}/")) {
+    if st.phase == "building" && ctx.tree != ctx.root && !apart {
         return Some((
             format!(
                 "this feature is built in its git worktree, and the session's checkout stays as it is: edit {}",
@@ -920,6 +956,12 @@ fn irreversible_rule(
     Some((denied, permission(decision, &reason)))
 }
 
+/// True when git ignores `r`, a file of `dir`: it is no part of the change, and the shell gate never
+/// sees it. What lmc and Claude Code own is ignored too, and stays guarded.
+fn ignored(ctx: &Ctx, dir: &Path, r: &str) -> bool {
+    !crate::flow::own_path(r) && ctx.git_in(dir, &["check-ignore", "-q", "--", r]).is_some()
+}
+
 fn post_edit(ctx: &Ctx, ev: &Value) -> Res<i32> {
     let st = ctx.state()?;
     if st.phase != "building" {
@@ -938,7 +980,7 @@ fn post_edit(ctx: &Ctx, ev: &Value) -> Res<i32> {
         return Ok(0);
     }
     let plan = load_plan(ctx, &st)?;
-    if !crate::repos::listed(ctx, &st, &plan, &r) {
+    if !crate::repos::listed(ctx, &st, &plan, &r) && !ignored(ctx, &ctx.tree, &r) {
         ctx.record(&st.slug, "plan-sync", "fail", &r, json!({}));
         return Ok(block(&format!(
             "{r} is not in any task's files. Revert it, or end with `BLOCKED: <id> needs {r}: <reason>`: \
@@ -966,7 +1008,7 @@ fn lmc_only(cmd: &str, root: &str) -> bool {
         .map(str::trim)
         .filter(|seg| !seg.is_empty())
         .all(|seg| {
-            (lmc_call(seg, root) || READ_ONLY.is_match(seg))
+            (lmc_call(seg, root) || read_only(seg))
                 && !seg.contains(['>', '`'])
                 && !seg.contains("$(")
         })
@@ -1060,8 +1102,8 @@ fn save_tree(ctx: &Ctx, st: &State, ev: &Value) {
     let _ = fs::write(path, json!(tree(ctx, st)).to_string());
 }
 
-/// PostToolUse on Bash and on a connector (`mcp__`) call: the files that changed while it ran are
-/// judged as an Edit of them would be. Before approval any project file is a code edit; during
+/// PostToolUse and PostToolUseFailure on Bash and on a connector (`mcp__`) call: the files that
+/// changed while it ran are judged as an Edit of them would be. Before approval any project file is a code edit; during
 /// the build a file outside every task's `files` is a `plan-sync` failure. Such a call cannot be
 /// denied a write it has not made yet, so the gate records the write and tells the caller to
 /// take it back.
@@ -1126,7 +1168,7 @@ fn post_run(ctx: &Ctx, ev: &Value) -> Res<i32> {
             &list(&changed),
             json!({"tool": tool, "phase": st.phase}),
         );
-        return Ok(block(&format!(
+        return Ok(tell(ev, &format!(
             "{} changed while {ran} ran, before the plan is approved (phase {}). No code edits before \
              approval: if {it} wrote it, undo only what it wrote, with a shell command that removes just that \
              (Edit and Write are blocked before approval). {UNDO} Write only under {WORK}/{}/.{elsewhere}",
@@ -1160,7 +1202,7 @@ fn post_run(ctx: &Ctx, ev: &Value) -> Res<i32> {
                 &list(&judged),
                 json!({"tool": tool, "agent_id": ev["agent_id"], "files": judged}),
             );
-            return Ok(block(&format!(
+            return Ok(tell(ev, &format!(
                 "{} changed while {ran} ran. A reviewer is read-only: it judges the files and changes none. If {it} \
                  wrote it, take back exactly what it wrote. {UNDO} This review is recorded as failed, because a file \
                  it judges changed under it.",
@@ -1183,7 +1225,7 @@ fn post_run(ctx: &Ctx, ev: &Value) -> Res<i32> {
     } else {
         "If the call wrote nothing, go on."
     };
-    Ok(block(&format!(
+    Ok(tell(ev, &format!(
         "{} changed while {ran} ran, and no task lists it in its files. If {it} wrote it, undo \
          only what it wrote, or end with `BLOCKED: <id> needs <file>: <reason>`. {UNDO} {after}{elsewhere}",
         list(&changed)
@@ -1489,6 +1531,8 @@ fn ended(ctx: &Ctx) -> Res<i32> {
     ctx.update(|st| {
         st.ended = true;
         st.ended_n += 1;
+        // The planner works alone: whichever agent ended, no planner is at work.
+        st.planner_at = None;
         true
     })?;
     Ok(0)
@@ -1693,6 +1737,18 @@ fn session_start(ctx: &Ctx, ev: &Value) -> Res<i32> {
         for line in lines.into_iter().flatten() {
             println!("{line}");
         }
+        crate::flow::refresh_shim(ctx)?;
+        for (c, st) in ctx.active() {
+            if crate::flow::planner(&c, &st) == Planner::AtWork {
+                c.record(
+                    &st.slug,
+                    "interrupt",
+                    "pass",
+                    "Claude Code started again with the planner at work: it is gone",
+                    json!({"session": ev["session_id"], "why": "restart"}),
+                );
+            }
+        }
         if !ctx.has_state() {
             return Ok(0);
         }
@@ -1741,6 +1797,9 @@ pub fn run(name: &str) -> i32 {
     let ctx = Ctx::discover();
     if !ctx.in_use() {
         return 0;
+    }
+    if let Some(why) = ctx.newer() {
+        return if name == "pre-tool" { deny(&why) } else { 0 };
     }
     let own = match role(&ev) {
         "stretcher" => Some(crate::stretch::DIR),

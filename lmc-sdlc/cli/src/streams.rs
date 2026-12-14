@@ -1,7 +1,8 @@
 //! Features in parallel: what each one waits on, the claims on files, and the test against the
 //! base branch (spec 04, section 9).
 
-use crate::ctx::{epoch, secs, Ctx, Res, State};
+use crate::ctx::{epoch, fail, secs, Ctx, Res, State};
+use crate::flow::Planner;
 use crate::signals::span;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -54,16 +55,20 @@ pub fn wait(ctx: &Ctx, st: &State, led: &[Value]) -> Wait {
         .filter(|(id, t)| t.status == "in_progress" && !agents.contains(id))
         .map(|(id, _)| id.as_str())
         .collect();
-    // The planner has been sent, and its plan is not judged yet.
-    let planning = st.phase == "planning" && st.planner_rounds > 0;
+    let planner = crate::flow::planner(ctx, st);
     let (what, human) = if st.held || st.paused {
         ("the human: it is paused".into(), true)
     } else if st.handoff {
         ("the human: /lmc-sdlc:run builds it".into(), true)
     } else if !steps.is_empty() {
         (format!("the human's step {}", steps.join(", ")), true)
-    } else if !agents.is_empty() || !st.awaiting.is_empty() || planning {
+    } else if !agents.is_empty() || !st.awaiting.is_empty() || planner == Planner::AtWork {
         ("an agent at work".into(), false)
+    } else if planner == Planner::Gone {
+        (
+            "its session: the planner was cut off, and /lmc-sdlc:plan starts it again".into(),
+            false,
+        )
     } else {
         let command = ["/lmc-sdlc:run", "/lmc-sdlc:plan"][crate::flow::is_pre(st) as usize];
         (format!("its session ({command})"), false)
@@ -110,11 +115,150 @@ pub fn cmd_waiting(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     if lines.is_empty() {
         lines.push("Nothing waits: no feature is active.".into());
     }
+    let shelved: Vec<String> = ctx.shelved().into_iter().map(|(_, st)| st.slug).collect();
+    let aside = |slug: &String| format!("{slug}: set aside; `lmc unshelve {slug}` goes on with it");
+    lines.extend(shelved.iter().map(aside));
     let rows: Vec<Value> = all
         .iter()
         .map(|(slug, w)| json!({"feature": slug, "waits_on": w.what, "owner": owner(w), "since_s": now - w.since}))
         .collect();
-    Ok(json!({"ok": true, "waiting": rows, "message": lines.join("\n")}))
+    Ok(json!({"ok": true, "waiting": rows, "shelved": shelved, "message": lines.join("\n")}))
+}
+
+/// Why no other feature can start now: as many are active as may be. `None` while there is room.
+pub fn full(ctx: &Ctx) -> Option<String> {
+    let active = ctx.active();
+    let room = crate::ladder::standing(ctx).streams();
+    let titles: Vec<&str> = active.iter().map(|(_, st)| st.title.as_str()).collect();
+    (active.len() >= room).then(|| {
+        format!(
+            "{} {} active, and only {} can be active at a time",
+            titles.join(" and "),
+            if titles.len() == 1 { "is" } else { "are" },
+            match room {
+                1 => "one feature".to_string(),
+                n => format!("{n} features"),
+            }
+        )
+    })
+}
+
+/// `lmc shelve`: the human sets the feature aside, and another one can start. Its answers, its
+/// approval and its passed tasks stay. Only a message the human typed since the last `lmc next`
+/// allows it, as for `lmc pause`.
+pub fn cmd_shelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
+    let mut st = ctx.state()?;
+    if st.phase == "done" {
+        return fail(format!(
+            "{} is finished: there is nothing to set aside",
+            st.title
+        ));
+    }
+    if !st.prompted {
+        return fail(
+            "lmc sets a feature aside only when the human asks, and the human has written nothing since the last \
+             `lmc next`",
+        );
+    }
+    let mut agents = crate::flow::in_flight(ctx, &st);
+    agents.extend(
+        st.review_sent
+            .keys()
+            .map(|id| format!("the review of {id}")),
+    );
+    if crate::flow::planner(ctx, &st) == Planner::AtWork {
+        agents.push("the plan".into());
+    }
+    if !agents.is_empty() && !args.iter().any(|a| a == "--stopped") {
+        return fail(format!(
+            "an agent may still be at work on {}. When every agent has ended, or the human stopped it, run this again \
+             with `--stopped`",
+            agents.join(", ")
+        ));
+    }
+    // In the session's own checkout the next feature would build on top of what is not committed.
+    if crate::worktree::split(&st).is_none() {
+        let files = crate::flow::load_plan(ctx, &st).map_or(vec![], |p| p.files());
+        let dirty = ctx.dirty();
+        let left: Vec<String> = files.into_iter().filter(|f| dirty.contains(f)).collect();
+        if !left.is_empty() {
+            return fail(format!(
+                "{} is built in this checkout, and {} not committed: {}. Commit first, so that the next feature does \
+                 not mix with it. lmc still counts that work as this feature's",
+                st.title,
+                if left.len() == 1 { "a file is" } else { "files are" },
+                left.join(", ")
+            ));
+        }
+    }
+    crate::flow::release_rules(ctx, &mut st);
+    crate::worktree::release(ctx, &mut st);
+    ctx.record(
+        &st.slug,
+        "shelve",
+        "pass",
+        "the human set the feature aside",
+        json!({"phase": st.phase}),
+    );
+    ctx.shelf(&st.slug).save(&st)?;
+    ctx.drop_state();
+    Ok(json!({"ok": true, "message": format!(
+        "{} is set aside, with its answers, its approval and its passed tasks. Another feature can start. \
+         `/lmc-sdlc:run unshelve {}` goes on with it.", st.title, st.slug)}))
+}
+
+/// `lmc unshelve`: a feature that was set aside is active again, where it stopped.
+pub fn cmd_unshelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
+    let mut shelved = ctx.shelved();
+    let Some(i) = args
+        .first()
+        .and_then(|slug| shelved.iter().position(|(_, st)| st.slug == *slug))
+    else {
+        let slugs: Vec<String> = shelved.into_iter().map(|(_, st)| st.slug).collect();
+        return fail(match slugs.is_empty() {
+            true => "no feature is set aside".to_string(),
+            false => format!(
+                "usage: lmc unshelve <slug>; set aside: {}",
+                slugs.join(", ")
+            ),
+        });
+    };
+    let (shelf, mut st) = shelved.swap_remove(i);
+    if let Some(why) = full(ctx) {
+        return fail(format!(
+            "{why}: finish it, set it aside or abandon it first"
+        ));
+    }
+    if !ctx.active().is_empty() && crate::worktree::split(&st).is_none() {
+        return fail(format!(
+            "{} is built in this checkout, where another feature is active",
+            st.title
+        ));
+    }
+    // The session and the agents of before are gone (`flow::cut_off`).
+    st.session = None;
+    st.paused = false;
+    st.handoff = false;
+    ctx.record(
+        &st.slug,
+        "interrupt",
+        "pass",
+        "the feature was set aside and goes on now: no agent of before is at work",
+        json!({"why": "shelve"}),
+    );
+    if let Some(w) = st.worktree.as_mut() {
+        crate::worktree::list(ctx, w)?;
+    }
+    if !crate::flow::is_pre(&st) {
+        let plan = crate::flow::load_plan(&shelf, &st)?;
+        crate::flow::install_rules(&shelf, &mut st, &plan);
+    }
+    ctx.slot(&st.slug).save(&st)?;
+    shelf.drop_state();
+    let command = ["/lmc-sdlc:run", "/lmc-sdlc:plan"][crate::flow::is_pre(&st) as usize];
+    Ok(
+        json!({"ok": true, "message": format!("{} is active again: `{command}` goes on with it.", st.title)}),
+    )
 }
 
 /// One line for the start of a session when the human owes a decision (PS-9).

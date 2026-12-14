@@ -139,6 +139,16 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
         "waiting                       every active feature and what it waits on",
     ),
     (
+        "shelve",
+        streams::cmd_shelve,
+        "shelve [--stopped]            set the feature aside because the human asked; another can start",
+    ),
+    (
+        "unshelve",
+        streams::cmd_unshelve,
+        "unshelve <slug>               go on with a feature that was set aside",
+    ),
+    (
         "stretch",
         stretch::cmd_stretch,
         "stretch <file> | stretch check <brief>   a stretch brief from a roadmap or a backlog",
@@ -146,7 +156,7 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
     (
         "spec",
         spec::cmd_spec,
-        "spec <idea | idea-file | slug | -> [--target <repo>] [--ref <folder>]... [--slug <slug>] [--again]\n                              an idea into a spec: its open decisions, each with its impact on the code\n  spec note <slug> <text | ->   an instruction of the human during a spec session\n  spec forget <slug> <text | ->   take such an instruction back\n  spec close <slug>             ask the human to end a spec session without a spec\n  spec reopen <slug> <id>... [-]   ask answered decisions of a spec session again",
+        "spec <idea | idea-file | slug | -> [--target <repo>] [--ref <folder>]... [--source <file>]... [--slug <slug>] [--new] [--again]\n                              an idea into a spec: its open decisions, each with its impact on the code\n  spec note <slug> <text | ->   an instruction of the human during a spec session\n  spec forget <slug> <text | ->   take such an instruction back\n  spec close <slug>             ask the human to end a spec session without a spec\n  spec reopen <slug> <id>... [-]   ask answered decisions of a spec session again",
     ),
     (
         "knowledge",
@@ -165,6 +175,7 @@ const REPO: &[&str] = &[
     "knowledge",
     "ladder",
     "waiting",
+    "unshelve",
     "stretch",
     "spec",
 ];
@@ -219,7 +230,11 @@ fn main() {
                 let ctx = Ctx::discover();
                 // `knowledge` reads and writes nothing under `.checkpoint/`.
                 let free = ["init", "status", "next", "knowledge"].contains(&name);
+                let newer = ctx
+                    .newer()
+                    .filter(|_| !["status", "knowledge"].contains(&name));
                 let verdict = match ctx.broken_seal().filter(|_| !free) {
+                    _ if newer.is_some() => json!({"ok": false, "reason": newer}),
                     Some(why) => {
                         json!({"ok": false, "reason": format!("{why}; run `lmc next` so the human can decide")})
                     }

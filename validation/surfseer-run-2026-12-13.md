@@ -1,6 +1,11 @@
 # LMC SDLC: logic gaps found in the Surf Seer run
 
-Observed 2026-12-13, up to 16:49 AEDT. Nothing here is fixed yet.
+Observed 2026-12-13, up to 16:49 AEDT. Fixed on 2026-12-15, each finding with a test in `lmc-sdlc/cli/tests/e2e.rs` ("the Surf Seer findings"), except 16, which is a rule in `commands/run.md`. The findings below describe 0.9.0 as it was.
+
+Left out on purpose:
+
+- **Finding 5, leftover snapshots.** They are not compared at a later hook. A leftover can also belong to a call that was denied or is still running, and files the human edited since would be reported as Claude's. A call that the human cancels sends no event, so its writes are still not judged.
+- **Finding 7, filling in an older plan.** `lmc` does not fill `verify`, `human_reason`, `user_facing` or `ambition` by itself. They are decisions, so the planner repairs them in the same round as the change.
 
 - **Agent followed:** the Claude Code sessions in `/Users/linus/orca/workspaces/surf-seer/terrapin`, features `remaining-issues-after` (build) and `handover-app-follow-ups-and-remaining` (spec).
 - **Source read:** plugin 0.9.0. `dev` (`f4cd3be`) and the installed copy are identical under `lmc-sdlc/`. Line numbers are from there.

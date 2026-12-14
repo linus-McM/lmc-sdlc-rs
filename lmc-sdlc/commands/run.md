@@ -1,6 +1,6 @@
 ---
 description: Build an approved CHECKPOINT plan task by task until done. Resumes the build where it stopped. Plan and approve first with /lmc-sdlc:plan.
-argument-hint: "[<slug>|status|waiting|signals|ladder [set <key> <value>]|revert <slug>|decide <slug>|impossible [show <id>|rerun <id> [input]|export]]"
+argument-hint: "[<slug>|status|waiting|shelve|unshelve <slug>|signals|ladder [set <key> <value>]|revert <slug>|decide <slug>|impossible [show <id>|rerun <id> [input]|export]]"
 allowed-tools: Bash(.checkpoint/lmc *), Bash(open *), AskUserQuestion, Agent, Skill
 ---
 Arguments: $ARGUMENTS
@@ -9,9 +9,12 @@ Arguments: $ARGUMENTS
 - `signals`: run `.checkpoint/lmc signals` and show what it prints. Then stop.
 - `revert <slug>`: run `.checkpoint/lmc revert <slug>`, do its `actions`, then do what its `after` says.
 - `decide <slug>`: run `.checkpoint/lmc decide <slug>`, then do what its `after` says.
+- `shelve`, or words that ask to set the feature aside for now: run `.checkpoint/lmc shelve` and show its `message` or `reason`. Add `--stopped` only when every agent you started has ended or the human stopped it. Then stop.
+- `unshelve <slug>`: run `.checkpoint/lmc unshelve <slug>` and show its `message` or `reason`. Then stop.
 - `waiting`, `ladder …`, `impossible …`: run `.checkpoint/lmc` with the same words. Show what it prints; if it has `actions`, do them, then do what its `after` says.
 - The slug of an active feature: the loop for that feature, with `--feature <slug>` at the end of every `.checkpoint/lmc` command.
 - Nothing: the loop. It starts the build of the approved plan, or resumes it where it stopped.
+- A question or a request in the human's own words, with or without a file: run `.checkpoint/lmc status` and `.checkpoint/lmc waiting`, read what the question needs, and answer it. Change nothing, start nothing and ask no question of your own. Then run `.checkpoint/lmc pause` alone, show its `message`, and end your turn: the build waits until they run `/lmc-sdlc:run`.
 - A spec path: `/lmc-sdlc:run` takes none. Say in one line that it builds the plan that is already approved and that `/lmc-sdlc:plan <spec-path>` plans a spec. Then do the loop: it resumes the build, or its `reason` says why there is nothing to build. Never tell the human to run the command again when you go on with the loop.
 
 ## Loop

@@ -13,7 +13,10 @@ Run this command. The shell changes nothing in the text between the two `LMC_IDE
 LMC_IDEA
 ```
 
-- Options go on the first line, after the `-`. The human may type `--target`, `--ref` or `--slug` with the idea or the slug. Put them on the first line too. Leave them out of the text: lmc reads no option there.
+- The human asked in a sentence of their own, and did not type this command: that sentence is the idea, whole, with every step they asked for. Never pass only a file they named.
+- A file that the human names as background, such as a handover: add `--source "<file>"` for each one. Leave its text out of the idea. Only a file that the human gives alone is the idea itself.
+- A refusal says that the idea names an open session: show it and end your turn. Add `--new` only when the human then says that they want another session.
+- Options go on the first line, after the `-`. The human may type `--target`, `--ref`, `--source`, `--new` or `--slug` with the idea or the slug. Put them on the first line too. Leave them out of the text: lmc reads no option there.
 - A text that has a line `LMC_IDEA` of its own: write it to a file, and put the file's path between the two in its place.
 - For a long idea, add `--slug` with 2 to 4 words that name it: `--slug french-greeting`.
 - When the idea names another repository to build in, add `--target "<folder>"`. For each folder to read only, add `--ref "<folder>"`. Give absolute paths: the shell does not expand `~` in quotes.

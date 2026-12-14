@@ -159,6 +159,9 @@ pub struct DiagramState {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct State {
     pub version: u32,
+    /// The version of lmc that wrote this state. Each write puts its own here (`Ctx::newer`).
+    #[serde(default, serialize_with = "own_version")]
+    pub lmc: String,
     pub slug: String,
     pub title: String,
     pub phase: String,
@@ -173,6 +176,10 @@ pub struct State {
     pub approved: Option<Approved>,
     #[serde(default)]
     pub planner_rounds: u32,
+    /// The last ledger row when `lmc next` last sent the planner, until it ends: a restart of
+    /// Claude Code after that row cut the planner off (`flow::planner`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner_at: Option<u64>,
     #[serde(default)]
     pub checked: Option<String>,
     #[serde(default)]
@@ -186,6 +193,20 @@ pub struct State {
     /// The human asked for a change before approval; the next `lmc next` sends the planner back.
     #[serde(default)]
     pub revise: bool,
+    /// HEAD at the first approval: the whole change is what came after it. A later approval has a
+    /// head of its own (`Approved::head`), and work that was committed in between is before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_head: Option<String>,
+    /// HEAD as lmc last saw it: when it moved, someone committed outside lmc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_seen: Option<String>,
+    /// What the human typed last: `lmc replan` takes words without a question only from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
+    /// The hash of plan.json when the planner was sent for `revise`: while the plan is still that,
+    /// the change is not in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revise_from: Option<String>,
     /// The human decision lmc is waiting on (asked with AskUserQuestion).
     #[serde(default)]
     pub pending: Option<Pending>,
@@ -503,11 +524,17 @@ pub struct Ctx {
 /// stream, with its state in `streams/<slug>.json`.
 const MAIN: &str = "state.json";
 const STREAMS: &str = "streams";
+/// The features the human set aside (`lmc shelve`): none is active, and each keeps its state.
+const SHELF: &str = "shelved";
 /// The state of the questions that are about the repository, not about one feature.
 const DESK: &str = "desk.json";
 pub const LADDER: &str = "ladder.json";
 /// The job of the desk's ledger rows. No feature has this slug.
 pub const DESK_JOB: &str = "desk";
+
+fn own_version<S: serde::Serializer>(_: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(env!("CARGO_PKG_VERSION"))
+}
 
 fn load(file: &Path) -> Option<State> {
     serde_json::from_str(&fs::read_to_string(file).ok()?).ok()
@@ -604,7 +631,11 @@ impl Ctx {
     }
 
     fn streams(&self) -> Vec<PathBuf> {
-        let mut all: Vec<PathBuf> = fs::read_dir(self.gate.join(STREAMS))
+        self.states_in(STREAMS)
+    }
+
+    fn states_in(&self, dir: &str) -> Vec<PathBuf> {
+        let mut all: Vec<PathBuf> = fs::read_dir(self.gate.join(dir))
             .into_iter()
             .flatten()
             .flatten()
@@ -627,6 +658,7 @@ impl Ctx {
         ]
         .iter()
         .any(|f| self.gate.join(f).exists())
+            || !self.states_in(SHELF).is_empty()
     }
 
     /// One feature at most, and no question of the desk: every hook event is about `state.json`.
@@ -638,6 +670,20 @@ impl Ctx {
     pub fn features(&self) -> Vec<(Ctx, State)> {
         let mut files = vec![self.main_path()];
         files.extend(self.streams());
+        self.loaded(files)
+    }
+
+    /// The features the human set aside, by slug.
+    pub fn shelved(&self) -> Vec<(Ctx, State)> {
+        self.loaded(self.states_in(SHELF))
+    }
+
+    /// Where `slug` keeps its state while it is set aside.
+    pub fn shelf(&self, slug: &str) -> Ctx {
+        self.bound(self.gate.join(SHELF).join(format!("{slug}.json")))
+    }
+
+    fn loaded(&self, files: Vec<PathBuf>) -> Vec<(Ctx, State)> {
         files
             .into_iter()
             .filter_map(|f| load(&f).map(|st| (self.bound_to(f, Some(&st)), st)))
@@ -648,6 +694,23 @@ impl Ctx {
         let mut all = self.features();
         all.retain(|(_, st)| st.phase != "done");
         all
+    }
+
+    /// Why this lmc leaves the project alone: a newer lmc wrote the state of an active feature. This
+    /// one would drop the fields it does not know.
+    pub fn newer(&self) -> Option<String> {
+        let parts =
+            |v: &str| -> Vec<u64> { v.split('.').map(|n| n.parse().unwrap_or(0)).collect() };
+        let own = env!("CARGO_PKG_VERSION");
+        let (_, st) = self
+            .active()
+            .into_iter()
+            .find(|(_, st)| parts(&st.lmc) > parts(own))?;
+        Some(format!(
+            "lmc {} wrote the state of {}, and this is lmc {own}, which must not change it. The human runs \
+             `/reload-plugins` or starts a new Claude Code session, so that the newer plugin runs",
+            st.lmc, st.title
+        ))
     }
 
     /// The finished features lmc still asks about: the keep rule is open, or the kill's lesson
@@ -707,9 +770,13 @@ impl Ctx {
     /// Remove the state file of a stream, as lmc's own write. The feature in `state.json` keeps
     /// its file: the next one takes it over.
     pub fn forget(&self) {
-        if self.file == self.main_path() {
-            return;
+        if self.file != self.main_path() {
+            self.drop_state();
         }
+    }
+
+    /// Remove the state file, as lmc's own write.
+    pub fn drop_state(&self) {
         let _lock = self.lock();
         let intact = self.hold_seal();
         let _ = fs::remove_file(&self.file);
@@ -1033,9 +1100,10 @@ impl Ctx {
     }
 
     /// The files the seal covers besides `state.json` and the ledger, where they exist: the
-    /// streams, the desk and the ladder.
+    /// streams, the features set aside, the desk and the ladder.
     fn sealed(&self) -> Vec<PathBuf> {
         let mut all = self.streams();
+        all.extend(self.states_in(SHELF));
         all.extend([DESK, LADDER].map(|f| self.gate.join(f)));
         all.retain(|p| p.exists());
         all

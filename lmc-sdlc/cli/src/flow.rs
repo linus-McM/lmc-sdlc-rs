@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PRE_APPROVAL: [&str; 3] = ["planning", "questions", "ready"];
@@ -295,6 +296,12 @@ pub(crate) fn verdict(st: &State, actions: Vec<Value>) -> Value {
     v
 }
 
+/// The ids of the answers the plan does not reflect yet.
+fn unapplied(st: &State) -> Vec<&str> {
+    let ids = st.answers.keys().filter(|k| !st.applied.contains(*k));
+    ids.map(String::as_str).collect()
+}
+
 /// The answers the planner still has to apply. An answer the plan already reflects (`st.applied`)
 /// is not sent again: every byte of a prompt enters the coordinator's context twice. A plan
 /// written from nothing (`all`) gets every answer.
@@ -334,7 +341,9 @@ fn planner_action(
          Plan file: {WORK}/{slug}/plan.json.\n{}\n",
         match mode {
             "write" => "Write plan.json from the spec and the code it touches.",
-            "fix" => "plan.json fails validation. Fix every error below and change nothing else.",
+            "fix" if unapplied(st).is_empty() => "plan.json fails validation. Fix every error below and change nothing else.",
+            "fix" => "plan.json fails validation. Fix every error below. Of the answers below, apply what the plan does not reflect yet. Change nothing else.",
+            _ if !errors.is_empty() => "Revise plan.json with Edit: apply every answer below, remove the questions and assumptions they settle, and fix every error below.",
             _ => "Revise plan.json with Edit: apply every answer below, then remove the questions and assumptions they settle.",
         }
     );
@@ -494,15 +503,49 @@ fn answered_questions(st: &State) -> usize {
 /// How an assumption question began when each assumption was asked on its own.
 const OLD_ASSUMPTION: &str = "The planner assumed: ";
 
+/// The numbers in the id of a change: `C<n>`, or `C<n>.<item>` for one item of a numbered list.
+fn change_no(id: &str) -> Option<(usize, usize)> {
+    let id = id.strip_prefix('C')?;
+    let (n, item) = id.split_once('.').unwrap_or((id, "0"));
+    Some((n.parse().ok()?, item.parse().ok()?))
+}
+
+/// The items of a change that the human wrote as a numbered list, from 1 and in order. What stands
+/// before the list goes with each of them. A text without such a list is one item.
+fn change_items(text: &str) -> Vec<String> {
+    static MARK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:^|\s)(\d{1,2})[.)]\s+").expect("a valid pattern"));
+    let mut marks: Vec<(usize, usize)> = vec![];
+    for m in MARK.captures_iter(text) {
+        if m[1].parse() == Ok(marks.len() + 1) {
+            marks.push((
+                m.get(0).map_or(0, |m| m.start()),
+                m.get(0).map_or(0, |m| m.end()),
+            ));
+        }
+    }
+    if marks.len() < 2 {
+        return vec![text.to_string()];
+    }
+    let lead = text[..marks[0].0].trim();
+    let ends = marks.iter().skip(1).map(|m| m.0).chain([text.len()]);
+    marks
+        .iter()
+        .zip(ends)
+        .map(|((_, from), to)| {
+            format!("{lead} {}", text[*from..to].trim())
+                .trim()
+                .to_string()
+        })
+        .collect()
+}
+
 /// The changes the human asked for before approval, oldest first: (`C<n>`, their words).
 fn changes(st: &State) -> Vec<(&str, &str)> {
-    let mut out: Vec<(usize, &str, &str)> = st
+    let mut out: Vec<((usize, usize), &str, &str)> = st
         .answers
         .iter()
-        .filter_map(|(k, a)| {
-            let n = k.strip_prefix('C')?.parse().ok()?;
-            Some((n, k.as_str(), a.text.as_str()))
-        })
+        .filter_map(|(k, a)| Some((change_no(k)?, k.as_str(), a.text.as_str())))
         .collect();
     out.sort();
     out.into_iter().map(|(_, k, t)| (k, t)).collect()
@@ -781,6 +824,7 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
             || fs::canonicalize(&a).is_ok_and(|c| fs::canonicalize(&spec).is_ok_and(|d| c == d))
     };
     if let Some((_, st)) = active.iter().find(|(_, st)| same(&st.spec)) {
+        refresh_shim(ctx)?;
         return Ok(json!({"ok": true, "slug": st.slug, "resumed": true,
             "message": format!("{} is the active feature; its plan loop goes on.", st.title)}));
     }
@@ -797,8 +841,6 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
                 format!("{} waits on {on}", st.title)
             })
             .collect();
-        let rung = standing.refusal(5, "More than one feature at once");
-        let rung = rung.map_or(String::new(), |r| format!(" {r}"));
         if let [(c, st)] = &mut active[..] {
             // The human asked for another spec, not for this build: the turn ends at the refusal,
             // as after a handoff, and the Stop hook does not send it into the active feature.
@@ -813,16 +855,17 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
             }
             return fail_with(
                 format!(
-                    "{} is still {doing}, and one feature is active at a time. Finish it with {with}, or tell \
-                     Claude to abandon it. {}.{rung}",
+                    "{} is still {doing}, and one feature is active at a time. {}. Finish it with {with}, tell \
+                     Claude to set it aside and go on with it later, or tell Claude to abandon it. `lmc ladder` says \
+                     when more than one can be active.",
                     st.title, waits[0]
                 ),
-                json!({"abandon": cli(st, "abandon")}),
+                json!({"shelve": cli(st, "shelve"), "abandon": cli(st, "abandon")}),
             );
         }
         return fail(format!(
-            "{} are active, and that is the limit of the ladder (`streams.max`). {}. Finish or abandon one \
-             first.{rung}",
+            "{} are active, and that is the limit of the ladder (`streams.max`). {}. Finish one, set one \
+             aside or abandon one first.",
             n(active.len(), "feature"),
             waits.join("; ")
         ));
@@ -867,6 +910,7 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
     let decision_seq = ctx
         .features()
         .iter()
+        .chain(&ctx.shelved())
         .map(|f| f.1.decision_seq)
         .max()
         .unwrap_or(0);
@@ -916,10 +960,11 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
     if active
         .iter()
         .chain(&ctx.watching())
+        .chain(&ctx.shelved())
         .any(|(_, st)| st.slug == slug)
     {
         return fail(format!(
-            "the feature `{slug}` is active or watched: name this one with `--slug <slug>`"
+            "the feature `{slug}` is active, watched or set aside: name this one with `--slug <slug>`"
         ));
     }
     // The answers were about this start. They go before the worktree: when that is refused, the human
@@ -977,47 +1022,7 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
     // such a file apart.
     st.earlier = changed_files(ctx, &st);
     ctx.save(&st)?;
-    let exe = io("locate lmc", std::env::current_exe())?;
-    // Point the shim at the launcher next to the binary, so it rebuilds after a source change.
-    let launcher = exe.with_file_name("lmc");
-    let exe = if exe.file_name().is_some_and(|n| n == "lmc-bin") && launcher.exists() {
-        launcher
-    } else {
-        exe
-    };
-    let shim = ctx.gate.join("lmc");
-    let quoted = |s: String| s.replace('\'', "'\\''");
-    // A feature in a worktree: a call made from there finds the feature in the session's checkout.
-    let home = if split
-        || active
-            .iter()
-            .any(|f| crate::worktree::split(&f.1).is_some())
-    {
-        format!(
-            "[ -n \"$LMC_ROOT\" ] || LMC_ROOT='{}'\nexport LMC_ROOT\n",
-            quoted(ctx.root.display().to_string())
-        )
-    } else {
-        String::new()
-    };
-    io(
-        "write shim",
-        fs::write(
-            &shim,
-            format!(
-                "#!/bin/sh\n{home}exec '{}' \"$@\"\n",
-                quoted(exe.display().to_string())
-            ),
-        ),
-    )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        io(
-            "chmod shim",
-            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)),
-        )?;
-    }
+    write_shim(ctx)?;
     let had_settings = ctx.root.join(".claude").join("settings.json").exists();
     let settings = crate::settings::protect(&ctx.root)?;
     // The session may read and edit the worktree's folder.
@@ -1047,6 +1052,91 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
               "worktree": prepared.report,
               "after": format!("run `{}`", cli(&st, "next --stage plan"))}),
     )
+}
+
+/// `.checkpoint/lmc`: it runs the launcher next to this binary. Returns what another version of the
+/// plugin had written there, if it was not this.
+fn write_shim(ctx: &Ctx) -> Res<Option<String>> {
+    let exe = io("locate lmc", std::env::current_exe())?;
+    // Point the shim at the launcher next to the binary, so it rebuilds after a source change.
+    let launcher = exe.with_file_name("lmc");
+    let exe = if exe.file_name().is_some_and(|n| n == "lmc-bin") && launcher.exists() {
+        launcher
+    } else {
+        exe
+    };
+    let quoted = |s: String| s.replace('\'', "'\\''");
+    // A feature in a worktree: a call made from there finds the feature in the session's checkout.
+    let split = |f: &(Ctx, State)| crate::worktree::split(&f.1).is_some();
+    let home = if ctx.features().iter().any(split) {
+        format!(
+            "[ -n \"$LMC_ROOT\" ] || LMC_ROOT='{}'\nexport LMC_ROOT\n",
+            quoted(ctx.root.display().to_string())
+        )
+    } else {
+        String::new()
+    };
+    let body = format!(
+        "#!/bin/sh\n{home}exec '{}' \"$@\"\n",
+        quoted(exe.display().to_string())
+    );
+    let shim = ctx.gate.join("lmc");
+    let before = fs::read_to_string(&shim).ok();
+    if before.as_ref() == Some(&body) {
+        return Ok(None);
+    }
+    io("write shim", fs::write(&shim, body))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        io(
+            "chmod shim",
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)),
+        )?;
+    }
+    Ok(before)
+}
+
+/// A plugin update reaches a feature in progress: its shim runs this version from now on, and the
+/// state says so, so that a session with the older plugin leaves it alone (`Ctx::newer`).
+pub fn refresh_shim(ctx: &Ctx) -> Res<()> {
+    let Some((c, st)) = ctx.active().into_iter().next() else {
+        return Ok(());
+    };
+    let Some(before) = write_shim(ctx)? else {
+        return Ok(());
+    };
+    c.save(&st)?;
+    let ran = before.lines().find_map(|l| l.strip_prefix("exec "));
+    ctx.record(
+        &st.slug,
+        "version",
+        "pass",
+        &format!(
+            "lmc {} runs this feature now; before, .checkpoint/lmc ran {}",
+            env!("CARGO_PKG_VERSION"),
+            ran.map_or("something else", |l| l.trim_end_matches(" \"$@\""))
+        ),
+        json!({}),
+    );
+    Ok(())
+}
+
+/// The planner that `lmc next` sent last and that has not ended.
+#[derive(PartialEq)]
+pub enum Planner {
+    None,
+    AtWork,
+    /// Its process is gone (`cut_off`).
+    Gone,
+}
+
+pub fn planner(ctx: &Ctx, st: &State) -> Planner {
+    match st.planner_at {
+        None => Planner::None,
+        at if cut_off(&ctx.ledger_of(&st.slug), at) => Planner::Gone,
+        _ => Planner::AtWork,
+    }
 }
 
 /// lmc's working files are not project files. List them in the clone's `.git/info/exclude`, so
@@ -1194,6 +1284,7 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
         Some("build") => st.handoff = false,
         _ => {}
     }
+    note_commits(ctx, &mut st);
     // The human paused with `lmc pause`. Only a message from them since then ends the pause; a
     // hand-back that wakes the coordinator starts nothing, and the pause is not announced again.
     if st.paused && st.phase != "done" {
@@ -1284,6 +1375,11 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
     if let Some(v) = crate::access::step(ctx, st, unplanned) {
         return Ok(v);
     }
+    let cut = planner(ctx, st) == Planner::Gone;
+    if cut {
+        // A round that was cut off is none of the planner's tries.
+        st.planner_rounds = st.planner_rounds.saturating_sub(1);
+    }
     let (plan, text) = match read_plan(ctx, st) {
         Ok(x) => x,
         Err(errs) => {
@@ -1308,12 +1404,22 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
     if !errors.is_empty() {
         st.phase = "planning".into();
         record_check(ctx, st, &text, &errors, 0, 0);
+    }
+    // The change is in the plan once a planner that was sent for it has ended and left another plan.
+    // Without a change to apply (the human only withdrew the approval) one round is enough.
+    let key = sha_str(&text);
+    let untouched = cut || st.revise_from.as_ref() == Some(&key);
+    let due = st.revise_from.is_none() || (untouched && !unapplied(st).is_empty());
+    if st.revise && due {
+        st.revise_from = Some(key);
+        return planner_round(ctx, st, "revise", &errors, &pending);
+    }
+    if !errors.is_empty() {
         return planner_round(ctx, st, "fix", &errors, &[]);
     }
-    if st.revise {
-        st.revise = false;
-        return planner_round(ctx, st, "revise", &[], &pending);
-    }
+    st.revise = false;
+    st.revise_from = None;
+    st.planner_at = None;
     // The plan is valid and no change waits: it reflects every answer whose question it no
     // longer holds. Those answers are not sent to the planner again.
     let waiting: BTreeSet<&str> = pending.iter().map(|q| q.id.as_str()).collect();
@@ -1457,6 +1563,9 @@ fn skill_diagram() -> bool {
     std::env::var("LMC_DIAGRAM").is_ok_and(|v| v == "skill")
 }
 
+/// How many errors of a plan the human is shown when the planner gives up.
+const ERRORS_SHOWN: usize = 5;
+
 fn planner_round(
     ctx: &Ctx,
     st: &mut State,
@@ -1465,11 +1574,22 @@ fn planner_round(
     pending: &[Question],
 ) -> Res<Value> {
     if st.planner_rounds >= PLANNER_CAP {
-        let detail: Vec<String> = errors
+        let mut detail: Vec<String> = errors
             .iter()
             .cloned()
             .chain(pending.iter().map(|q| format!("{} unresolved", q.id)))
             .collect();
+        if detail.is_empty() {
+            let missing = unapplied(st).into_iter();
+            detail.extend(missing.map(|id| format!("{id} is not in the plan")));
+        }
+        // The human decides what to change, and needs no list of every field.
+        if detail.len() > ERRORS_SHOWN + 1 {
+            let more = detail.split_off(ERRORS_SHOWN).len();
+            detail.push(format!(
+                "and {more} more, in the last `plan-check` row of .checkpoint/log.jsonl"
+            ));
+        }
         return Ok(verdict(
             st,
             vec![wait_human(
@@ -1481,6 +1601,7 @@ fn planner_round(
         ));
     }
     st.planner_rounds += 1;
+    st.planner_at = ctx.ledger().last().and_then(|r| r["seq"].as_u64());
     // The planner revises for answers given since the round began: the points its revision
     // raises are a new round, counted from 1.
     let answered = answered_questions(st);
@@ -1840,12 +1961,70 @@ pub(crate) fn worker_report(led: &[Value], task: &str, after: Option<u64>) -> Op
 
 /// Every file git reports as changed or new, by name, without lmc's own paths and the spec the
 /// human gave. A collapsed `dir/` entry is not a file, so untracked files are listed one by one.
+///
+/// What was committed since the first approval is part of the change too.
 fn changed_files(ctx: &Ctx, st: &State) -> Vec<String> {
     let spec = ctx.rel(std::path::Path::new(&st.spec));
-    ctx.dirty()
+    touched(ctx, st)
         .into_iter()
         .filter(|f| f != &spec && !own_path(f) && !ctx.tree.join(f).is_dir())
         .collect()
+}
+
+/// Every file of the change: what is not committed, and what was committed since the first approval,
+/// by a human or an agent. Commits that came in with a merge of the base branch are not the change's.
+pub(crate) fn touched(ctx: &Ctx, st: &State) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = ctx.dirty().into_iter().collect();
+    let Some(since) = &st.first_head else {
+        return out;
+    };
+    let names = |args: &[&str]| -> Option<BTreeSet<String>> {
+        let list = ctx.git_in(&ctx.tree, &[&["-c", "core.quotepath=false"], args].concat())?;
+        Some(
+            list.lines()
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect(),
+        )
+    };
+    let committed =
+        names(&["diff", "--name-only", "--relative", since, "HEAD"]).unwrap_or_default();
+    let range = format!("{since}..HEAD");
+    let base = st.worktree.as_ref().map(|w| format!("^{}", w.base));
+    let own = base.filter(|b| b.len() > 1).and_then(|base| {
+        names(&[
+            "log",
+            "--no-merges",
+            "--format=",
+            "--name-only",
+            "--relative",
+            &range,
+            &base,
+        ])
+    });
+    out.extend(
+        committed
+            .into_iter()
+            .filter(|f| own.as_ref().map_or(true, |own| own.contains(f))),
+    );
+    out
+}
+
+/// A commit that lmc did not make leaves a row: the ledger then says why the working tree is clean.
+fn note_commits(ctx: &Ctx, st: &mut State) {
+    let (Some(now), Some(seen)) = (ctx.head(), st.head_seen.clone()) else {
+        return;
+    };
+    if now != seen {
+        ctx.record(
+            &st.slug,
+            "commit",
+            "pass",
+            &format!("HEAD moved from {seen} to {now} outside lmc"),
+            json!({"head": now, "before": seen}),
+        );
+        st.head_seen = Some(now);
+    }
 }
 
 /// The changed files that are gone from the working tree: git reports a deletion like any change.
@@ -1955,15 +2134,15 @@ fn worker_action(
     )
 }
 
-/// The diff a read-only reviewer reads: tracked files against the approved head. A file git does
-/// not track yet is named, not copied: the reviewer reads the file itself, once, with line numbers.
-fn patch(ctx: &Ctx, st: &State, files: &[String]) -> String {
-    let base = st.approved.as_ref().and_then(|a| a.head.clone());
+/// The diff a read-only reviewer reads: tracked files against `base`, the head of an approval. A file
+/// git does not track yet is named, not copied: the reviewer reads the file itself, once, with line
+/// numbers.
+fn patch(ctx: &Ctx, base: Option<&String>, files: &[String]) -> String {
     let mut out = String::new();
     for f in files {
         let git = |args: &[&str]| ctx.git_in(&ctx.tree, args);
         let tracked = git(&["ls-files", "--error-unmatch", f]).is_some();
-        match (&base, tracked) {
+        match (base, tracked) {
             // A file the change deletes is named with its size. Its content is not copied: a
             // deletion must leave no copy of what it removed in lmc's own files.
             (Some(b), true) if !ctx.tree.join(f).exists() => {
@@ -2000,13 +2179,13 @@ fn repo_patches(ctx: &Ctx, st: &State, plan: &Plan) -> String {
             continue;
         };
         let (ctx, st) = crate::experiment::seat(ctx, st, plan, &first.id);
-        let mut files: BTreeSet<String> = ctx.dirty().into_iter().collect();
+        let mut files = touched(&ctx, &st);
         files.extend(tasks.by_ref().flat_map(|t| t.files.iter().cloned()));
         let files: Vec<String> = files.into_iter().collect();
         out += &format!(
             "=== repository {repo}, in the worktree {}\n{}",
             tree.worktree.dir,
-            patch(&ctx, &st, &files)
+            patch(&ctx, st.first_head.as_ref(), &files)
         );
     }
     out
@@ -2071,9 +2250,15 @@ fn reviewer_action(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Res<Value> {
         ),
     )?;
     let changes = dir.join(format!("{id}.patch"));
+    // FINAL judges the whole change, also what was committed before a later approval.
+    let approved = st.approved.as_ref().and_then(|a| a.head.as_ref());
+    let base = match id {
+        "FINAL" => st.first_head.as_ref().or(approved),
+        _ => approved,
+    };
     io(
         "write patch",
-        fs::write(&changes, patch(ctx, st, &files) + &others),
+        fs::write(&changes, patch(ctx, base, &files) + &others),
     )?;
     let p = format!(
         "Review {scope} of feature `{slug}`.\nTask: {task}\nChanges: {changes}\nSpec: {WORK}/{slug}/spec.md\n\
@@ -3836,6 +4021,9 @@ fn report(ctx: &Ctx, st: &State) -> Value {
         .filter(|f| !deleted.contains(f))
         .cloned()
         .partition(|f| planned.is_empty() || planned.contains(f));
+    let dirty = ctx.dirty();
+    let left = |files: &[String]| files.iter().filter(|f| dirty.contains(f)).count();
+    let committed = all.len() - left(&all);
     let are = |count: usize, what: &str| {
         if count == 1 {
             format!("1 file is {what}")
@@ -3845,19 +4033,25 @@ fn report(ctx: &Ctx, st: &State) -> Value {
     };
     let commit = if ctx.git(&["rev-parse", "--git-dir"]).is_none() {
         "This folder is not a git repository; nothing was committed.".to_string()
-    } else if all.is_empty() && earlier.is_empty() {
-        "The working tree has no uncommitted change.".to_string()
+    } else if left(&all) == 0 && earlier.is_empty() {
+        match committed {
+            0 => "The working tree has no uncommitted change.".to_string(),
+            n => format!(
+                "{} during the build, and nothing is left to commit.",
+                are(n, "committed")
+            ),
+        }
     } else {
         let mut parts = vec![];
-        if !files.is_empty() {
-            parts.push(are(files.len(), "changed or new"));
+        if left(&files) > 0 {
+            parts.push(are(left(&files), "changed or new"));
         }
-        if !deleted.is_empty() {
-            parts.push(are(deleted.len(), "deleted"));
+        if left(&deleted) > 0 {
+            parts.push(are(left(&deleted), "deleted"));
         }
-        if !other.is_empty() {
+        if left(&other) > 0 {
             parts.push(are(
-                other.len(),
+                left(&other),
                 "in no task's list (`other_files`: for example what a check wrote)",
             ));
         }
@@ -3874,7 +4068,14 @@ fn report(ctx: &Ctx, st: &State) -> Value {
         let place = crate::worktree::split(st)
             .map(|w| format!(" They are in the git worktree {}.", w.path))
             .unwrap_or_default();
-        format!("Nothing is committed: lmc never commits. {list}; review and commit them yourself.{place}")
+        let before = match committed {
+            0 => "Nothing is committed: lmc never commits.".to_string(),
+            n => format!(
+                "{} during the build, and not the rest: lmc never commits.",
+                are(n, "committed")
+            ),
+        };
+        format!("{before} {list}; review and commit them yourself.{place}")
     };
     let mut v = json!({
         "title": st.title, "abandoned": st.abandoned,
@@ -4041,21 +4242,29 @@ pub fn cmd_change(ctx: &Ctx, args: &[String]) -> Res<Value> {
 
 /// Record a change the human asked for before approval; the planner revises next.
 fn add_change(ctx: &Ctx, st: &mut State, text: &str) -> String {
-    let id = format!(
-        "C{}",
-        st.answers.keys().filter(|k| k.starts_with('C')).count() + 1
-    );
-    let seq = ctx.record(&st.slug, "change", "pass", text, json!({"question": id}));
-    st.answers.insert(
-        id.clone(),
-        Answer {
-            text: text.to_string(),
-            question: "Change the human asked for before approval".into(),
-            seq,
-            tasks: load_plan(ctx, st).ok().map(|p| baseline_of(&p).tasks),
-        },
-    );
+    let before = st.answers.keys().filter_map(|k| change_no(k)).map(|n| n.0);
+    let id = format!("C{}", before.max().unwrap_or(0) + 1);
+    let tasks = load_plan(ctx, st).ok().map(|p| baseline_of(&p).tasks);
+    let items = change_items(text);
+    // Each item of a list has an id of its own, so that the plan says where each one went.
+    for (i, item) in items.iter().enumerate() {
+        let id = match items.len() {
+            1 => id.clone(),
+            _ => format!("{id}.{}", i + 1),
+        };
+        let seq = ctx.record(&st.slug, "change", "pass", item, json!({"question": id}));
+        st.answers.insert(
+            id,
+            Answer {
+                text: item.clone(),
+                question: "Change the human asked for before approval".into(),
+                seq,
+                tasks: tasks.clone(),
+            },
+        );
+    }
     st.revise = true;
+    st.revise_from = None;
     st.held = false;
     st.hold_reason = None;
     st.phase = "planning".into();
@@ -4121,6 +4330,8 @@ const BASELINE_SHOWN_MAX: usize = 120;
 /// The key lines of the plan, and its assumptions one per line. The approval question carries them, so the human sees
 /// what they approve in the question itself, whatever Claude printed before asking.
 fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
+    /// The longest text of a change that no requirement cites.
+    const MISSING_MAX: usize = 400;
     const TASKS: usize = 6;
     const FILES: usize = 4;
     // One name throughout: the spec's heading, as in the status, the sign-off and the report.
@@ -4142,9 +4353,10 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
     );
     // After a change request the question says where the change went, so the human can check it
     // was applied without opening plan.md.
-    let mut changed = vec![];
+    let (mut missing, mut changed) = (vec![], vec![]);
     for (id, text) in changes(st) {
-        let word = Regex::new(&format!(r"\b{id}\b")).expect("an id is a valid pattern");
+        let word =
+            Regex::new(&format!(r"\b{}\b", regex::escape(id))).expect("an id is a valid pattern");
         let cited: Vec<&str> = plan
             .requirements
             .iter()
@@ -4157,6 +4369,8 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
             .filter(|t| t.req.iter().any(|r| cited.contains(&r.as_str())))
             .map(|t| t.id.as_str())
             .collect();
+        let assumed = plan.assumptions.iter().any(|a| word.is_match(a));
+        let full = clip_words(text, MISSING_MAX);
         let text = clip_words(text, 120);
         // A change that moves tasks (a split, a merge) need cite no requirement: the tasks it
         // changed show it was applied.
@@ -4164,6 +4378,8 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
         let moved: Vec<String> = st
             .answers
             .get(id)
+            // The tasks that changed do not say which item of a list changed them.
+            .filter(|_| !id.contains('.'))
             .and_then(|a| a.tasks.as_ref())
             .map(|was| {
                 let now = baseline_of(plan).tasks;
@@ -4183,11 +4399,15 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
                     .collect()
             })
             .unwrap_or_default();
+        if cited.is_empty() && moved.is_empty() && !assumed {
+            missing.push(format!(" Your change {id} ('{full}'): no requirement cites it; check plan.md before you approve."));
+            continue;
+        }
         changed.push(if cited.is_empty() && !moved.is_empty() {
             let moved: Vec<&str> = moved.iter().map(String::as_str).collect();
             format!(" Your change {id} ('{text}') {}.", moved.join(", "))
         } else if cited.is_empty() {
-            format!(" Your change {id} ('{text}'): no requirement cites it; check plan.md before you approve.")
+            format!(" Your change {id} ('{text}') is in the assumptions.")
         } else {
             format!(
                 " Your change {id} ('{text}') is in {}{}.",
@@ -4200,6 +4420,9 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
             )
         });
     }
+    // What the plan may lack comes first.
+    missing.append(&mut changed);
+    let changed = missing;
     if let Some(routing) = plan.routing() {
         s += &format!(" {routing}");
     }
@@ -4881,6 +5104,7 @@ fn withdraw(ctx: &Ctx, st: &mut State) {
     st.ejected.clear();
     st.handed.clear();
     st.revise = true;
+    st.revise_from = None;
     st.held = true;
     st.diagram = DiagramState::default();
     st.round_base = answered_questions(st);
@@ -5091,7 +5315,7 @@ pub(crate) fn finish(ctx: &Ctx, st: &mut State) {
 /// At approval the rule of every irreversible action comes into force: the PreToolUse hook
 /// enforces it from the state, and Claude Code enforces it from `.claude/settings.json`
 /// (`permissions.deny` or `permissions.ask`). Each rule is a `rule` row in the ledger.
-fn install_rules(ctx: &Ctx, st: &mut State, plan: &Plan) {
+pub(crate) fn install_rules(ctx: &Ctx, st: &mut State, plan: &Plan) {
     let parsed: Vec<(&plan::Irreversible, plan::Rule)> = plan
         .irreversible
         .iter()
@@ -5132,7 +5356,7 @@ fn install_rules(ctx: &Ctx, st: &mut State, plan: &Plan) {
 
 /// The rules go out of force: approval was withdrawn, or the feature ended. lmc takes back out
 /// of `.claude/settings.json` only what it put there.
-fn release_rules(ctx: &Ctx, st: &mut State) {
+pub(crate) fn release_rules(ctx: &Ctx, st: &mut State) {
     if st.rules.is_empty() {
         return;
     }
@@ -5175,6 +5399,15 @@ fn approve_plan(ctx: &Ctx, st: &mut State) -> Res<()> {
         plan_text: fs::read_to_string(w.join("plan.json")).ok(),
         spec_text: fs::read_to_string(w.join("spec.md")).ok(),
     });
+    let head = st.approved.as_ref().and_then(|a| a.head.clone());
+    st.head_seen = head.clone();
+    // A feature that an older lmc approved first has that head only in its ledger.
+    let led = ctx.ledger_of(&st.slug);
+    let earliest = || {
+        led.iter()
+            .find_map(|r| r["head"].as_str().map(String::from))
+    };
+    st.first_head = st.first_head.take().or_else(earliest).or(head);
     // After a replan: a passed task the new plan leaves as it was stays passed. Every other pass
     // is discarded, and the ledger says so.
     let kept = kept_tasks(st, &plan);
@@ -5303,6 +5536,8 @@ fn remove_now(ctx: &Ctx, st: &mut State) -> Res<Option<String>> {
     }
     if let Some(a) = st.approved.as_mut() {
         a.head = ctx.head();
+        st.first_head = a.head.clone();
+        st.head_seen = a.head.clone();
     }
     st.tasks = plan
         .tasks
@@ -5446,8 +5681,18 @@ pub(crate) fn confirm_ask(ctx: &Ctx, st: &mut State, kind: &str) -> Value {
         .find(|c| c.0 == kind)
         .copied()
         .unwrap_or(CONFIRM[1]);
-    // The human confirms the change they asked for too, word for word.
+    // The human confirms the change they asked for too, word for word. Claude may have written it
+    // for them, so a long one is in a file they can read whole.
     let prompt = match (kind, &st.replan_with) {
+        ("replan", Some(w)) if w.chars().count() > 300 => {
+            let file = ctx.work(st).join("change.md");
+            let _ = fs::write(&file, format!("{w}\n"));
+            format!(
+                "{prompt} Your change is long; all of it is in {}: '{}'.",
+                ctx.rel(&file),
+                plain(w, 300)
+            )
+        }
         ("replan", Some(w)) => format!("{prompt} Your change: '{}'.", plain(w, 300)),
         _ => prompt.to_string(),
     };
@@ -5462,6 +5707,19 @@ pub(crate) fn confirm_ask(ctx: &Ctx, st: &mut State, kind: &str) -> Value {
     )
 }
 
+/// True when `words` are in the human's last message, whatever its spaces and capitals.
+fn typed_by_human(st: &State, words: &str) -> bool {
+    let plain = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    st.said
+        .as_deref()
+        .is_some_and(|said| plain(said).contains(&plain(words)))
+}
+
 /// The human asks to replan or abandon; lmc confirms with them through AskUserQuestion.
 fn confirm_cmd(ctx: &Ctx, kind: &str, words: &[String]) -> Res<Value> {
     let mut st = ctx.state()?;
@@ -5473,11 +5731,12 @@ fn confirm_cmd(ctx: &Ctx, kind: &str, words: &[String]) -> Res<Value> {
     }
     if kind == "replan" {
         st.replan_with = Some(words.join(" ").trim().to_string()).filter(|w| !w.is_empty());
-        // The human wrote since the last `lmc next`, and these are their words: that is the answer.
+        // The human wrote these words since the last `lmc next`: that is the answer. Words that
+        // Claude chose are confirmed first.
         if let Some(w) = st
             .replan_with
             .clone()
-            .filter(|_| st.prompted && crate::auto::on())
+            .filter(|w| st.prompted && crate::auto::on() && typed_by_human(&st, w))
         {
             withdraw(ctx, &mut st);
             add_change(ctx, &mut st, &w);

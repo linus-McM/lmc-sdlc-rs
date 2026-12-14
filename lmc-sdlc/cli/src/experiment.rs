@@ -370,6 +370,7 @@ pub fn view<'a>(st: &'a State, plan: &Plan, task: &str) -> Cow<'a, State> {
     if let Some(a) = seen.approved.as_mut() {
         a.head = t.head.clone();
     }
+    seen.first_head = t.head.clone();
     Cow::Owned(seen)
 }
 
