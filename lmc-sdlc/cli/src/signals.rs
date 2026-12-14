@@ -481,9 +481,6 @@ pub fn cmd_revert(ctx: &Ctx, args: &[String]) -> Res<Value> {
     let [slug] = args else {
         return fail("usage: lmc revert <slug>");
     };
-    if !ctx.has_state() {
-        return fail("no feature has run here, so there is none to revert");
-    }
     // A revert is about the repository, not about the feature that runs now: the desk asks.
     let (desk, mut st) = ctx.desk();
     if st.pending.is_some() {

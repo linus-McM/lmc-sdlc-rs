@@ -15,17 +15,20 @@ stale() {
 # mid-build would leave the lock behind and block every later tool call. Gate hooks run the
 # binary that exists; the SessionStart hook (`--version`, not `hook`) builds a missing or stale
 # one, and `.checkpoint/lmc` calls rebuild a stale one. With no binary, a project without an
-# active feature (no state.json, or phase done, which an abandoned feature also has) has nothing
-# to guard; with one, PreToolUse fails closed (exit 2) and lets one command through: the build,
+# active feature (no state in state.json or streams/, or only phase done, which an abandoned feature
+# also has) has nothing to guard; with one, PreToolUse fails closed (exit 2) and lets one command through: the build,
 # exactly as the refusal names it (a plugin update in an open session starts no SessionStart). A
 # quote inside a JSON string is escaped, so no other text of the event matches. Every other hook
 # exits 0 silently: PreToolUse already said it once and stops every tool call, and a blocked Stop
 # would loop.
 if [ "$1" = hook ]; then
   [ -x "$bin" ] && exec "$bin" "$@"
-  st="${LMC_ROOT:-${CLAUDE_PROJECT_DIR:-$PWD}}/.checkpoint/state.json"
-  [ -f "$st" ] || exit 0
-  grep -q '"phase": *"done"' "$st" && exit 0
+  gate="${LMC_ROOT:-${CLAUDE_PROJECT_DIR:-$PWD}}/.checkpoint"
+  open=
+  for st in "$gate/state.json" "$gate"/streams/*.json; do
+    [ -f "$st" ] && ! grep -q '"phase": *"done"' "$st" && open=1
+  done
+  [ -n "$open" ] || exit 0
   [ "$2" = pre-tool ] || exit 0
   build="sh '$here/lmc' --version"
   case "$(cat)" in *"\"command\":\"$build\""* | *"\"command\": \"$build\""*) exit 0 ;; esac

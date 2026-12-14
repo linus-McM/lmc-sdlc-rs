@@ -75,11 +75,13 @@ pub fn wait(ctx: &Ctx, st: &State, led: &[Value]) -> Wait {
         ("the human: /lmc-sdlc:run builds it".into(), true)
     } else if !steps.is_empty() {
         (format!("the human's step {}", steps.join(", ")), true)
-    } else if building && st.unsure {
+    } else if (building || planner == Planner::AtWork) && st.unsure {
         (
-            "its session: Claude Code has started again since its agents did, so they may be gone, and \
-             /lmc-sdlc:run goes on"
-                .into(),
+            format!(
+                "its session: Claude Code has started again since its agents did, so they may be gone, and \
+                 {} goes on",
+                crate::flow::command(st)
+            ),
             false,
         )
     } else if building || planner == Planner::AtWork {
@@ -184,15 +186,28 @@ pub fn cmd_shelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
             agents.join(", ")
         ));
     }
-    if let Some(why) = uncommitted(ctx, &st) {
+    if let Some(why) = unready(ctx, &st) {
         return fail(why);
     }
     crate::flow::confirm_cmd(ctx, "shelve", &[])
 }
 
-/// Why the feature cannot be set aside yet: in the session's own checkout the next feature would build
+/// Why the feature cannot be set aside yet.
+pub fn unready(ctx: &Ctx, st: &State) -> Option<String> {
+    // Its pass would count for the code that is there when it ends.
+    ctx.verify_running()
+        .map(|_| {
+            format!(
+                "the verification of {} still runs in the background: wait until it ends",
+                st.title
+            )
+        })
+        .or_else(|| uncommitted(ctx, st))
+}
+
+/// Work that is not committed yet: in the session's own checkout the next feature would build
 /// on top of work that is not committed.
-pub fn uncommitted(ctx: &Ctx, st: &State) -> Option<String> {
+fn uncommitted(ctx: &Ctx, st: &State) -> Option<String> {
     let led = ctx.ledger_of(&st.slug);
     let begun = led.iter().any(|r| r["gate"] == "task-start");
     if !begun || crate::worktree::split(st).is_some() {
@@ -233,6 +248,7 @@ pub fn set_aside(ctx: &Ctx, mut st: State) -> Res<String> {
         json!({"phase": st.phase}),
     );
     st.head_seen = ctx.head();
+    st.branch = ctx.branch();
     ctx.shelf(&st.slug).save(&st)?;
     ctx.drop_state();
     Ok(format!(
@@ -240,6 +256,17 @@ pub fn set_aside(ctx: &Ctx, mut st: State) -> Res<String> {
          `/lmc-sdlc:run unshelve {}` goes on with it.",
         st.title, st.slug
     ))
+}
+
+/// The branch the feature was set aside on and the one its checkout is on now, when they differ. Only for
+/// approved work in a checkout that it shares, and while that branch is there.
+fn moved(ctx: &Ctx, st: &State) -> Option<(String, String)> {
+    st.base()?;
+    let then = st.branch.clone().filter(|b| b != "HEAD")?;
+    let now = ctx.branch().filter(|now| *now != then)?;
+    let name = format!("refs/heads/{then}");
+    let there = ctx.git_in(&ctx.tree, &["rev-parse", "--verify", "--quiet", &name]);
+    (crate::worktree::split(st).is_none() && there.is_some()).then_some((then, now))
 }
 
 /// `lmc unshelve`: a feature that was set aside is active again, where it stopped.
@@ -270,6 +297,13 @@ pub fn cmd_unshelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
             st.title
         ));
     }
+    if let Some((then, now)) = moved(&shelf, &st) {
+        return fail(format!(
+            "{} was set aside on the branch `{then}`, and this checkout is on `{now}`: switch to `{then}` first, so that \
+             its work does not land on the other branch",
+            st.title
+        ));
+    }
     let plan = (!crate::flow::is_pre(&st))
         .then(|| crate::flow::load_plan(&shelf, &st))
         .transpose()?;
@@ -282,9 +316,21 @@ pub fn cmd_unshelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
             files.join(", ")
         ));
     }
+    st.branch = None;
+    let mut again = "";
     if let (Some(then), Some(now)) = (st.head_seen.take(), shelf.head()) {
         // What is committed in a worktree of its own is its work, whenever that was.
         let shared = crate::worktree::split(&st).is_none();
+        let left = |f: &String| !crate::flow::own_path(f) && !st.earlier.contains(f);
+        // What passed was the code of then.
+        if (then != now || (shared && shelf.dirty().iter().any(left)))
+            && ["final_review", "signoff", crate::deliver::PHASE].contains(&st.phase.as_str())
+        {
+            st.phase = "verifying".into();
+            st.verify_seq = None;
+            st.signoffs.clear();
+            again = " Its checks run again, because the code has changed since.";
+        }
         if shared && st.base().is_some() && then != now {
             st.gaps.push((then, now.clone()));
         }
@@ -293,7 +339,9 @@ pub fn cmd_unshelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
     // The session and the agents of before are gone (`flow::cut_off`).
     st.session = None;
     st.paused = false;
-    st.handoff = false;
+    // The human runs its command when they want it to go on: until then the turn may end.
+    st.handoff = !crate::flow::is_pre(&st);
+    st.ended = false;
     ctx.record(
         &st.slug,
         "interrupt",
@@ -310,7 +358,7 @@ pub fn cmd_unshelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
     ctx.slot(&st.slug).save(&st)?;
     shelf.drop_state();
     Ok(
-        json!({"ok": true, "message": format!("{} is active again: `{}` goes on with it.", st.title, crate::flow::command(&st))}),
+        json!({"ok": true, "message": format!("{} is active again: `{}` goes on with it.{again}", st.title, crate::flow::command(&st))}),
     )
 }
 

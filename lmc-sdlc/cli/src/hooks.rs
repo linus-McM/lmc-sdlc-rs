@@ -1484,7 +1484,7 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
             json!({"task": task, "reopen": reopen, "agent_id": ev["agent_id"],
                    "findings": if findings.is_empty() { Value::Null } else { json!(findings) }}),
         );
-        return ended(ctx);
+        return ended(ctx, role);
     }
     if role == "planner" {
         if let Some(b) = oversize(
@@ -1496,7 +1496,7 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
         ) {
             return Ok(b);
         }
-        return ended(ctx);
+        return ended(ctx, role);
     }
     if role != "worker" || st.phase != "building" {
         return Ok(0);
@@ -1567,18 +1567,22 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
         ),
         json!({"task": id, "agent_id": ev["agent_id"]}),
     );
-    ended(ctx)
+    ended(ctx, role)
 }
 
 /// The agent has ended and its result is recorded: `lmc next` takes it (see `State::ended`). The
 /// state is read again, so a `lmc next` that ran meanwhile for another agent is not undone.
-fn ended(ctx: &Ctx) -> Res<i32> {
+fn ended(ctx: &Ctx, role: &str) -> Res<i32> {
     ctx.update(|st| {
         st.ended = true;
         st.ended_n += 1;
-        // The planner works alone: whichever agent ended, no planner is at work.
-        st.planner_at = None;
-        st.awaiting.remove(crate::flow::PLAN);
+        if role == "planner" {
+            st.planner_at = None;
+            st.awaiting.remove(crate::flow::PLAN);
+        } else if st.planner_at.is_some() {
+            // An agent from before a replan: the planner is still at work.
+            st.awaiting.insert(crate::flow::PLAN.into());
+        }
         true
     })?;
     Ok(0)
@@ -1773,7 +1777,7 @@ fn new_process(ev: &Value) -> bool {
     matches!(ev["source"].as_str(), Some("startup" | "resume"))
 }
 
-/// SessionStart. In a new process no agent is at work (`new_process`). The session is no longer
+/// SessionStart. In a new process no agent of that session is at work (`new_process`). The session is no longer
 /// idle, so the next message from the human writes an `interrupt` row, which says `why: restart`,
 /// and a task in progress starts again. A compaction or a `/clear` keeps the process and its
 /// agents. Prints one line when tasks on the impossible list are worth another run.
@@ -1784,11 +1788,17 @@ fn session_start(ctx: &Ctx, ev: &Value) -> Res<i32> {
             println!("{line}");
         }
         crate::flow::refresh_shim(ctx)?;
+        // Another session may still be at work with its agents. When this one takes the feature over, its
+        // `session` row says that they are gone (`note_session`).
+        let own = |st: &State| {
+            let sid = st.session.as_deref();
+            sid.is_none_or(|sid| ev["session_id"] == sid)
+        };
         for (c, mut st) in ctx.active() {
             if !std::mem::replace(&mut st.unsure, true) {
                 c.save(&st)?;
             }
-            if crate::flow::planner(&st, &c.ledger_of(&st.slug)) == Planner::AtWork {
+            if own(&st) && crate::flow::planner(&st, &c.ledger_of(&st.slug)) == Planner::AtWork {
                 c.record(
                     &st.slug,
                     "interrupt",
@@ -1802,7 +1812,7 @@ fn session_start(ctx: &Ctx, ev: &Value) -> Res<i32> {
             return Ok(0);
         }
         let mut st = ctx.state()?;
-        if st.idle || !st.restarted {
+        if own(&st) && (st.idle || !st.restarted) {
             st.idle = false;
             st.restarted = true;
             ctx.save(&st)?;

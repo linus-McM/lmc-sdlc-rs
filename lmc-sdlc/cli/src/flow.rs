@@ -1245,6 +1245,12 @@ fn files_hash(ctx: &Ctx, files: &[String]) -> String {
 // ------------------------------------------------------------------ next: the state machine
 
 pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
+    if !ctx.has_state() {
+        // No feature is active, and a question about the repository may be open.
+        if let Some(a) = desk_ask(ctx)? {
+            return Ok(verdict(&State::default(), vec![a]));
+        }
+    }
     let mut st = ctx.state()?;
     // A question that waits is answered first: the answer may be to abandon the feature.
     if st.pending.is_none() {
@@ -1292,7 +1298,7 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
     if std::mem::take(&mut st.aside) {
         note_commits(ctx, &mut st);
         // Work may have come while the question was open.
-        if let Some(why) = crate::streams::uncommitted(ctx, &st) {
+        if let Some(why) = crate::streams::unready(ctx, &st) {
             ctx.save(&st)?;
             return fail(why);
         }
@@ -2049,18 +2055,25 @@ fn changed_files(ctx: &Ctx, st: &State, dirty: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The history that is the feature's own, as diffs from one commit to another: from the first approval
+/// on, without what was committed while it was set aside (`State::gaps`). The last one has no end: it goes
+/// on to the code as it is now.
+fn stretches(st: &State) -> Vec<(&str, Option<&str>)> {
+    let Some(first) = st.base() else {
+        return vec![];
+    };
+    let starts = std::iter::once(first.as_str()).chain(st.gaps.iter().map(|g| g.1.as_str()));
+    let ends = st.gaps.iter().map(|g| Some(g.0.as_str())).chain([None]);
+    starts.zip(ends).collect()
+}
+
 /// Every file of the change: `dirty`, which is not committed, and what was committed since the first
 /// approval, whoever did it. Commits of the base branch that came in meanwhile count too: nothing that
 /// an agent can move, such as a remote branch, takes a file out of the final review. Only what was
 /// committed while the feature was set aside (`State::gaps`) is not its work.
 pub(crate) fn touched(ctx: &Ctx, st: &State, dirty: &[String]) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = dirty.iter().cloned().collect();
-    let Some(first) = st.base() else {
-        return out;
-    };
-    let starts = std::iter::once(first.as_str()).chain(st.gaps.iter().map(|g| g.1.as_str()));
-    let ends = st.gaps.iter().map(|g| g.0.as_str()).chain(["HEAD"]);
-    for (from, to) in starts.zip(ends) {
+    for (from, to) in stretches(st) {
         // A rename is a file that is gone and a new one.
         let names = [
             "diff",
@@ -2068,7 +2081,7 @@ pub(crate) fn touched(ctx: &Ctx, st: &State, dirty: &[String]) -> BTreeSet<Strin
             "--name-only",
             "--relative",
             from,
-            to,
+            to.unwrap_or("HEAD"),
         ];
         out.extend(ctx.names(&names).unwrap_or_default());
     }
@@ -2079,6 +2092,8 @@ pub(crate) fn touched(ctx: &Ctx, st: &State, dirty: &[String]) -> BTreeSet<Strin
 fn earliest_head(ctx: &Ctx, st: &State) -> Option<String> {
     let led = ctx.ledger_of(&st.slug);
     led.iter()
+        // A `commit` row can come before the approval.
+        .filter(|r| r["gate"] != "commit")
         .find_map(|r| r["head"].as_str().map(String::from))
 }
 
@@ -2209,15 +2224,15 @@ fn worker_action(
     )
 }
 
-/// The diff a read-only reviewer reads: tracked files against `base` (`State::base`). A file
+/// The diff a read-only reviewer reads: tracked files since the first approval (`stretches`). A file
 /// git does not track yet is named, not copied: the reviewer reads the file itself, once, with line
 /// numbers.
-fn patch(ctx: &Ctx, base: Option<&String>, files: &[String]) -> String {
+fn patch(ctx: &Ctx, st: &State, files: &[String]) -> String {
     let mut out = String::new();
     for f in files {
         let git = |args: &[&str]| ctx.git_in(&ctx.tree, args);
         let tracked = git(&["ls-files", "--error-unmatch", f]).is_some();
-        match (base, tracked) {
+        match (st.base(), tracked) {
             // A file the change deletes is named with its size. Its content is not copied: a
             // deletion must leave no copy of what it removed in lmc's own files.
             (Some(b), true) if !ctx.tree.join(f).exists() => {
@@ -2228,8 +2243,11 @@ fn patch(ctx: &Ctx, base: Option<&String>, files: &[String]) -> String {
                     n(lines, "line")
                 );
             }
-            (Some(b), true) => {
-                out += &git(&["diff", b.as_str(), "--", f]).unwrap_or_default();
+            (Some(_), true) => {
+                for (from, to) in stretches(st) {
+                    let range: Vec<&str> = [from].into_iter().chain(to).collect();
+                    out += &git(&[&["diff"], &range[..], &["--", f]].concat()).unwrap_or_default();
+                }
             }
             _ => match fs::read_to_string(ctx.tree.join(f)) {
                 Ok(body) => {
@@ -2260,7 +2278,7 @@ fn repo_patches(ctx: &Ctx, st: &State, plan: &Plan) -> String {
         out += &format!(
             "=== repository {repo}, in the worktree {}\n{}",
             tree.worktree.dir,
-            patch(&ctx, st.base(), &files)
+            patch(&ctx, &st, &files)
         );
     }
     out
@@ -2327,7 +2345,7 @@ fn reviewer_action(ctx: &Ctx, st: &State, plan: &Plan, id: &str) -> Res<Value> {
     let changes = dir.join(format!("{id}.patch"));
     io(
         "write patch",
-        fs::write(&changes, patch(ctx, st.base(), &files) + &others),
+        fs::write(&changes, patch(ctx, st, &files) + &others),
     )?;
     let p = format!(
         "Review {scope} of feature `{slug}`.\nTask: {task}\nChanges: {changes}\nSpec: {WORK}/{slug}/spec.md\n\
@@ -5557,10 +5575,7 @@ fn claim(ctx: &Ctx, st: &mut State, plan: &Plan, removal: bool) {
         .as_ref()
         .map(|w| w.base.clone())
         .filter(|b| !b.is_empty())
-        .or_else(|| {
-            ctx.git_in(&ctx.tree, &["rev-parse", "--abbrev-ref", "HEAD"])
-                .map(|b| b.trim().to_string())
-        });
+        .or_else(|| ctx.branch());
     let files = plan.files();
     let mut extra = json!({"files": files, "head": st.base(), "base": base});
     if removal {
@@ -5599,6 +5614,7 @@ fn remove_now(ctx: &Ctx, st: &mut State) -> Res<Option<String>> {
         a.head = ctx.head();
         st.first_head = a.head.clone();
         st.head_seen = a.head.clone();
+        st.gaps.clear();
     }
     st.tasks = plan
         .tasks

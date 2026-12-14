@@ -208,6 +208,9 @@ pub struct State {
     /// HEAD as lmc last saw it: when it moved, someone committed outside lmc.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_seen: Option<String>,
+    /// The branch its code was on when the feature was set aside, while it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// The human confirmed `lmc shelve`: the next `lmc next` sets the feature aside.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub aside: bool,
@@ -1311,6 +1314,12 @@ impl Ctx {
             .filter(|p| !p.is_empty())
             .map(String::from)
             .collect()
+    }
+
+    /// The branch the feature's code is on: `HEAD` when it is on none.
+    pub fn branch(&self) -> Option<String> {
+        self.git_in(&self.tree, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .map(|b| b.trim().to_string())
     }
 
     /// The commit the feature's code is at.

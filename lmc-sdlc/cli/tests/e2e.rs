@@ -18449,6 +18449,7 @@ fn a_feature_is_set_aside_and_goes_on_later() {
     assert_eq!(st["phase"], "building", "{st}");
     assert_eq!(st["tasks"]["T1"]["status"], "passed", "{st}");
     // T2 was cut off: it starts again, and that is no return.
+    say(&r, "/lmc-sdlc:run");
     let v = r.lmc(&["next"]);
     assert!(
         action(&v, "agent")["prompt"]
@@ -18645,7 +18646,7 @@ fn only_the_commits_of_a_feature_are_its_change() {
     r.lmc(&["next"]);
     r.write("theirs.sh", "x\n");
     commit_all(&r);
-    assert_eq!(r.lmc(&["unshelve", SLUG])["ok"], true);
+    bring_back(&r);
     r.lmc(&["next"]);
     assert!(
         rows(&ledger(&r), "commit").is_empty(),
@@ -18737,7 +18738,7 @@ fn no_push_and_no_shelf_hides_work_from_the_final_review() {
     let tree = r.tree().display().to_string();
     git(&r, &["-C", &tree, "add", "-A"]);
     git(&r, &["-C", &tree, "commit", "-q", "-m", "x"]);
-    assert_eq!(r.lmc(&["unshelve", SLUG])["ok"], true);
+    bring_back(&r);
     build_one(&r, "T1");
     assert!(work_file(&r, "review/FINAL.json").contains("sneaky.sh"));
 }
@@ -18845,6 +18846,266 @@ fn a_failed_call_of_the_code_graph_is_no_answer() {
     griller_ends(&r, "greet-in-french");
     let v = r.lmc(&["spec", "Greet in French"]);
     assert!(v.to_string().contains("did not answer the griller"), "{v}");
+}
+
+// ------------------------------------------------------------------ sessions and the shelf
+
+/// Sets the active feature aside, as the human confirms it.
+fn set_aside(r: &Repo) {
+    let v = r.lmc(&["shelve", "--stopped"]);
+    r.answer(&v, "Set it aside");
+    let v = r.lmc(&["next"]);
+    assert!(v.to_string().contains("is set aside"), "{v}");
+}
+
+/// The feature goes on, and the human then runs its command.
+fn bring_back(r: &Repo) -> Value {
+    let v = r.lmc(&["unshelve", SLUG]);
+    assert_eq!(v["ok"], true, "{v}");
+    say(r, "/lmc-sdlc:run");
+    v
+}
+
+fn saved(r: &Repo) -> Value {
+    let text = fs::read_to_string(r.root.join(".checkpoint/state.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// A second Claude Code window ends no agent of the first one. Once it drives the feature, they count
+/// as gone.
+#[test]
+fn another_session_that_starts_ends_no_agent() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    lmc_call_from(&r, "s1");
+    assert_eq!(kinds(&r.lmc(&["next"])), ["agent"]);
+    let start = json!({"session_id": "s2", "source": "startup"});
+    r.hook("session-start", start.clone());
+    assert!(waits_on(&r).contains("may be gone"), "{}", waits_on(&r));
+    say(&r, "how is it going?");
+    assert_eq!(kinds(&r.lmc(&["next"])), ["wait_human"], "one planner");
+    assert!(rows(&ledger(&r), "interrupt").is_empty());
+    lmc_call_from(&r, "s2");
+    assert_eq!(kinds(&r.lmc(&["next"])), ["agent"], "it took over");
+
+    let r = Repo::new();
+    idle_on_a_worker(&r);
+    r.hook("session-start", start);
+    say(&r, "how is it going?");
+    assert_eq!(kinds(&r.lmc(&["next"])), ["wait_human"], "one worker");
+    let led = ledger(&r);
+    assert!(rows(&led, "interrupt").is_empty(), "{led:?}");
+}
+
+/// A reviewer that ends after the human withdrew the approval says nothing about the planner.
+#[test]
+fn a_reviewer_that_ends_does_not_end_the_planner() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    assert_eq!(
+        action(&r.lmc(&["next"]), "agent")["agent"],
+        "lmc-sdlc:reviewer"
+    );
+    let v = r.lmc(&["replan", "print goodbye too"]);
+    r.answer(&v, "Replan");
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:planner", "{v}");
+    r.review("T1", "PASS", &[]);
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert_eq!(kinds(&v), ["wait_human"], "no second planner: {v}");
+    r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:planner", "last_assistant_message": "2 tasks"}),
+    );
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert_eq!(kinds(&v), ["agent"], "it left the plan as it was: {v}");
+}
+
+/// A feature that is built in the session's checkout goes on only on the branch it was set aside on:
+/// its work would land in another feature's pull request.
+#[test]
+fn a_shelved_feature_goes_on_on_its_own_branch() {
+    let r = Repo::new();
+    commit_all(&r);
+    r.approved(json!({}));
+    let home = git(&r, &["branch", "--show-current"]).trim().to_string();
+    set_aside(&r);
+    git(&r, &["switch", "-q", "-c", "feat/other"]);
+    let v = r.lmc(&["unshelve", SLUG]);
+    assert_eq!(v["ok"], false, "{v}");
+    let why = v["reason"].as_str().unwrap();
+    assert!(why.contains(&home) && why.contains("feat/other"), "{why}");
+    git(&r, &["switch", "-q", &home]);
+    bring_back(&r);
+}
+
+/// Checks that passed before the feature was set aside say nothing about code that came since.
+#[test]
+fn a_shelved_feature_is_verified_again_after_other_commits() {
+    for (other, committed) in [(false, false), (true, true), (true, false)] {
+        let r = Repo::new();
+        commit_all(&r);
+        r.approved(json!({"tier": 1, "tasks": one_task(), "checks": ["sh greet.sh"]}));
+        r.write("greet.sh", "echo hello\n");
+        assert!(is_decision(&build_one(&r, "T1")));
+        assert_eq!(saved(&r)["phase"], "signoff");
+        commit_all(&r);
+        // A verification that outlived its command, in a process that is an lmc.
+        let lmc = r._tmp.0.join("lmc");
+        fs::copy("/bin/sleep", &lmc).unwrap();
+        let mut verify = Command::new(&lmc).arg("30").spawn().unwrap();
+        r.write(
+            ".checkpoint/verify.run",
+            &json!({"pid": verify.id()}).to_string(),
+        );
+        let v = r.lmc(&["shelve", "--stopped"]);
+        verify.kill().unwrap();
+        verify.wait().unwrap();
+        assert!(v["reason"].to_string().contains("still runs"), "{v}");
+        set_aside(&r);
+        if other {
+            r.write("theirs.sh", "x\n");
+        }
+        if committed {
+            commit_all(&r);
+        }
+        let said = bring_back(&r)["message"].to_string();
+        let phase = if other { "verifying" } else { "signoff" };
+        assert_eq!(saved(&r)["phase"], phase);
+        assert_eq!(said.contains("checks run again"), other, "{said}");
+    }
+}
+
+/// What others commit is not the feature's work: before its approval, while it is set aside, also in a
+/// file it changes itself, and before its removal.
+#[test]
+fn the_commits_of_others_are_not_the_work_of_a_shelved_feature() {
+    let r = Repo::new();
+    commit_all(&r);
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({}));
+    r.to_ready();
+    set_aside(&r);
+    bring_back(&r);
+    for name in ["one.sh", "two.sh"] {
+        r.write(name, "x\n");
+        commit_all(&r);
+        r.to_ready();
+    }
+    r.write("three.sh", "x\n");
+    commit_all(&r);
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    let head = git(&r, &["rev-parse", "--short", "HEAD"]);
+    assert_eq!(saved(&r)["first_head"], head.trim());
+
+    let r = Repo::new();
+    r.write("greet.sh", "echo start\n\n\n\n\n\n\n\n\n");
+    commit_all(&r);
+    r.approved(json!({"tasks": one_task(), "checks": ["test -f spec.md"],
+                      "exposure": exposure("sh greet.sh off"), "keep": keep(Some("echo 0.09"))}));
+    set_aside(&r);
+    r.write("greet.sh", "echo start\n\n\n\n\n\n\n\n\necho theirs\n");
+    commit_all(&r);
+    bring_back(&r);
+    r.write("greet.sh", "echo hello\n\n\n\n\n\n\n\n\necho theirs\n");
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    r.lmc(&["next"]);
+    let patch = work_file(&r, "review/T1.patch");
+    assert!(patch.contains("+echo hello"), "{patch}");
+    assert!(!patch.contains("+echo theirs"), "{patch}");
+
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["verify"])["ok"], true);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    r.lmc(&["next"]);
+    assert_eq!(saved(&r)["gaps"].as_array().unwrap().len(), 1);
+    commit_all(&r);
+    say(&r, "decide the greeting now");
+    r.lmc(&["decide", SLUG]);
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "Remove now");
+    assert_eq!(saved(&r)["phase"], "building");
+    assert!(saved(&r)["gaps"].is_null(), "the removal begins here");
+}
+
+/// `lmc unshelve` makes the feature active and starts nothing: the human runs its command.
+#[test]
+fn an_unshelved_feature_waits_for_the_human() {
+    let r = Repo::new();
+    commit_all(&r);
+    r.approved(json!({}));
+    set_aside(&r);
+    assert_eq!(r.lmc(&["unshelve", SLUG])["ok"], true);
+    assert_eq!(r.hook("stop", json!({"session_id": "s1"})), json!({}));
+    assert_eq!(waits_on(&r), "the human: /lmc-sdlc:run builds it");
+    assert_eq!(kinds(&r.lmc(&["next", "--stage", "build"])), ["agent"]);
+    let h = r.hook("stop", json!({"session_id": "s1"}));
+    assert_eq!(h["decision"], "block", "the build goes on: {h}");
+}
+
+/// The human's message may be about another active feature: the command that names this one is enough.
+#[test]
+fn an_unshelved_stream_goes_on_by_its_name() {
+    let r = Repo::with_worktree();
+    two_streams(&r);
+    let slug = ["--feature", SLUG];
+    let v = r.lmc(&[&["shelve"], &slug[..]].concat());
+    r.answer(&v, "Set it aside");
+    r.lmc(&[&["next"], &slug[..]].concat());
+    assert_eq!(r.lmc(&["unshelve", SLUG])["ok"], true);
+    let v = r.lmc(&[&["next", "--stage", "build"], &slug[..]].concat());
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(v["paused"].is_null(), "{v}");
+}
+
+/// A finished feature can be reverted while no feature is active and another one is set aside.
+#[test]
+fn a_revert_needs_no_active_feature() {
+    let r = Repo::new();
+    first_feature_done(&r);
+    r.write("other.md", "# Other\n\nCut text.\n");
+    r.lmc(&["init", "other.md"]);
+    set_aside(&r);
+    let v = r.lmc(&["revert", SLUG]);
+    assert!(is_decision(&v), "{v}");
+    r.answer(&v, "Reverted");
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains("[lmc caught-"), "{v}");
+    r.answer(&v, "No check");
+    assert_eq!(rows(&ledger(&r), "revert").len(), 1);
+    assert_eq!(r.lmc(&["next"])["ok"], false, "nothing is active");
+    let empty = Repo::new();
+    assert_eq!(empty.lmc(&["revert", SLUG])["ok"], false);
+}
+
+/// With no binary the gate stays closed for a feature that has no `state.json`: the first one was set
+/// aside, and this one is a stream.
+#[test]
+fn the_launcher_guards_a_stream_without_a_binary() {
+    let p = Plugin::new();
+    p.bin(false);
+    let lmc = p.root.join("scripts/lmc");
+    let pre = || {
+        p.run(
+            &["sh", lmc.to_str().unwrap(), "hook", "pre-tool"],
+            &p.project,
+        )
+        .0
+    };
+    let streams = p.project.join(".checkpoint/streams");
+    fs::create_dir_all(&streams).unwrap();
+    assert_eq!(pre(), 0, "nothing is active");
+    fs::write(streams.join("a.json"), "{\"phase\": \"done\"}").unwrap();
+    assert_eq!(pre(), 0, "it is finished");
+    fs::write(streams.join("b.json"), "{\"phase\": \"building\"}").unwrap();
+    assert_eq!(pre(), 2);
 }
 
 // ------------------------------------------------------------------ the live view
