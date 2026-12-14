@@ -47,8 +47,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let router = Router::builder()
         .assets(AssetConfig::hosted_at(prefix.clone(), manifest))
         .with(source.watch().await)
-        .layer(guard::Guard { host, prefix })
         .layer(RuntimeLayer::new())
+        // The layer added last runs first: nothing answers before the guard.
+        .layer(guard::Guard { host, prefix })
         .page(page::home)
         .route(page::runtime)
         .route(page::clock)
