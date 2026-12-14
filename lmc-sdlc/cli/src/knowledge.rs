@@ -1207,11 +1207,7 @@ impl Run<'_> {
         if let Some(d) = known.get(rel) {
             return d.clone();
         }
-        fs::metadata(ctx.root.join(rel))
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or_else(|| self.stamp.clone(), |d| iso(d.as_secs() as i64))
+        crate::ctx::modified(&ctx.root.join(rel)).map_or_else(|| self.stamp.clone(), iso)
     }
 
     fn sources(&mut self, files: &[String]) -> Vec<Value> {

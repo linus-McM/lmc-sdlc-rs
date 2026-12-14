@@ -197,6 +197,10 @@ pub struct State {
     /// head of its own (`Approved::head`), and work that was committed in between is before that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_head: Option<String>,
+    /// Claude Code has started since the last `lmc next`. An agent sent before may have died with the
+    /// process of then, or still be at work in another session: no hook can tell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
     /// HEAD as lmc last saw it: when it moved, someone committed outside lmc.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_seen: Option<String>,
@@ -417,6 +421,19 @@ pub struct State {
 }
 
 impl State {
+    /// The commit the whole change is counted from: HEAD at the first approval. The state of an lmc
+    /// that did not keep it has the head of the last one.
+    pub fn base(&self) -> Option<&String> {
+        let last = || self.approved.as_ref()?.head.as_ref();
+        self.first_head.as_ref().or_else(last)
+    }
+
+    /// The plan has to change: the next `lmc next` sends the planner.
+    pub fn revise_again(&mut self) {
+        self.revise = true;
+        self.revise_from = None;
+    }
+
     /// Every decision lmc waits on: one pop-up can ask several.
     pub fn open(&self) -> impl Iterator<Item = &Pending> {
         self.pending.iter().chain(&self.beside)
@@ -533,7 +550,12 @@ pub const LADDER: &str = "ladder.json";
 pub const DESK_JOB: &str = "desk";
 
 fn own_version<S: serde::Serializer>(_: &str, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(env!("CARGO_PKG_VERSION"))
+    s.serialize_str(crate::VERSION)
+}
+
+/// The numbers of a version, to compare two.
+pub fn version_parts(v: &str) -> Vec<u32> {
+    v.split('.').map(|n| n.parse().unwrap_or(0)).collect()
 }
 
 fn load(file: &Path) -> Option<State> {
@@ -696,16 +718,15 @@ impl Ctx {
         all
     }
 
-    /// Why this lmc leaves the project alone: a newer lmc wrote the state of an active feature. This
-    /// one would drop the fields it does not know.
+    /// Why this lmc leaves the project alone: a newer lmc wrote the state of a feature that is active
+    /// or set aside. This one would drop the fields it does not know.
     pub fn newer(&self) -> Option<String> {
-        let parts =
-            |v: &str| -> Vec<u64> { v.split('.').map(|n| n.parse().unwrap_or(0)).collect() };
-        let own = env!("CARGO_PKG_VERSION");
+        let own = crate::VERSION;
         let (_, st) = self
             .active()
             .into_iter()
-            .find(|(_, st)| parts(&st.lmc) > parts(own))?;
+            .chain(self.shelved())
+            .find(|(_, st)| version_parts(&st.lmc) > version_parts(own))?;
         Some(format!(
             "lmc {} wrote the state of {}, and this is lmc {own}, which must not change it. The human runs \
              `/reload-plugins` or starts a new Claude Code session, so that the newer plugin runs",
@@ -1236,6 +1257,14 @@ impl Ctx {
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// The file names a git command prints, as they are on disk.
+    pub fn names(&self, args: &[&str]) -> Option<BTreeSet<String>> {
+        let all = [&["-c", "core.quotepath=false"], args].concat();
+        let out = self.git_in(&self.tree, &all)?;
+        let names = out.lines().filter(|l| !l.is_empty());
+        Some(names.map(String::from).collect())
+    }
+
     /// Every path git reports as changed, deleted or new where the feature's code is, relative
     /// to the project root, with untracked files listed one by one. Empty when the project is
     /// not a git repository.
@@ -1451,6 +1480,12 @@ pub fn epoch() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// When `p` was last changed, in seconds since the Unix epoch.
+pub fn modified(p: &Path) -> Option<i64> {
+    let at = fs::metadata(p).and_then(|m| m.modified()).ok()?;
+    Some(at.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64)
 }
 
 /// `secs` since the Unix epoch as the UTC timestamp `now` writes.

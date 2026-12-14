@@ -696,10 +696,11 @@ fn note_session(ctx: &Ctx, ev: &Value, root: &str) {
         return;
     }
     let tasks = crate::flow::in_flight(ctx, &st);
-    let open = open_question(&st, &ctx.ledger_of(&st.slug));
+    let led = ctx.ledger_of(&st.slug);
+    let open = open_question(&st, &led);
     let points = crate::flow::open_points(ctx, &st);
     let mut what = unfinished(&tasks, &open, &points);
-    if crate::flow::planner(ctx, &st) == Planner::AtWork {
+    if crate::flow::planner(&st, &led) == Planner::AtWork {
         what.push("the planner at work".into());
     }
     let detail = if what.is_empty() {
@@ -806,7 +807,9 @@ fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<Str
             .map(|why| (why, None));
     }
     let (r, in_tree) = found?;
-    if let Some(why) = crate::experiment::misplaced(ctx, st, &r) {
+    // Asked only where an edit would be refused: it starts git.
+    let apart = || ignored(ctx, if in_tree { &ctx.tree } else { &ctx.root }, &r);
+    if let Some(why) = crate::experiment::misplaced(ctx, st, &r).filter(|_| !apart()) {
         return Some((why, None));
     }
     let work = format!("{WORK}/{}/", st.slug);
@@ -838,8 +841,8 @@ fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<Str
                 None,
             ));
         }
-        if before_approval && !ignored(ctx, &ctx.tree, &r) {
-            return Some((no_code_yet(), Some(r)));
+        if before_approval && !apart() {
+            return Some((no_code_yet(), Some(r.clone())));
         }
         return wt_config(&r);
     }
@@ -856,11 +859,11 @@ fn edit_refusal(ctx: &Ctx, st: &State, ti: &Value) -> Option<(String, Option<Str
     if let Some(name) = own.iter().find(|f| r == format!("{work}{f}")) {
         return Some((format!("{name} is lmc's record: only lmc writes it"), None));
     }
-    let apart = r.starts_with(&format!("{WORK}/")) || ignored(ctx, &ctx.root, &r);
-    if before_approval && !apart {
-        return Some((no_code_yet(), Some(r)));
+    let planned = r.starts_with(&format!("{WORK}/"));
+    if before_approval && !planned && !apart() {
+        return Some((no_code_yet(), Some(r.clone())));
     }
-    if st.phase == "building" && ctx.tree != ctx.root && !apart {
+    if st.phase == "building" && ctx.tree != ctx.root && !planned && !apart() {
         return Some((
             format!(
                 "this feature is built in its git worktree, and the session's checkout stays as it is: edit {}",
@@ -1738,8 +1741,11 @@ fn session_start(ctx: &Ctx, ev: &Value) -> Res<i32> {
             println!("{line}");
         }
         crate::flow::refresh_shim(ctx)?;
-        for (c, st) in ctx.active() {
-            if crate::flow::planner(&c, &st) == Planner::AtWork {
+        for (c, mut st) in ctx.active() {
+            if !std::mem::replace(&mut st.unsure, true) {
+                c.save(&st)?;
+            }
+            if crate::flow::planner(&st, &c.ledger_of(&st.slug)) == Planner::AtWork {
                 c.record(
                     &st.slug,
                     "interrupt",

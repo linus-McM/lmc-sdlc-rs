@@ -55,14 +55,23 @@ pub fn wait(ctx: &Ctx, st: &State, led: &[Value]) -> Wait {
         .filter(|(id, t)| t.status == "in_progress" && !agents.contains(id))
         .map(|(id, _)| id.as_str())
         .collect();
-    let planner = crate::flow::planner(ctx, st);
+    let own: Vec<Value> = rows().rev().cloned().collect();
+    let planner = crate::flow::planner(st, &own);
+    let building = !agents.is_empty() || !st.awaiting.is_empty() || !st.review_sent.is_empty();
     let (what, human) = if st.held || st.paused {
         ("the human: it is paused".into(), true)
     } else if st.handoff {
         ("the human: /lmc-sdlc:run builds it".into(), true)
     } else if !steps.is_empty() {
         (format!("the human's step {}", steps.join(", ")), true)
-    } else if !agents.is_empty() || !st.awaiting.is_empty() || planner == Planner::AtWork {
+    } else if building && st.unsure {
+        (
+            "its session: Claude Code has started again since its agents did, so they may be gone, and \
+             /lmc-sdlc:run goes on"
+                .into(),
+            false,
+        )
+    } else if building || planner == Planner::AtWork {
         ("an agent at work".into(), false)
     } else if planner == Planner::Gone {
         (
@@ -70,8 +79,7 @@ pub fn wait(ctx: &Ctx, st: &State, led: &[Value]) -> Wait {
             false,
         )
     } else {
-        let command = ["/lmc-sdlc:run", "/lmc-sdlc:plan"][crate::flow::is_pre(st) as usize];
-        (format!("its session ({command})"), false)
+        (format!("its session ({})", crate::flow::command(st)), false)
     };
     Wait {
         what,
@@ -133,12 +141,9 @@ pub fn full(ctx: &Ctx) -> Option<String> {
     (active.len() >= room).then(|| {
         format!(
             "{} {} active, and only {} can be active at a time",
-            titles.join(" and "),
+            crate::flow::all_ids(&titles),
             if titles.len() == 1 { "is" } else { "are" },
-            match room {
-                1 => "one feature".to_string(),
-                n => format!("{n} features"),
-            }
+            crate::flow::n(room, "feature")
         )
     })
 }
@@ -166,7 +171,7 @@ pub fn cmd_shelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
             .keys()
             .map(|id| format!("the review of {id}")),
     );
-    if crate::flow::planner(ctx, &st) == Planner::AtWork {
+    if crate::flow::planner(&st, &ctx.ledger_of(&st.slug)) == Planner::AtWork {
         agents.push("the plan".into());
     }
     if !agents.is_empty() && !args.iter().any(|a| a == "--stopped") {
@@ -246,18 +251,15 @@ pub fn cmd_unshelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
         "the feature was set aside and goes on now: no agent of before is at work",
         json!({"why": "shelve"}),
     );
-    if let Some(w) = st.worktree.as_mut() {
-        crate::worktree::list(ctx, w)?;
-    }
+    crate::worktree::relist(ctx, &mut st)?;
     if !crate::flow::is_pre(&st) {
         let plan = crate::flow::load_plan(&shelf, &st)?;
         crate::flow::install_rules(&shelf, &mut st, &plan);
     }
     ctx.slot(&st.slug).save(&st)?;
     shelf.drop_state();
-    let command = ["/lmc-sdlc:run", "/lmc-sdlc:plan"][crate::flow::is_pre(&st) as usize];
     Ok(
-        json!({"ok": true, "message": format!("{} is active again: `{command}` goes on with it.", st.title)}),
+        json!({"ok": true, "message": format!("{} is active again: `{}` goes on with it.", st.title, crate::flow::command(&st))}),
     )
 }
 
@@ -320,13 +322,12 @@ pub fn integrate(ctx: &Ctx, st: &State) {
         return;
     };
     let git = |args: &[&str]| ctx.git_in(&ctx.tree, args);
-    let names = |out: String| -> BTreeSet<String> { out.lines().map(String::from).collect() };
     let Some(fork) = git(&["merge-base", "HEAD", base]).map(|s| s.trim().to_string()) else {
         return;
     };
     let (Some(theirs), Some(ours)) = (
-        git(&["diff", "--name-only", "--relative", &fork, base]).map(names),
-        git(&["diff", "--name-only", "--relative", &fork]).map(names),
+        ctx.names(&["diff", "--name-only", "--relative", &fork, base]),
+        ctx.names(&["diff", "--name-only", "--relative", &fork]),
     ) else {
         return;
     };

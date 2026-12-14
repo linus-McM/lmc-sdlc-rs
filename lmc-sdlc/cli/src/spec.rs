@@ -12,7 +12,7 @@
 //! they find first. The griller works from those notes, and no griller reads everything again.
 
 use crate::ctx::{
-    fail, fail_with, io, iso, now, own_home, sha_str, slugify, Ctx, Pending, Res, State,
+    fail, fail_with, io, iso, modified, now, own_home, sha_str, slugify, Ctx, Pending, Res, State,
 };
 use crate::decide::{answers_of, tagged, Ask, TAG};
 use crate::elsewhere::Permits;
@@ -1222,11 +1222,9 @@ fn session_of(book: &Book, idea: &str, name: Option<&str>) -> Res<String> {
 
 /// A file the human gave, as the griller is told of it: its path and the day it last changed.
 fn source(path: &Path) -> Res<String> {
-    let changed = fs::metadata(path).and_then(|m| m.modified());
-    let Ok(at) = changed.map(|t| t.duration_since(std::time::UNIX_EPOCH)) else {
+    let Some(at) = modified(path).filter(|_| path.is_file()) else {
         return fail(format!("{} is not a file", path.display()));
     };
-    let at = at.map_or(0, |d| d.as_secs() as i64);
     Ok(format!(
         "{} (last changed {})",
         path.display(),
@@ -1325,7 +1323,7 @@ pub fn cmd_spec(ctx: &Ctx, args: &[String]) -> Res<Value> {
         .map(|dir| folder(ctx, dir))
         .collect::<Res<_>>()?;
     // A file the human gave often says how to go on with the session it is about.
-    let text = given.iter().fold(idea.to_string(), |text, file| {
+    let text = given[..added].iter().fold(idea.to_string(), |text, file| {
         format!("{text}\n{}", fs::read_to_string(file).unwrap_or_default())
     });
     let mut plans_here = false;

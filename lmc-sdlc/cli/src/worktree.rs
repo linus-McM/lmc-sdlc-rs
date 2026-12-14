@@ -617,15 +617,25 @@ pub fn list(ctx: &Ctx, w: &mut Worktree) -> Res<()> {
 /// of every second repository, back out of the settings, if it put them there. The worktrees stay,
 /// because the human commits in them.
 pub fn release(ctx: &Ctx, st: &mut State) {
+    for w in every(st) {
+        unlist(ctx, w);
+    }
+}
+
+/// A feature that was set aside goes on: what `release` took out of the settings is there again.
+pub fn relist(ctx: &Ctx, st: &mut State) -> Res<()> {
+    every(st).try_for_each(|w| list(ctx, w))
+}
+
+/// The worktrees of the feature: its own, each variant's and each second repository's.
+fn every(st: &mut State) -> impl Iterator<Item = &mut Worktree> {
     let variants = st
         .exp
         .iter_mut()
         .flat_map(|e| e.trees.values_mut())
         .map(|t| &mut t.worktree);
     let repos = st.repos.values_mut().map(|t| &mut t.worktree);
-    for w in st.worktree.iter_mut().chain(variants).chain(repos) {
-        unlist(ctx, w);
-    }
+    st.worktree.iter_mut().chain(variants).chain(repos)
 }
 
 /// Take `w` back out of the settings, if lmc put it there.

@@ -13,7 +13,6 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::UNIX_EPOCH;
 
 pub const PHASE: &str = "deliver";
 /// Floorplan's folder: at the top of the code it maps, and ignored by git.
@@ -96,8 +95,13 @@ fn copy_map(from: &Path, to: &Path) {
 
 /// The files of the project's tasks that the build changed or made, and the ones it deleted, also
 /// where someone has committed them already.
-fn changed(ctx: &Ctx, st: &State, files: &[String]) -> (Vec<String>, Vec<String>) {
-    let touched = flow::touched(ctx, st);
+fn changed(
+    ctx: &Ctx,
+    st: &State,
+    files: &[String],
+    dirty: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let touched = flow::touched(ctx, st.worktree.as_ref(), st.base(), dirty);
     let mine = files.iter().filter(|f| touched.contains(*f)).cloned();
     mine.partition(|f| ctx.tree.join(f).exists())
 }
@@ -105,8 +109,8 @@ fn changed(ctx: &Ctx, st: &State, files: &[String]) -> (Vec<String>, Vec<String>
 /// Floorplan's "Recent work": what was asked, and for each file why the build changed it.
 fn recent_work(ctx: &Ctx, st: &State, plan: &Plan) -> Value {
     let led = ctx.ledger_of(&st.slug);
-    let (files, _) = changed(ctx, st, &plan.files());
-    let before = st.first_head.as_deref().unwrap_or("HEAD");
+    let (files, _) = changed(ctx, st, &plan.files(), &ctx.dirty());
+    let before = st.base().map_or("HEAD", String::as_str);
     let items: Vec<Value> = files
         .iter()
         .map(|f| {
@@ -163,9 +167,7 @@ fn map_action(ctx: &Ctx, st: &State, plan: &Plan) -> Value {
 /// next build refreshes it and does not start again.
 fn drawn(ctx: &Ctx, since: i64) -> Option<String> {
     let page = ctx.tree.join(MAP).join("index.html");
-    let at = fs::metadata(&page).and_then(|m| m.modified()).ok()?;
-    let at = at.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
-    if at < since {
+    if crate::ctx::modified(&page)? < since {
         return None;
     }
     if let Some(home) = main_checkout(ctx).filter(|d| *d != ctx.tree && !has_map(d)) {
@@ -440,9 +442,9 @@ pub fn cmd_deliver(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     let plan = flow::load_plan(ctx, &st)?;
     let map = st.map_at.and_then(|at| drawn(ctx, at));
     let earlier = st.delivery.take().unwrap_or_default();
-    let (mut files, mut deleted) = changed(ctx, &st, &plan.files());
-    // What is left to commit.
     let dirty = ctx.dirty();
+    let (mut files, mut deleted) = changed(ctx, &st, &plan.files(), &dirty);
+    // What is left to commit.
     let all = files.iter().chain(&deleted);
     let work: Vec<String> = all.filter(|f| dirty.contains(f)).cloned().collect();
     // A delivery that goes on finds its files committed already.

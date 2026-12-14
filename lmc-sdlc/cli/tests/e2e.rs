@@ -18078,7 +18078,6 @@ fn a_change_to_a_plan_with_errors_is_one_revision() {
         .collect();
     r.plan(json!({"requirements": bad}));
     r.lmc(&["change", "print goodbye too"]);
-    let prompt = |v: &Value| action(v, "agent")["prompt"].as_str().unwrap().to_string();
     let p = prompt(&r.lmc(&["next"]));
     assert!(p.contains("Revise plan.json"), "{p}");
     assert!(p.contains("\nErrors:\n- "), "{p}");
@@ -18176,15 +18175,9 @@ fn work_committed_by_hand_stays_in_the_final_review() {
             "checks": ["sh a.sh"]})
     };
     r.approved(plan("test -f b.sh", "Add greeting"));
-    let passes = |id: &str| {
-        r.lmc(&["next"]);
-        assert_eq!(r.lmc(&["task", "check", id])["ok"], true, "{id}");
-        r.lmc(&["next"]);
-        r.review(id, "PASS", &[]);
-    };
     r.write("a.sh", "echo hello\n");
-    passes("T1");
     r.lmc(&["next"]);
+    passes(&r, "T1");
     commit_all(&r);
     let c = r.lmc(&["replan"]);
     r.answer(&c, "Replan");
@@ -18205,9 +18198,9 @@ fn work_committed_by_hand_stays_in_the_final_review() {
     let v = r.to_ready();
     r.answer(&v, "Approve");
     r.write("b.sh", "echo bye\n");
-    passes("T2");
-    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["status"], "passed");
     r.lmc(&["next"]);
+    passes(&r, "T2");
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["status"], "passed");
     assert_eq!(r.lmc(&["verify"])["ok"], true);
     r.lmc(&["next"]);
     let patch = work_file(&r, "review/FINAL.patch");
@@ -18234,11 +18227,9 @@ fn work_committed_by_hand_is_delivered() {
     r.hands_off_to_build(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
     r.write_tree("greet.sh", "echo hello\n");
     passes(&r, "T1");
-    for args in [&["add", "greet.sh"][..], &["commit", "-q", "-m", "by hand"]] {
-        let mut c = Command::new("git");
-        c.current_dir(r.tree()).args(args);
-        assert!(c.status().unwrap().success());
-    }
+    let tree = r.tree().display().to_string();
+    git(&r, &["-C", &tree, "add", "greet.sh"]);
+    git(&r, &["-C", &tree, "commit", "-q", "-m", "by hand"]);
     r.lmc(&["verify"]);
     r.lmc(&["next"]);
     r.review("FINAL", "PASS", &[]);
@@ -18302,14 +18293,8 @@ fn a_replan_in_words_the_human_did_not_type_is_confirmed() {
     let mut r = Repo::new();
     r.approved(json!({}));
     r.auto = true;
-    let say = |text: &str| {
-        r.hook("prompt", json!({"session_id": "s", "prompt": text}));
-    };
-    r.hook(
-        "pre-tool",
-        json!({"tool_name": "Bash", "session_id": "s", "tool_input": {"command": ".checkpoint/lmc next"}}),
-    );
-    say("yes, replan it");
+    lmc_call_from(&r, "s1");
+    say(&r, "yes, replan it");
     let long = format!("greet in French{}", " and in Dutch".repeat(40));
     let c = r.lmc(&["replan", &long]);
     assert!(is_decision(&c), "{c}");
@@ -18317,7 +18302,7 @@ fn a_replan_in_words_the_human_did_not_type_is_confirmed() {
     assert_eq!(work_file(&r, "change.md").trim(), long);
     r.answer(&c, "Keep going");
     assert_eq!(r.lmc(&["status"])["phase"], "building");
-    say("Please greet  in\nFrench.");
+    say(&r, "Please greet  in\nFrench.");
     assert!(kinds(&r.lmc(&["replan", "greet in French"])).is_empty());
     assert_eq!(r.lmc(&["status"])["phase"], "planning");
 }
@@ -18393,10 +18378,7 @@ fn a_feature_is_set_aside_and_goes_on_later() {
         "irreversible": [{"action": "push the tag", "rule": "deny Bash(git push --tags:*)", "task": null}]}));
     r.write("a.sh", "echo hello\n");
     r.lmc(&["next"]);
-    r.lmc(&["task", "check", "T1"]);
-    r.lmc(&["next"]);
-    r.review("T1", "PASS", &[]);
-    r.lmc(&["next"]);
+    passes(&r, "T1");
     let rule = || {
         fs::read_to_string(r.root.join(".claude/settings.json"))
             .unwrap()
@@ -18426,6 +18408,12 @@ fn a_feature_is_set_aside_and_goes_on_later() {
     );
     assert_eq!(deny_of(&h), "deny");
 
+    // A plugin update reaches the project while nothing is active: the shim is what unshelves.
+    let shim = r.root.join(".checkpoint/lmc");
+    let own = fs::read_to_string(&shim).unwrap();
+    fs::write(&shim, OLD_SHIM).unwrap();
+    r.hook("session-start", json!({"source": "startup"}));
+    assert_eq!(fs::read_to_string(&shim).unwrap(), own);
     refused(&["init", "spec.md"], "set aside");
     r.write("other.md", "# Other\n\nCut text.\n");
     assert_eq!(r.lmc(&["init", "other.md"])["ok"], true);
@@ -18516,7 +18504,7 @@ fn a_spec_session_says_that_its_plan_has_to_wait() {
     let v = r.lmc(&["spec", "Greet in French"]);
     let said = v["message"].as_str().unwrap();
     assert!(
-        said.starts_with("Add greeting is active, and only one feature can be active at a time."),
+        said.starts_with("Add greeting is active, and only 1 feature can be active at a time."),
         "{said}"
     );
     assert!(said.contains("A griller reads"), "{said}");
@@ -18525,4 +18513,26 @@ fn a_spec_session_says_that_its_plan_has_to_wait() {
         !v["message"].as_str().unwrap().contains("is active"),
         "said once: {v}"
     );
+}
+
+/// Finding 6: a worker from before Claude Code started again is not said to be at work, until
+/// `lmc next` has dealt with it.
+#[test]
+fn a_worker_from_before_a_restart_may_be_gone() {
+    let r = Repo::new();
+    idle_on_a_worker(&r);
+    assert_eq!(waits_on(&r), "an agent at work");
+    r.hook(
+        "session-start",
+        json!({"session_id": "s2", "source": "startup"}),
+    );
+    say(&r, "what is left?");
+    let said = waits_on(&r);
+    assert!(said.contains("so they may be gone"), "{said}");
+    lmc_call_from(&r, "s2");
+    assert_eq!(
+        action(&r.lmc(&["next"]), "agent")["agent"],
+        "lmc-sdlc:worker"
+    );
+    assert_eq!(waits_on(&r), "an agent at work");
 }
