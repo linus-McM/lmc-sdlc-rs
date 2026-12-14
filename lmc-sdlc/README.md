@@ -346,7 +346,7 @@ The plugin adds no project policy, isolation or Code Mode. Set up CHECKPOINT §5
 ## Develop
 
 ```sh
-(cd cli && cargo test)                     # 396 end-to-end tests and 13 unit tests; human answers replay the hook event
+(cd cli && cargo test)                     # 398 end-to-end tests and 13 unit tests; human answers replay the hook event
 cargo clippy --workspace --all-targets -- -D warnings   # `cli/` and `view/`: one version, one Rust version, one lockfile
 scripts/lmc --version                      # rebuilds scripts/lmc-bin if cli/ changed
 claude plugin validate lmc-sdlc

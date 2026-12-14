@@ -237,10 +237,10 @@ fn main() {
                 let ctx = Ctx::discover();
                 // `knowledge` reads and writes nothing under `.checkpoint/`, and `view` only reads.
                 let free = ["init", "status", "next", "knowledge", "view"].contains(&name);
-                let newer = ctx
-                    .newer()
-                    .filter(|_| !["status", "knowledge", "view"].contains(&name));
-                let verdict = match ctx.broken_seal().filter(|_| !free) {
+                let newer = (!["status", "knowledge", "view"].contains(&name))
+                    .then(|| ctx.newer())
+                    .flatten();
+                let verdict = match (!free).then(|| ctx.broken_seal()).flatten() {
                     _ if newer.is_some() => json!({"ok": false, "reason": newer}),
                     Some(why) => {
                         json!({"ok": false, "reason": format!("{why}; run `lmc next` so the human can decide")})

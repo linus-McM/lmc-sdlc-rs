@@ -1852,7 +1852,7 @@ pub fn run(name: &str) -> i32 {
     }
     match name {
         "subagent-start" => {
-            crate::view::agent_began(&ctx, &ev);
+            crate::view::agent_began(&bind(ctx, &ev).0, &ev);
             return 0;
         }
         "subagent-stop" => crate::view::agent_ended(&ctx, &ev),

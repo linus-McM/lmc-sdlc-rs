@@ -665,7 +665,7 @@ impl Ctx {
         self.states_in(STREAMS)
     }
 
-    fn states_in(&self, dir: &str) -> Vec<PathBuf> {
+    pub fn states_in(&self, dir: &str) -> Vec<PathBuf> {
         let mut all: Vec<PathBuf> = fs::read_dir(self.gate.join(dir))
             .into_iter()
             .flatten()

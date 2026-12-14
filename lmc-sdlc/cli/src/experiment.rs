@@ -386,7 +386,7 @@ fn variant_dirs(st: &State) -> impl Iterator<Item = &str> {
 }
 
 /// The worktrees of the feature besides its own: its variants', and its second repositories'.
-fn dirs(st: &State) -> impl Iterator<Item = &str> {
+pub fn dirs(st: &State) -> impl Iterator<Item = &str> {
     variant_dirs(st).chain(st.repos.values().map(|t| t.worktree.dir.as_str()))
 }
 

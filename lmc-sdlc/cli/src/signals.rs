@@ -32,6 +32,8 @@ pub struct Feature {
     verified: Option<i64>,
     done: Option<i64>,
     pub abandoned: bool,
+    /// When it was finished or abandoned.
+    pub ended: Option<i64>,
     reverted: bool,
     /// When its keep decision is overdue, while it is watching.
     overdue: Option<i64>,
@@ -141,8 +143,14 @@ pub fn features(led: &[Value]) -> Vec<Feature> {
             "wt-gate" => f.gated = pass,
             "baseline" => f.baseline = pass,
             "replan" => f.verified = None,
-            "done" if pass => f.done = ts,
-            "abandon" => f.abandoned = true,
+            "done" if pass => {
+                f.done = ts;
+                f.ended = ts;
+            }
+            "abandon" => {
+                f.abandoned = true;
+                f.ended = ts;
+            }
             "revert" => {
                 f.reverted = true;
                 f.check = r["check"].as_str().map(String::from);

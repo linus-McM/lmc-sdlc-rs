@@ -18849,7 +18849,7 @@ fn a_failed_call_of_the_code_graph_is_no_answer() {
 
 // ------------------------------------------------------------------ the live view
 
-/// What the page shows, and the ids of the worktrees by their folder.
+/// What the page shows.
 fn view(r: &Repo) -> Value {
     let v = r.lmc(&["view", "--json"]);
     assert_eq!(v["ok"], true, "{v}");
@@ -18876,10 +18876,9 @@ fn the_view_shows_the_tasks_and_every_feature_that_ended() {
         (&json!("building"), &json!(false), &json!("lmc")),
         "{f}"
     );
-    let start = rows(&ledger(&r), "task-start")[0]["ts"].clone();
     let tasks = f["tasks"].as_array().unwrap();
     assert_eq!(tasks[0]["status"], "in_progress", "{f}");
-    assert!(tasks[0]["since"].is_i64() && start.is_string(), "{f}");
+    assert!(tasks[0]["since"].is_i64(), "{f}");
     assert_eq!(tasks[1]["status"], "pending", "{f}");
     assert!(tasks[1]["since"].is_null(), "{f}");
 
@@ -19007,4 +19006,55 @@ fn the_view_opens_the_server_that_answers_at_its_address() {
     let v = last_json(&lmc(&["view"]));
     assert_eq!(v["running"], false, "another program has the port: {v}");
     answers.join().unwrap();
+}
+
+/// The page is read every second: it never waits for the lock of a hook that writes, nor holds it.
+#[test]
+fn the_view_takes_no_lock() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.write(".checkpoint/.lock", "");
+    let began = std::time::Instant::now();
+    view(&r);
+    assert!(began.elapsed().as_secs() < 3, "{:?}", began.elapsed());
+}
+
+/// The agents of a feature in a worktree of its own are on that worktree's row, though the session
+/// and the state are in the main checkout.
+#[test]
+fn the_view_shows_an_agent_where_its_feature_is_built() {
+    let r = Repo::with_worktree();
+    r.approved(json!({}));
+    let folder = r._tmp.0.join("session/subagents/workflows/wf_1");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("agent-a1.jsonl"), "").unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(600);
+    let file = fs::File::options()
+        .write(true)
+        .open(folder.join("agent-a1.jsonl"))
+        .unwrap();
+    file.set_modified(later).unwrap();
+    r.hook(
+        "subagent-start",
+        json!({"session_id": "s1", "agent_id": "a1", "agent_type": "lmc-sdlc:worker",
+               "transcript_path": r._tmp.0.join("session.jsonl")}),
+    );
+    let v = view(&r);
+    let tree = r.tree().canonicalize().unwrap();
+    for w in v["worktrees"].as_array().unwrap() {
+        let here = w["path"] == tree.display().to_string();
+        assert_eq!(
+            w["agents"].as_array().unwrap().len(),
+            usize::from(here),
+            "{v}"
+        );
+        if here {
+            // The transcript of a workflow's agent is in a folder of the workflow.
+            let a = &w["agents"][0];
+            assert!(
+                a["seen"].as_i64() > a["started"].as_i64().map(|s| s + 300),
+                "{v}"
+            );
+        }
+    }
 }

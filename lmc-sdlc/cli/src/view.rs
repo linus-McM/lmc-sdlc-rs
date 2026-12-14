@@ -3,8 +3,8 @@
 //! that the page can say when one was last heard of.
 
 use crate::ctx::{
-    clip_words, epoch, fail, io, modified, own_home, run_shell, secs, sha_str, tail, Ctx, Res,
-    State,
+    clip_words, epoch, fail, io, last, modified, own_home, run_shell, secs, sha_str, tail, Ctx,
+    Res, State,
 };
 use crate::signals::span;
 use serde::{Deserialize, Serialize};
@@ -38,10 +38,19 @@ pub fn cmd_view(ctx: &Ctx, args: &[String]) -> Res<Value> {
 
 // ------------------------------------------------------------------ the server
 
-/// Where the server of the repository writes its address: one server shows every worktree.
-fn record(ctx: &Ctx) -> PathBuf {
-    let repo = crate::repos::common(ctx, &ctx.root).unwrap_or_else(|| ctx.root.clone());
-    own_home(SERVERS).join(format!("{}.json", id(&repo)))
+/// The project's folder in the main checkout, which is there as long as the repository is. A project
+/// that only another worktree has is in the first one that has it.
+fn home(ctx: &Ctx) -> PathBuf {
+    crate::worktree::checkouts(ctx, &ctx.root)
+        .into_iter()
+        .map(|(dir, _)| dir)
+        .find(|dir| dir.is_dir())
+        .unwrap_or_else(|| ctx.root.clone())
+}
+
+/// Where the server of the project at `home` writes its address: one server shows every worktree.
+fn record(home: &Path) -> PathBuf {
+    own_home(SERVERS).join(format!("{}.json", id(home)))
 }
 
 /// A short name for a folder, for an address or a file name.
@@ -93,7 +102,7 @@ fn viewer() -> Res<PathBuf> {
 
 /// Opens the page when its server runs. Otherwise builds the server, for `lmc view serve`.
 fn open(ctx: &Ctx) -> Res<Value> {
-    let Some(mut url) = running(&record(ctx)) else {
+    let Some(mut url) = running(&record(&home(ctx))) else {
         viewer()?;
         return Ok(json!({"ok": true, "running": false}));
     };
@@ -108,15 +117,11 @@ fn open(ctx: &Ctx) -> Res<Value> {
 
 /// Runs the server in place of this process, so that whoever stops the command stops the server.
 fn serve(ctx: &Ctx) -> Res<Value> {
-    let record = record(ctx);
+    let root = home(ctx);
+    let record = record(&root);
     if let Some(url) = running(&record) {
         return Ok(json!({"ok": true, "message": format!("The live view runs already: {url}")}));
     }
-    // The main checkout is there as long as the repository is.
-    let root = crate::worktree::checkouts(ctx, &ctx.root)
-        .into_iter()
-        .next()
-        .map_or_else(|| ctx.root.clone(), |(dir, _)| dir);
     io("create ~/.lmc/view", fs::create_dir_all(own_home(SERVERS)))?;
     let mut server = Command::new(viewer()?);
     server
@@ -145,14 +150,21 @@ fn snapshot(ctx: &Ctx) -> Value {
         places.push((ctx.root.clone(), None));
     }
     let name = places[0].0.file_name().map(|n| n.to_string_lossy());
-    let (mut worktrees, mut features) = (vec![], vec![]);
-    for (dir, branch) in places.iter().filter(|(dir, _)| dir.is_dir()) {
-        let c = Ctx::at(dir.clone());
-        worktrees.push(
-            json!({"id": id(&c.root), "path": c.root, "branch": branch, "agents": agents(&c)}),
-        );
-        features.extend(features_of(&c));
-    }
+    let all: Vec<(Ctx, &Option<String>)> = places
+        .iter()
+        .filter(|(dir, _)| dir.is_dir())
+        .map(|(dir, branch)| (Ctx::at(dir.clone()), branch))
+        .collect();
+    let agents: Vec<Agent> = all.iter().flat_map(|(c, _)| agents(c)).collect();
+    let worktrees: Vec<Value> = all
+        .iter()
+        .map(|(c, branch)| {
+            let here = agents.iter().filter(|a| a.tree == c.root);
+            json!({"id": id(&c.root), "path": c.root, "branch": branch,
+                   "agents": here.map(Agent::shown).collect::<Vec<_>>()})
+        })
+        .collect();
+    let mut features: Vec<Value> = all.iter().flat_map(|(c, _)| features_of(c)).collect();
     features.sort_by_key(|f| Reverse(f["started"].as_i64()));
     json!({"ok": true, "repo": name, "worktrees": worktrees, "features": features})
 }
@@ -170,8 +182,7 @@ fn features_of(c: &Ctx) -> Vec<Value> {
         all.push(feature(&fc, &st, &led, shelved));
     }
     for f in past {
-        let rows = || led[f.first..].iter().filter(|r| r["job"] == f.job.as_str());
-        let Some(end) = rows().find(|r| r["gate"] == "done" || r["gate"] == "abandon") else {
+        let Some(ended) = f.ended else {
             continue;
         };
         let st = State {
@@ -182,7 +193,7 @@ fn features_of(c: &Ctx) -> Vec<Value> {
         all.push(json!({
             "slug": f.job, "title": if title.is_empty() { &f.job } else { &title },
             "state": if f.abandoned { "abandoned" } else { "finished" }, "over": true,
-            "at": [id(&c.root)], "started": ts(&led[f.first]), "ended": ts(end),
+            "at": [id(&c.root)], "started": ts(&led[f.first]), "ended": ended,
         }));
     }
     all
@@ -201,13 +212,9 @@ fn feature(c: &Ctx, st: &State, led: &[Value], shelved: bool) -> Value {
         let w = crate::streams::wait(c, st, led);
         json!({"on": w.what, "owner": w.owner(), "since": w.since})
     });
-    let more = st.exp.iter().flat_map(|e| e.trees.values());
-    let trees = more
-        .chain(st.repos.values())
-        .map(|t| Path::new(&t.worktree.dir));
     let at: Vec<String> = [c.root.as_path(), c.tree.as_path()]
         .into_iter()
-        .chain(trees)
+        .chain(crate::experiment::dirs(st).map(Path::new))
         .map(id)
         .collect();
     let plan = crate::flow::load_plan(c, st).unwrap_or_default();
@@ -237,16 +244,14 @@ fn task(st: &State, own: &[Value], t: &crate::plan::Task) -> Value {
         .and_then(|s| s.start)
         .and_then(|seq| own.iter().find(|r| r["seq"] == seq))
         .and_then(ts);
-    let last = |gate: Option<&str>| {
-        own.iter()
-            .rev()
-            .find(|r| r["task"] == t.id.as_str() && gate.is_none_or(|g| r["gate"] == g))
-            .and_then(ts)
-    };
     let since = match status {
-        "passed" => last(Some("task-done")),
+        "passed" => last(own, "task-done", &t.id, None).and_then(ts),
         "in_progress" => started,
-        _ => last(None),
+        _ => own
+            .iter()
+            .rev()
+            .find(|r| r["task"] == t.id.as_str())
+            .and_then(ts),
     };
     let took = started.zip(since).filter(|_| status == "passed");
     json!({
@@ -263,6 +268,8 @@ fn task(st: &State, own: &[Value], t: &crate::plan::Task) -> Value {
 struct Agent {
     kind: String,
     session: String,
+    /// Where the code of its feature is: the session may be in another checkout.
+    tree: PathBuf,
     /// It grows while the agent works.
     transcript: PathBuf,
     started: i64,
@@ -272,7 +279,23 @@ struct Agent {
 impl Agent {
     /// When the agent was last heard of.
     fn seen(&self) -> i64 {
-        modified(&self.transcript).map_or(self.started, |at| at.max(self.started))
+        modified(&self.transcript)
+            .or_else(|| modified(&self.in_workflow()?))
+            .map_or(self.started, |at| at.max(self.started))
+    }
+
+    /// The transcript of an agent that a workflow started: in the workflow's own folder.
+    fn in_workflow(&self) -> Option<PathBuf> {
+        let flows = self.transcript.parent()?.join("workflows");
+        let name = self.transcript.file_name()?;
+        let mut all = fs::read_dir(flows).ok()?.flatten();
+        all.find_map(|e| Some(e.path().join(name)).filter(|p| p.exists()))
+    }
+
+    /// What the page shows. The minute it was last heard of is enough, because the page changes only when
+    /// the snapshot does. It is rounded up: no agent is quiet before it is.
+    fn shown(&self) -> Value {
+        json!({"kind": self.kind, "started": self.started, "seen": (self.seen() + 59) / 60 * 60})
     }
 
     /// It ended, and wrote no more: a hook can send an agent back to work when it stops.
@@ -285,8 +308,10 @@ fn read_agent(file: &Path) -> Option<Agent> {
     serde_json::from_str(&fs::read_to_string(file).ok()?).ok()
 }
 
+/// By rename, so that a reader finds a whole record.
 fn write_agent(file: &Path, agent: &Agent) {
-    let _ = fs::write(file, json!(agent).to_string());
+    let tmp = file.with_extension("tmp");
+    let _ = fs::write(&tmp, json!(agent).to_string()).and_then(|()| fs::rename(&tmp, file));
 }
 
 fn agent_file(ctx: &Ctx, ev: &Value) -> Option<PathBuf> {
@@ -294,37 +319,34 @@ fn agent_file(ctx: &Ctx, ev: &Value) -> Option<PathBuf> {
     Some(ctx.gate.join(AGENTS).join(format!("{id}.json")))
 }
 
-fn agent_files(ctx: &Ctx) -> impl Iterator<Item = PathBuf> {
-    let dir = fs::read_dir(ctx.gate.join(AGENTS));
-    dir.into_iter().flatten().flatten().map(|e| e.path())
-}
-
-/// The agents that have not ended, the oldest first. The minute an agent was last heard of is enough:
-/// the page changes only when the snapshot does.
-fn agents(ctx: &Ctx) -> Vec<Value> {
-    let mut all: Vec<Agent> = agent_files(ctx)
+/// The agents of the sessions in this checkout that have not ended, the oldest first.
+fn agents(ctx: &Ctx) -> Vec<Agent> {
+    let mut all: Vec<Agent> = ctx
+        .states_in(AGENTS)
+        .into_iter()
         .filter_map(|f| read_agent(&f))
         .filter(|a| !a.over())
         .collect();
     all.sort_by_key(|a| a.started);
-    all.iter()
-        .map(|a| json!({"kind": a.kind, "started": a.started, "seen": a.seen() / 60 * 60}))
-        .collect()
+    all
 }
 
-/// SubagentStart.
+/// SubagentStart. `ctx` is bound to the feature the session works on.
 pub fn agent_began(ctx: &Ctx, ev: &Value) {
     let (Some(file), Some(transcript)) = (agent_file(ctx, ev), crate::hooks::agent_transcript(ev))
     else {
         return;
     };
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let building = ctx.state().is_ok_and(|st| st.phase != "done");
+    let tree = if building { &ctx.tree } else { &ctx.root };
     let _ = fs::create_dir_all(ctx.gate.join(AGENTS));
     write_agent(
         &file,
         &Agent {
             kind: text(&ev["agent_type"]),
             session: text(&ev["session_id"]),
+            tree: tree.canonicalize().unwrap_or_else(|_| ctx.root.clone()),
             transcript,
             started: epoch(),
             ended: None,
@@ -346,7 +368,7 @@ pub fn agent_ended(ctx: &Ctx, ev: &Value) {
 /// SessionStart of a new process: the agents the session had are gone with the process before. Those
 /// of another session may be at work, unless nothing was heard of them for a day.
 pub fn session_began(ctx: &Ctx, ev: &Value) {
-    for file in agent_files(ctx) {
+    for file in ctx.states_in(AGENTS) {
         let keep = read_agent(&file).is_some_and(|a| {
             !a.over() && a.session != ev["session_id"] && epoch() - a.seen() < DAY
         });
