@@ -101,7 +101,7 @@ fn changed(
     files: &[String],
     dirty: &[String],
 ) -> (Vec<String>, Vec<String>) {
-    let touched = flow::touched(ctx, st.worktree.as_ref(), st.base(), dirty);
+    let touched = flow::touched(ctx, st, dirty);
     let mine = files.iter().filter(|f| touched.contains(*f)).cloned();
     mine.partition(|f| ctx.tree.join(f).exists())
 }

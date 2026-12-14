@@ -148,22 +148,15 @@ pub fn full(ctx: &Ctx) -> Option<String> {
     })
 }
 
-/// `lmc shelve`: the human sets the feature aside, and another one can start. Its answers, its
-/// approval and its passed tasks stay. Only a message the human typed since the last `lmc next`
-/// allows it, as for `lmc pause`.
+/// `lmc shelve`: asks the human whether to set the feature aside, so that another one can start. No
+/// gate guards it then, so only their answer does it (`set_aside`).
 pub fn cmd_shelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
-    let mut st = ctx.state()?;
+    let st = ctx.state()?;
     if st.phase == "done" {
         return fail(format!(
             "{} is finished: there is nothing to set aside",
             st.title
         ));
-    }
-    if !st.prompted {
-        return fail(
-            "lmc sets a feature aside only when the human asks, and the human has written nothing since the last \
-             `lmc next`",
-        );
     }
     let mut agents = crate::flow::in_flight(ctx, &st);
     agents.extend(
@@ -183,9 +176,21 @@ pub fn cmd_shelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
     }
     // In the session's own checkout the next feature would build on top of what is not committed.
     if crate::worktree::split(&st).is_none() {
-        let files = crate::flow::load_plan(ctx, &st).map_or(vec![], |p| p.files());
+        let plan = crate::flow::load_plan(ctx, &st).unwrap_or_default();
         let dirty = ctx.dirty();
-        let left: Vec<String> = files.into_iter().filter(|f| dirty.contains(f)).collect();
+        // Only a task that started has changed something.
+        let begun = |t: &&crate::plan::Task| st.tasks.get(&t.id).is_some_and(|s| s.start.is_some());
+        let files: BTreeSet<&String> = plan
+            .tasks
+            .iter()
+            .filter(begun)
+            .flat_map(|t| &t.files)
+            .collect();
+        let left: Vec<String> = files
+            .into_iter()
+            .filter(|f| dirty.contains(f))
+            .cloned()
+            .collect();
         if !left.is_empty() {
             return fail(format!(
                 "{} is built in this checkout, and {} not committed: {}. Commit first, so that the next feature does \
@@ -196,6 +201,12 @@ pub fn cmd_shelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
             ));
         }
     }
+    crate::flow::confirm_cmd(ctx, "shelve", &[])
+}
+
+/// The human set the feature aside: its answers, its approval and its passed tasks stay. Returns what
+/// they read.
+pub fn set_aside(ctx: &Ctx, mut st: State) -> Res<String> {
     crate::flow::release_rules(ctx, &mut st);
     crate::worktree::release(ctx, &mut st);
     ctx.record(
@@ -205,11 +216,14 @@ pub fn cmd_shelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
         "the human set the feature aside",
         json!({"phase": st.phase}),
     );
+    st.head_seen = ctx.head();
     ctx.shelf(&st.slug).save(&st)?;
     ctx.drop_state();
-    Ok(json!({"ok": true, "message": format!(
+    Ok(format!(
         "{} is set aside, with its answers, its approval and its passed tasks. Another feature can start. \
-         `/lmc-sdlc:run unshelve {}` goes on with it.", st.title, st.slug)}))
+         `/lmc-sdlc:run unshelve {}` goes on with it.",
+        st.title, st.slug
+    ))
 }
 
 /// `lmc unshelve`: a feature that was set aside is active again, where it stopped.
@@ -240,6 +254,24 @@ pub fn cmd_unshelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
             st.title
         ));
     }
+    let plan = (!crate::flow::is_pre(&st))
+        .then(|| crate::flow::load_plan(&shelf, &st))
+        .transpose()?;
+    let shared = plan
+        .as_ref()
+        .and_then(|p| shared_claim(ctx, &st, &p.files()));
+    if let Some((other, files)) = shared {
+        return fail(format!(
+            "the approved plan of {other} changes {} too: finish that feature first",
+            files.join(", ")
+        ));
+    }
+    if let (Some(then), Some(now)) = (st.head_seen.take(), shelf.head()) {
+        if st.base().is_some() && then != now {
+            st.gaps.push((then, now.clone()));
+        }
+        st.head_seen = Some(now);
+    }
     // The session and the agents of before are gone (`flow::cut_off`).
     st.session = None;
     st.paused = false;
@@ -252,10 +284,11 @@ pub fn cmd_unshelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
         json!({"why": "shelve"}),
     );
     crate::worktree::relist(ctx, &mut st)?;
-    if !crate::flow::is_pre(&st) {
-        let plan = crate::flow::load_plan(&shelf, &st)?;
-        crate::flow::install_rules(&shelf, &mut st, &plan);
+    if let Some(plan) = &plan {
+        crate::flow::install_rules(&shelf, &mut st, plan);
     }
+    // A finished feature that lmc still asks about keeps its state.
+    ctx.park()?;
     ctx.slot(&st.slug).save(&st)?;
     shelf.drop_state();
     Ok(

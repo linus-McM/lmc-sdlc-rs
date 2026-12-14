@@ -519,18 +519,19 @@ fn change_no(id: &str) -> Option<(usize, usize)> {
     Some((n.parse().ok()?, item.parse().ok()?))
 }
 
-/// The items of a change that the human wrote as a numbered list, from 1 and in order. What stands
-/// before the list goes with each of them. A text without such a list is one item.
+/// The items of a change that the human wrote as a numbered list, from 1 and in order. A number
+/// begins an item at the start of a line or after the end of a sentence: elsewhere it is a value. What
+/// stands before the list goes with each of them. A text without such a list is one item.
 fn change_items(text: &str) -> Vec<String> {
-    static MARK: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?:^|\s)(\d{1,2})[.)]\s+").expect("a valid pattern"));
+    static MARK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:^|\n|[.!?:;,]\s)\s*((\d{1,2})[.)]\s+)").expect("a valid pattern")
+    });
     let mut marks: Vec<(usize, usize)> = vec![];
     for m in MARK.captures_iter(text) {
-        if m[1].parse() == Ok(marks.len() + 1) {
-            marks.push((
-                m.get(0).map_or(0, |m| m.start()),
-                m.get(0).map_or(0, |m| m.end()),
-            ));
+        if let (Some(mark), Ok(n)) = (m.get(1), m[2].parse::<usize>()) {
+            if n == marks.len() + 1 {
+                marks.push((mark.start(), mark.end()));
+            }
         }
     }
     if marks.len() < 2 {
@@ -547,6 +548,17 @@ fn change_items(text: &str) -> Vec<String> {
                 .to_string()
         })
         .collect()
+}
+
+/// True when a requirement or an assumption of the plan names the change `id`.
+fn names_change(plan: &Plan, id: &str) -> bool {
+    let word = id_pattern(id);
+    let cites = |r: &plan::Req| word.is_match(&r.spec) || word.is_match(&r.text);
+    plan.requirements.iter().any(cites) || plan.assumptions.iter().any(|a| word.is_match(a))
+}
+
+fn id_pattern(id: &str) -> Regex {
+    Regex::new(&format!(r"\b{}\b", regex::escape(id))).expect("an id is a valid pattern")
 }
 
 /// The changes the human asked for before approval, oldest first: (`C<n>`, their words).
@@ -1259,6 +1271,10 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
         ctx.save(&st)?;
         return Ok(v);
     }
+    if std::mem::take(&mut st.aside) {
+        let message = crate::streams::set_aside(ctx, st)?;
+        return Ok(json!({"ok": true, "actions": [wait_human(message, vec![])]}));
+    }
     match st.stage.as_deref() {
         // The human approved: the build goes on in the same session, in the loop of /lmc-sdlc:run.
         Some("plan") if !is_pre(&st) && st.phase != "done" && crate::auto::on() => {
@@ -1389,7 +1405,20 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
     if let Some(v) = crate::access::step(ctx, st, unplanned) {
         return Ok(v);
     }
-    let cut = planner(st, &ctx.ledger_of(&st.slug)) == Planner::Gone;
+    let led = ctx.ledger_of(&st.slug);
+    let sent = planner(st, &led);
+    if sent == Planner::AtWork {
+        // A second planner would edit the same plan.json.
+        if let Agent::AtWork = agent_state(ctx, st, &led, "plan", st.planner_at, "plan-wait") {
+            let message = "The planner may still be at work on the plan, so no second one is sent. Its end starts \
+                           the next step. If it has stopped, run `/lmc-sdlc:plan`: it is sent again.";
+            return Ok(verdict(
+                st,
+                vec![wait_human(message.into(), vec![next_cmd(st)])],
+            ));
+        }
+    }
+    let cut = sent == Planner::Gone;
     if cut {
         // A round that was cut off is none of the planner's tries.
         st.planner_rounds = st.planner_rounds.saturating_sub(1);
@@ -1422,8 +1451,16 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
     // The change is in the plan once a planner that was sent for it has ended and left another plan.
     // Without a change to apply (the human only withdrew the approval) one round is enough.
     let key = sha_str(&text);
-    let untouched = cut || st.revise_from.as_ref() == Some(&key);
-    let due = st.revise_from.is_none() || (untouched && !unapplied(st).is_empty());
+    // A plan that names the change already has it, also when the planner left that plan as it was.
+    let missing = || {
+        let lacks = |id: &&str| change_no(id).is_some() && !names_change(&plan, id);
+        !pending.is_empty() || unapplied(st).iter().any(lacks)
+    };
+    let due = cut
+        || st
+            .revise_from
+            .as_ref()
+            .map_or(true, |from| *from == key && missing());
     if st.revise && due {
         st.revise_from = Some(key);
         return planner_round(ctx, st, "revise", &errors, &pending);
@@ -1979,42 +2016,47 @@ pub(crate) fn worker_report(led: &[Value], task: &str, after: Option<u64>) -> Op
 /// What was committed since the first approval is part of the change too.
 fn changed_files(ctx: &Ctx, st: &State, dirty: &[String]) -> Vec<String> {
     let spec = ctx.rel(std::path::Path::new(&st.spec));
-    touched(ctx, st.worktree.as_ref(), st.base(), dirty)
+    touched(ctx, st, dirty)
         .into_iter()
         .filter(|f| f != &spec && !own_path(f) && !ctx.tree.join(f).is_dir())
         .collect()
 }
 
-/// Every file of the change: what is not committed, and what was committed since the first approval,
-/// by a human or an agent. Commits that came in with a merge of the base branch are not the change's.
-pub(crate) fn touched(
-    ctx: &Ctx,
-    tree: Option<&Worktree>,
-    since: Option<&String>,
-    dirty: &[String],
-) -> BTreeSet<String> {
+/// Every file of the change: `dirty`, which is not committed, and what was committed since the first
+/// approval, by a human or an agent. The commits of the base branch that came in meanwhile are not the
+/// change's, and neither is what was committed while the feature was set aside (`State::gaps`).
+pub(crate) fn touched(ctx: &Ctx, st: &State, dirty: &[String]) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = dirty.iter().cloned().collect();
-    let committed = since
-        .and_then(|since| ctx.names(&["diff", "--name-only", "--relative", since, "HEAD"]))
-        .unwrap_or_default();
-    let Some(since) = since.filter(|_| !committed.is_empty()) else {
+    let Some(since) = st.base() else {
         return out;
     };
-    let own = tree.filter(|w| !w.base.is_empty()).and_then(|w| {
-        let (range, base) = (format!("{since}..HEAD"), format!("^{}", w.base));
-        let log = [
-            "log",
-            "--no-merges",
-            "--format=",
-            "--name-only",
-            "--relative",
-        ];
-        ctx.names(&[&log[..], &[&range, &base]].concat())
-    });
-    out.extend(match own {
-        Some(own) => committed.intersection(&own).cloned().collect(),
-        None => committed,
-    });
+    // A rename is a file that is gone and a new one.
+    let names =
+        |args: &[&str]| ctx.names(&[args, &["--no-renames", "--name-only", "--relative"]].concat());
+    let committed = names(&["diff", since, "HEAD"]).unwrap_or_default();
+    if committed.is_empty() {
+        return out;
+    }
+    let base = match &st.worktree {
+        Some(w) => Some(w.base.clone()).filter(|b| !b.is_empty()),
+        // The local trunk may be the branch the feature is built on.
+        None => Some(crate::worktree::known_base(ctx)).filter(|b| b.starts_with("origin/")),
+    };
+    let not = base.map(|b| format!("^{b}"));
+    let mut from = since.clone();
+    let mut own = BTreeSet::new();
+    let ends = st.gaps.iter().map(|g| (g.0.clone(), Some(g.1.clone())));
+    for (to, next) in ends.chain([("HEAD".to_string(), None)]) {
+        let range = format!("{from}..{to}");
+        let mut log = vec!["log", "--no-merges", "--format=", range.as_str()];
+        log.extend(not.as_deref());
+        match names(&log) {
+            Some(files) => own.extend(files),
+            None => return out.into_iter().chain(committed).collect(),
+        }
+        from = next.unwrap_or_default();
+    }
+    out.extend(committed.intersection(&own).cloned());
     out
 }
 
@@ -2197,7 +2239,7 @@ fn repo_patches(ctx: &Ctx, st: &State, plan: &Plan) -> String {
             continue;
         };
         let (ctx, st) = crate::experiment::seat(ctx, st, plan, &first.id);
-        let mut files = touched(&ctx, st.worktree.as_ref(), st.base(), &ctx.dirty());
+        let mut files = touched(&ctx, &st, &ctx.dirty());
         files.extend(tasks.by_ref().flat_map(|t| t.files.iter().cloned()));
         let files: Vec<String> = files.into_iter().collect();
         out += &format!(
@@ -2297,7 +2339,7 @@ enum Agent {
 
 /// What became of the agent of `id` (a task, or FINAL) that was sent after row `mark` and has
 /// given no result. `gate` is the row that says the agent is left at work: `task-wait` for a
-/// worker, `review-wait` for a reviewer.
+/// worker, `review-wait` for a reviewer, `plan-wait` for the planner.
 ///
 /// The agent is gone for certain only when its process is (`cut_off`). When the human wrote and
 /// this is the first `lmc next` of their turn, no agent's end led here: after Esc, a question, a
@@ -2322,15 +2364,10 @@ fn agent_state(
         return Agent::Again;
     }
     if st.human_now {
-        let who = if gate == "task-wait" {
-            "worker"
-        } else {
-            "reviewer"
-        };
-        let what = if gate == "task-wait" {
-            "the task is not started again"
-        } else {
-            "no second reviewer is sent"
+        let (who, what) = match gate {
+            "task-wait" => ("worker", "the task is not started again"),
+            "plan-wait" => ("planner", "no second planner is sent"),
+            _ => ("reviewer", "no second reviewer is sent"),
         };
         ctx.record(
             &st.slug,
@@ -4264,7 +4301,9 @@ fn add_change(ctx: &Ctx, st: &mut State, text: &str) -> String {
             1 => id.clone(),
             _ => format!("{id}.{}", i + 1),
         };
-        let seq = ctx.record(&st.slug, "change", "pass", item, json!({"question": id}));
+        let whole = (items.len() > 1 && i == 0).then_some(text);
+        let extra = json!({"question": id, "whole": whole});
+        let seq = ctx.record(&st.slug, "change", "pass", item, extra);
         st.answers.insert(
             id,
             Answer {
@@ -4366,8 +4405,7 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
     // was applied without opening plan.md.
     let (mut missing, mut changed) = (vec![], vec![]);
     for (id, text) in changes(st) {
-        let word =
-            Regex::new(&format!(r"\b{}\b", regex::escape(id))).expect("an id is a valid pattern");
+        let word = id_pattern(id);
         let cited: Vec<&str> = plan
             .requirements
             .iter()
@@ -5039,7 +5077,8 @@ fn apply(ctx: &Ctx, st: &mut State, asked: &Pending, answer: &str) -> Res<Option
             )));
         }
         // "Change nothing" to a confirmation: the build waits for what the human says next.
-        ("replan" | "abandon", "Keep going") => st.held = true,
+        ("replan" | "abandon" | "shelve", "Keep going") => st.held = true,
+        ("shelve", "Set it aside") => st.aside = true,
         // Typed text is the human's instruction, not a pause: the next question asks how lmc uses it.
         // Words typed at that question take the place of the ones it asked about.
         (kind, text) if !text.is_empty() && !is_pre(st) && st.phase != "done" => {
@@ -5644,9 +5683,9 @@ pub fn cmd_pause(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     Ok(verdict(&st, vec![wait_human(message, vec![next_cmd(&st)])]))
 }
 
-/// The confirmations `lmc replan`, `lmc abandon` and `lmc impossible export` ask: kind, question,
+/// The confirmations `lmc replan`, `lmc abandon`, `lmc shelve` and `lmc impossible export` ask: kind, question,
 /// the yes option, what it does.
-const CONFIRM: [(&str, &str, &str, &str); 3] = [
+const CONFIRM: [(&str, &str, &str, &str); 4] = [
     (
         "replan",
         "Withdraw the approval and change the plan? A passed task that the new plan leaves as it is stays passed; a task the plan changes is built again, and so is a task in progress now, which stops.",
@@ -5658,6 +5697,12 @@ const CONFIRM: [(&str, &str, &str, &str); 3] = [
         "Abandon this feature? lmc ends it and commits nothing: the files it built stay as they are, uncommitted, in the working tree, for you to keep or discard.",
         "Abandon",
         "End the feature now",
+    ),
+    (
+        "shelve",
+        "Set this feature aside, so that another can start? Its answers, its approval and its passed tasks stay. Until it goes on, lmc guards nothing of it: no edit gate, and none of its rules for irreversible actions.",
+        "Set it aside",
+        "Go on with it later",
     ),
     (
         "export",
@@ -5723,7 +5768,7 @@ fn typed_by_human(st: &State, words: &str) -> bool {
 }
 
 /// The human asks to replan or abandon; lmc confirms with them through AskUserQuestion.
-fn confirm_cmd(ctx: &Ctx, kind: &str, words: &[String]) -> Res<Value> {
+pub(crate) fn confirm_cmd(ctx: &Ctx, kind: &str, words: &[String]) -> Res<Value> {
     let mut st = ctx.state()?;
     if st.phase == "done" {
         return fail("the feature is done");

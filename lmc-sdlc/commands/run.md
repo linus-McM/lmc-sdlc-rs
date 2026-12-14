@@ -9,7 +9,7 @@ Arguments: $ARGUMENTS
 - `signals`: run `.checkpoint/lmc signals` and show what it prints. Then stop.
 - `revert <slug>`: run `.checkpoint/lmc revert <slug>`, do its `actions`, then do what its `after` says.
 - `decide <slug>`: run `.checkpoint/lmc decide <slug>`, then do what its `after` says.
-- `shelve`, or words that ask to set the feature aside for now: run `.checkpoint/lmc shelve` and show its `message` or `reason`. Add `--stopped` only when every agent you started has ended or the human stopped it. Then stop.
+- `shelve`, or words that ask to set the feature aside for now: run `.checkpoint/lmc shelve`, do its `actions`, then do what its `after` says: the human confirms, and the next verdict sets it aside. When `ok` is false, show `reason`. Add `--stopped` only when every agent you started has ended or the human stopped it.
 - `unshelve <slug>`: run `.checkpoint/lmc unshelve <slug>` and show its `message` or `reason`. Then stop.
 - `waiting`, `ladder …`, `impossible …`: run `.checkpoint/lmc` with the same words. Show what it prints; if it has `actions`, do them, then do what its `after` says.
 - The slug of an active feature: the loop for that feature, with `--feature <slug>` at the end of every `.checkpoint/lmc` command.

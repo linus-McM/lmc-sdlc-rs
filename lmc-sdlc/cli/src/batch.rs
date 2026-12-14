@@ -291,7 +291,7 @@ fn restore(ctx: &Ctx, st: &State, led: &[Value], gone: &[&str], file: &str) -> R
             && !gone.contains(&r["task"].as_str().unwrap_or_default())
             && r["blobs"].get(file).is_some()
     });
-    let object = match (kept, st.base()) {
+    let object = match (kept, st.approved.as_ref().and_then(|a| a.head.as_ref())) {
         (Some(r), _) => r["blobs"][file].as_str().map(String::from),
         // Not committed when the feature began, or no commit to go back to: the human's own
         // work, which stays as it is.

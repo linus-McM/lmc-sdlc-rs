@@ -71,10 +71,36 @@ static LMC_CALL: LazyLock<Regex> =
 static READ_ONLY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(cat|head|tail|grep|rg|jq|ls|wc|less|stat|file|find|git check-ignore)\b").unwrap()
 });
-/// What makes `find` more than a read: it runs a command, deletes, or writes a file. A variable may
-/// hold one of them.
-static FIND_ACTS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^find\b.*(\s-(delete|exec|ok|fprint|fls)|\$)").unwrap());
+/// The options with which `find` only reads. Every other one is refused: some run a command, delete,
+/// or write a file.
+const FIND_READS: [&str; 24] = [
+    "-name",
+    "-iname",
+    "-path",
+    "-ipath",
+    "-type",
+    "-maxdepth",
+    "-mindepth",
+    "-depth",
+    "-newer",
+    "-mtime",
+    "-mmin",
+    "-size",
+    "-empty",
+    "-print",
+    "-print0",
+    "-ls",
+    "-not",
+    "-o",
+    "-or",
+    "-a",
+    "-and",
+    "-prune",
+    "-L",
+    "-H",
+];
+/// A quoted text in which the shell changes nothing.
+static LITERAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"'[^']*'|"[^"$`\\]*""#).unwrap());
 /// The feature an lmc command names at its end.
 static FEATURE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"--feature\s+([a-z0-9-]+)").unwrap());
@@ -339,7 +365,18 @@ fn lmc_call(seg: &str, root: &str) -> bool {
 
 /// True when the shell segment only reads.
 fn read_only(seg: &str) -> bool {
-    READ_ONLY.is_match(seg) && !FIND_ACTS.is_match(&crate::elsewhere::unquoted(seg))
+    READ_ONLY.is_match(seg) && (!seg.starts_with("find") || find_reads(seg))
+}
+
+/// True when `find` has only options that read, and no text that the shell turns into other words: a
+/// variable, a command, braces, a pattern outside quotes, or an escape.
+fn find_reads(seg: &str) -> bool {
+    let plain = |c: char| c.is_alphanumeric() || " \t./_-+,:=@%!".contains(c);
+    let unquoted = crate::elsewhere::unquoted(seg);
+    let mut options = unquoted
+        .split_whitespace()
+        .filter(|w| w.starts_with('-') && !w[1..].starts_with(|c: char| c.is_ascii_digit()));
+    LITERAL.replace_all(seg, "").chars().all(plain) && options.all(|w| FIND_READS.contains(&w))
 }
 
 /// The feature a Bash command names: a lone call of lmc names one at its end. Words in any other

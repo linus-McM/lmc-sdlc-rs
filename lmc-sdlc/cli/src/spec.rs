@@ -1012,7 +1012,8 @@ pub fn wrote(ctx: &Ctx, ev: &Value) -> Option<Vec<String>> {
         }
         let mut out = book.sessions.iter_mut().filter(|(_, s)| s.sent > 0);
         if gortex {
-            if out.next().is_some() {
+            let answered = ev["hook_event_name"] != "PostToolUseFailure";
+            if answered && out.next().is_some() {
                 book.graphed.extend(agent.map(String::from));
             }
             return None;

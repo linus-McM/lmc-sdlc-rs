@@ -201,9 +201,16 @@ pub struct State {
     /// process of then, or still be at work in another session: no hook can tell.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsure: bool,
+    /// Each time the feature was set aside, after its approval: HEAD then, and HEAD when it went on.
+    /// What was committed between the two is not its work.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<(String, String)>,
     /// HEAD as lmc last saw it: when it moved, someone committed outside lmc.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_seen: Option<String>,
+    /// The human confirmed `lmc shelve`: the next `lmc next` sets the feature aside.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aside: bool,
     /// What the human typed last: `lmc replan` takes words without a question only from here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<String>,
@@ -586,8 +593,10 @@ impl Ctx {
     /// environment that names one.
     pub fn from(here: &Path) -> Ctx {
         for d in here.ancestors() {
-            if d.join(GATE).join("state.json").exists() {
-                return Ctx::at(d.to_path_buf());
+            let at = || Ctx::at(d.to_path_buf());
+            // A project whose features are all set aside has no `state.json`.
+            if d.join(GATE).is_dir() && (at().has_state() || !at().states_in(SHELF).is_empty()) {
+                return at();
             }
         }
         for d in here.ancestors() {

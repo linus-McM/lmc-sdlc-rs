@@ -371,6 +371,7 @@ pub fn view<'a>(st: &'a State, plan: &Plan, task: &str) -> Cow<'a, State> {
         a.head = t.head.clone();
     }
     seen.first_head = t.head.clone();
+    seen.gaps.clear();
     Cow::Owned(seen)
 }
 
