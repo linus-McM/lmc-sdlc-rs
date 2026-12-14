@@ -730,6 +730,7 @@ fn note_session(ctx: &Ctx, ev: &Value, root: &str) {
         return;
     }
     let before = st.session.replace(sid.to_string());
+    st.idle = false;
     if ctx.save(&st).is_err() || before.is_none() || st.phase == "done" {
         return;
     }
@@ -779,7 +780,8 @@ fn prompt(ctx: &Ctx, ev: &Value) -> i32 {
         return 0;
     };
     let was = (st.idle, st.restarted, st.human_turn, st.prompted);
-    let idle = std::mem::take(&mut st.idle);
+    // A message in another session starts no turn of the one that drives the build.
+    let idle = st.driven_by(sid) && std::mem::take(&mut st.idle);
     // Claude Code delivers a background agent's result and its messages as a prompt of their own;
     // the human typed none of it.
     let text = ev["prompt"].as_str().unwrap_or("").trim_start();
@@ -1001,13 +1003,10 @@ fn irreversible_rule(
 /// sees it. What lmc and Claude Code own is ignored too, and stays guarded. So does the code of another
 /// checkout in an ignored folder, such as a worktree.
 fn ignored(ctx: &Ctx, dir: &Path, r: &str) -> bool {
-    let nested = || {
-        let mut folders = Path::new(r).ancestors().skip(1);
-        folders.any(|f| f != Path::new("") && dir.join(f).join(".git").exists())
-    };
+    let mut folders = Path::new(r).ancestors().skip(1);
     !crate::flow::own_path(r)
         && ctx.git_in(dir, &["check-ignore", "-q", "--", r]).is_some()
-        && !nested()
+        && !folders.any(|f| f != Path::new("") && dir.join(f).join(".git").exists())
 }
 
 fn post_edit(ctx: &Ctx, ev: &Value) -> Res<i32> {
@@ -1683,10 +1682,8 @@ fn let_end(ctx: &Ctx) -> Res<i32> {
 fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
     let mut st = ctx.state()?;
     // Another session drives the build: the end of this one's turn says nothing about it.
-    if let (Some(driver), Some(sid)) = (st.session.as_deref(), session_of(ev)) {
-        if driver != sid {
-            return Ok(0);
-        }
+    if session_of(ev).is_some_and(|sid| !st.driven_by(sid)) {
+        return Ok(0);
     }
     if !actionable(ctx, &st) {
         return let_end(ctx);

@@ -254,6 +254,11 @@ fn commit(dir: &Path, files: &[String], message: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The name on the remote of the branch `base`.
+pub(crate) fn target(base: &str) -> &str {
+    base.strip_prefix("origin/").unwrap_or(base)
+}
+
 /// True for a branch that no feature commits on, and for a checkout that is on none.
 pub(crate) fn is_trunk(branch: &str, base: &str) -> bool {
     branch == base || branch == "HEAD" || TRUNKS.contains(&branch)
@@ -281,7 +286,7 @@ fn pull(
     text: [&Path; 2],
 ) -> Pull {
     let ahead = format!("git rev-list --count {}..HEAD", q(base));
-    let base = base.strip_prefix("origin/").unwrap_or(base).to_string();
+    let base = target(base).to_string();
     let mut p = Pull {
         base: base.clone(),
         ..Pull::default()
@@ -346,28 +351,6 @@ fn pull(
     p
 }
 
-/// The features that are set aside and whose commits the pull request into `base` carries: they were made
-/// in this checkout, on the trunk that the work began on.
-fn carried(ctx: &Ctx, base: &str) -> Vec<String> {
-    let within = |commit: &str, tip: &str| {
-        ctx.git_in(&ctx.tree, &["merge-base", "--is-ancestor", commit, tip])
-            .is_some()
-    };
-    ctx.shelved()
-        .iter()
-        .filter(|(_, aside)| crate::worktree::split(aside).is_none())
-        .filter(|(_, aside)| {
-            flow::last_commit(aside).is_some_and(|c| within(c, "HEAD") && !within(c, base))
-        })
-        .map(|(_, aside)| {
-            format!(
-                "The commits of {} are in this pull request too: that feature is set aside and not finished",
-                aside.title
-            )
-        })
-        .collect()
-}
-
 /// What the human reads in the pull request into `base`. What only they can judge comes first.
 fn body(
     ctx: &Ctx,
@@ -393,7 +376,12 @@ fn body(
         let text = |k: &str| t[k].as_str().unwrap_or("").to_string();
         format!("Not done, it is yours: {} ({})", text("title"), text("why"))
     });
-    let carried = carried(ctx, base).into_iter();
+    let carried = crate::streams::carried(ctx, base).into_iter().map(|aside| {
+        format!(
+            "The commits of {} are in this pull request too: that feature is set aside and not finished",
+            aside.title
+        )
+    });
     part("Please check", carried.chain(judged).chain(open).collect());
     let mut built: Vec<String> = plan
         .tasks

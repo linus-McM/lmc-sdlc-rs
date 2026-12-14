@@ -266,26 +266,40 @@ pub fn set_aside(ctx: &Ctx, mut st: State) -> Res<String> {
     ))
 }
 
+/// The features that are set aside and whose commits a pull request from this code into `base` carries:
+/// they were made in the session's checkout, not in a worktree of their own.
+pub fn carried(ctx: &Ctx, base: &str) -> Vec<State> {
+    let all = ctx.shelved().into_iter().map(|(_, st)| st);
+    all.filter(|st| crate::worktree::split(st).is_none())
+        .filter(|st| {
+            crate::flow::last_commit(st)
+                .is_some_and(|c| ctx.within(c, "HEAD") && !ctx.within(c, base))
+        })
+        .collect()
+}
+
 /// Why no feature can start in this checkout: it is on the branch of a feature that is set aside, and the
-/// next pull request would carry that one's commits. A trunk is no feature's branch: the work leaves it
-/// for a branch of its own, and the pull request names what it carries (`deliver::carried`).
-pub fn carries(ctx: &Ctx) -> Option<String> {
-    let now = ctx.with_tree(ctx.root.clone()).branch()?;
-    let shelved = ctx.shelved();
-    let (_, st) = shelved.iter().find(|(_, st)| {
-        crate::worktree::split(st).is_none()
-            && st.branch.as_ref() == Some(&now)
-            && crate::flow::last_commit(st).is_some()
-    })?;
+/// next pull request would carry that one's commits. On a trunk, or on a branch the human made from that
+/// one, the pull request names what it carries instead (`deliver::body`).
+pub fn taken(ctx: &Ctx) -> Option<String> {
+    let here = ctx.with_tree(ctx.root.clone());
+    let now = here.branch()?;
+    let theirs = |st: &State| st.branch.as_ref() == Some(&now);
+    // The base may need a fetch.
+    if !ctx.shelved().iter().any(|(_, st)| theirs(st)) {
+        return None;
+    }
     let base = crate::worktree::base_of(ctx);
-    let base = base.strip_prefix("origin/").unwrap_or(&base);
-    (!crate::deliver::is_trunk(&now, base)).then(|| {
-        format!(
-            "this checkout is on `{now}`, the branch of {}, which is set aside: the pull request of the next feature \
-             would carry its commits. Switch to another branch first, such as `{base}`",
-            st.title
-        )
-    })
+    let target = crate::deliver::target(&base);
+    if crate::deliver::is_trunk(&now, target) {
+        return None;
+    }
+    let st = carried(&here, &base).into_iter().find(theirs)?;
+    Some(format!(
+        "this checkout is on `{now}`, the branch of {}, which is set aside: the pull request of the next feature \
+         would carry its commits. Switch to another branch first, such as `{target}`",
+        st.title
+    ))
 }
 
 /// The branch the feature was set aside on and the one its checkout is on now, when they differ. Only for
@@ -351,9 +365,8 @@ pub fn cmd_unshelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
     if let (Some(then), Some(now)) = (st.head_seen.take(), shelf.head()) {
         // What is committed in a worktree of its own is its work, whenever that was.
         let shared = crate::worktree::split(&st).is_none();
-        let left = |f: &String| !crate::flow::own_path(f) && !st.earlier.contains(f);
         // What passed was the code of then.
-        if (then != now || (shared && shelf.dirty().iter().any(left)))
+        if (then != now || uncommitted(&shelf, &st).is_some())
             && ["final_review", "signoff", crate::deliver::PHASE].contains(&st.phase.as_str())
         {
             st.phase = "verifying".into();

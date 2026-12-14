@@ -438,6 +438,11 @@ impl State {
         self.first_head.as_ref().or_else(last)
     }
 
+    /// True when the session `sid` drives the feature, or none does yet.
+    pub fn driven_by(&self, sid: &str) -> bool {
+        self.session.as_deref().is_none_or(|s| s == sid)
+    }
+
     /// The plan has to change: the next `lmc next` sends the planner.
     pub fn revise_again(&mut self) {
         self.revise = true;
@@ -1320,6 +1325,12 @@ impl Ctx {
     pub fn branch(&self) -> Option<String> {
         self.git_in(&self.tree, &["rev-parse", "--abbrev-ref", "HEAD"])
             .map(|b| b.trim().to_string())
+    }
+
+    /// True when `tip` holds the commit `commit`.
+    pub fn within(&self, commit: &str, tip: &str) -> bool {
+        self.git_in(&self.tree, &["merge-base", "--is-ancestor", commit, tip])
+            .is_some()
     }
 
     /// The commit the feature's code is at.

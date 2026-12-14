@@ -305,16 +305,18 @@ fn original(
             && !gone.contains(&r["task"].as_str().unwrap_or_default())
             && r["blobs"].get(file).is_some()
     });
-    let mut object = match (kept, st.approved.as_ref().and_then(|a| a.head.as_ref())) {
-        (Some(r), _) => r["blobs"][file].as_str().map(String::from),
+    let mut object = match kept {
+        Some(r) => r["blobs"][file].as_str().map(String::from),
         // Not committed when the feature began, or no commit to go back to: the human's own
         // work, which stays as it is.
-        (None, _) if st.earlier.iter().any(|f| f == file) => return Ok(None),
-        (None, None) => return Ok(None),
-        (None, Some(head)) => match blob_at(ctx, head, file) {
-            Some(blob) => blob,
-            None => return Ok(None),
-        },
+        None if st.earlier.iter().any(|f| f == file) => return Ok(None),
+        None => {
+            let head = st.approved.as_ref().and_then(|a| a.head.as_ref());
+            let Some(blob) = head.and_then(|head| blob_at(ctx, head, file)) else {
+                return Ok(None);
+            };
+            blob
+        }
     };
     let from = kept.or_else(|| led.iter().rev().find(|r| r["gate"] == "approve"));
     let since = from.and_then(|r| r["seq"].as_u64());

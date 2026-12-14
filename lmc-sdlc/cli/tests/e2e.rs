@@ -18972,6 +18972,8 @@ fn a_shelved_feature_is_verified_again_after_other_commits() {
         if committed {
             commit_all(&r);
         }
+        // What a feature can be set aside with is no change of the code.
+        r.write(".DS_Store", "x");
         let said = bring_back(&r)["message"].to_string();
         let phase = if other { "verifying" } else { "signoff" };
         assert_eq!(saved(&r)["phase"], phase);
@@ -19363,6 +19365,25 @@ fn the_stop_hook_leaves_another_session_alone() {
     assert_eq!(saved(&r), before);
     let h = r.hook("stop", json!({"session_id": "s1"}));
     assert_eq!(h["decision"], "block", "{h}");
+
+    // The first one waits for its agent, and a question in the second window changes nothing of that.
+    let r = Repo::new();
+    idle_on_a_worker(&r);
+    r.hook("prompt", json!({"session_id": "s2", "prompt": "hi"}));
+    r.hook("stop", json!({"session_id": "s2"}));
+    say(&r, "how is it going?");
+    let led = ledger(&r);
+    assert!(rows(&led, "interrupt").is_empty(), "{led:?}");
+
+    // Once the second one drives the build, a message that cuts its turn off is on record.
+    let r = Repo::new();
+    idle_on_a_worker(&r);
+    let prompt = json!({"session_id": "s2", "prompt": "go on"});
+    r.hook("prompt", prompt.clone());
+    lmc_call_from(&r, "s2");
+    r.lmc(&["next"]);
+    r.hook("prompt", prompt);
+    assert_eq!(rows(&ledger(&r), "interrupt").len(), 1);
 }
 
 // ------------------------------------------------------------------ the live view

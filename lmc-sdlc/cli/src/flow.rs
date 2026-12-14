@@ -1018,7 +1018,7 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
              (LMC_WORKTREE=off, --no-worktree, or no worktree can be made here)",
         );
     }
-    if let Some(why) = (!split).then(|| crate::streams::carries(ctx)).flatten() {
+    if let Some(why) = (!split).then(|| crate::streams::taken(ctx)).flatten() {
         return fail(why);
     }
     if !active.is_empty() && !split {
@@ -1250,7 +1250,7 @@ fn files_hash(ctx: &Ctx, files: &[String]) -> String {
 pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
     if !ctx.has_state() {
         // No feature is active, and a question about the repository may be open.
-        if let Some(a) = desk_ask(ctx)? {
+        if let Some(a) = desk_ask(ctx, ctx.broken_seal())? {
             return Ok(verdict(&State::default(), vec![a]));
         }
     }
@@ -1367,7 +1367,7 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
         ctx.save(&st)?;
         return Ok(verdict(&st, vec![a]));
     }
-    if let Some(a) = desk_ask(ctx)? {
+    if let Some(a) = desk_ask(ctx, None)? {
         ctx.save(&st)?;
         return Ok(verdict(&st, vec![a]));
     }
@@ -2062,9 +2062,10 @@ fn stretches(st: &State) -> Vec<(&str, Option<&str>)> {
 
 /// The last commit of a feature that is set aside. `None` when it committed nothing.
 pub(crate) fn last_commit(st: &State) -> Option<&str> {
-    let ends = stretches(st).into_iter().rev();
-    ends.filter_map(|(from, to)| Some((from, to.or(st.head_seen.as_deref())?)))
-        .find_map(|(from, to)| (from != to).then_some(to))
+    stretches(st)
+        .into_iter()
+        .rev()
+        .find_map(|(from, to)| to.or(st.head_seen.as_deref()).filter(|to| *to != from))
 }
 
 /// Every file of the change: `dirty`, which is not committed, and what was committed since the first
@@ -5784,24 +5785,25 @@ const CONFIRM: [(&str, &str, &str, &str); 4] = [
 /// The desk's question about a broken seal, when no feature is there to ask it, or its open question
 /// about a revert or the impossible list, asked again with the next step of any feature. The questions of
 /// `lmc ladder set` and `lmc init` come from those commands.
-fn desk_ask(ctx: &Ctx) -> Res<Option<Value>> {
+fn desk_ask(ctx: &Ctx, broken: Option<String>) -> Res<Option<Value>> {
     let (desk, mut st) = ctx.desk();
-    let broken = ctx.broken_seal();
-    // A feature that began since has asked it.
-    let settled = broken.is_none() && st.pending.as_ref().is_some_and(|p| p.kind == "seal");
-    if settled {
-        st.close();
+    if let Some(why) = broken {
+        let no = ("Not yet", "Look at the files first; nothing goes on");
+        let a = seal_ask(&desk, &mut st, &why, "shelved/", no);
+        desk.save(&st)?;
+        return Ok(Some(a));
     }
-    let a = match (broken, st.pending.as_ref().map(|p| p.kind.as_str())) {
-        (Some(why), _) => {
-            let no = ("Not yet", "Look at the files first; nothing goes on");
-            Some(seal_ask(&desk, &mut st, &why, "shelved/", no))
-        }
-        (_, Some("export")) => Some(confirm_ask(&desk, &mut st, "export")),
-        (_, Some("revert" | "caught") | None) => crate::signals::revert_ask(&desk, &mut st),
-        _ => None,
+    // A feature that began since has asked it.
+    if st.pending.as_ref().is_some_and(|p| p.kind == "seal") {
+        st.close();
+        desk.save(&st)?;
+    }
+    let a = match st.pending.as_ref().map(|p| p.kind.as_str()) {
+        Some("export") => Some(confirm_ask(&desk, &mut st, "export")),
+        Some("revert" | "caught") | None => crate::signals::revert_ask(&desk, &mut st),
+        Some(_) => None,
     };
-    if a.is_some() || settled {
+    if a.is_some() {
         desk.save(&st)?;
     }
     Ok(a)
