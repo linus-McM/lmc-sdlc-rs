@@ -1,6 +1,6 @@
 # Research: a live view of an lmc build (`/lmc-sdlc:view`)
 
-Researched 2026-12-15 against plugin 0.9.0 (`f4cd3be`). Nothing is built. Topcoat was not compiled or run.
+Researched 2026-12-15 against plugin 0.9.0 (`f4cd3be`). The trial at the end was run the same day and corrects one finding: `live!` needs no asset step.
 
 **Goal.** `/lmc-sdlc:view` opens a local HTML page with the whole plan and where work happens now, updated live, with the age of each step. From a linked worktree it shows that worktree's work. From the base worktree it shows every worktree and its agents. The preferred framework is Topcoat.
 
@@ -73,7 +73,29 @@ Bind to 127.0.0.1 only. Refuse a request whose `Host` is not the loopback name a
 
 Leads only. None was opened or tested: `disler/claude-code-hooks-multi-agent-observability` (hook events to a web page), `epatel/claude-agents-dashboard` (a board with one worktree per task), `simple10/agents-observe`, `NikiforovAll/claude-code-kanban`, `claudedash` (a worktrees view), `octomux`, and `ccboard` (published on crates.io).
 
-## Spike to run first
+## Result of the trial
+
+The same small page was built three ways and opened in headless Chrome: a state file with tasks, updated by rename, and ages that tick in the browser. Each was a clean release build with `lmc`'s own profile on an Apple M4 (10 cores), with the crates already downloaded. `lmc` 0.10.0 is there for scale.
+
+| | Topcoat `live!` | Topcoat `sse` | axum with SSE | `lmc` |
+|---|---|---|---|---|
+| Clean build | 22 s | 20 s | 11 s | 51 s |
+| Packages | 111 | 95 | 39 | 30 |
+| Binary | 1.96 MB | 1.61 MB | 0.87 MB | 4.77 MB |
+| Files to ship | 1 | 1 | 1 | 1 |
+| Change on the page after | 0.3 to 0.5 s | 0.3 s | 0.3 s | |
+| Back after a restart on the same port | 1.5 s | 1.5 s | not measured | |
+| Own browser script | the clock only | fetch and swap the page | fetch and swap the page | |
+
+- **`live!` ships as one file.** `AssetConfig::hosted_at` takes a `Manifest` made in code, so Topcoat's browser script (47 KB) comes out of the binary through a route of our own. The script is copied from `topcoat-runtime` and must change with the pinned version. No Topcoat CLI is needed.
+- **Choice: Topcoat with `live!`.** The page is written once, in Rust, and no code of ours swaps the DOM. It costs 11 seconds and 72 packages more than axum, once, for people who use the view. axum stays the fallback.
+- **Security.** Topcoat refuses a WebSocket from another `Origin` (403). It answers a request with a foreign `Host` (200), so the view needs a check of its own against DNS rebinding.
+- The state was polled every 500 ms, which is most of the delay.
+- Rust 1.99 is required. It was not tried on Linux, on Windows, or with an older toolchain.
+
+The `live!` variant is the crate `lmc-sdlc/view`.
+
+## The trial as it was planned
 
 Build the same one-page view two ways and measure clean compile time, package count, binary size and the number of files to ship:
 
