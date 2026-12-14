@@ -104,11 +104,22 @@ Build the same one-page view two ways and measure clean compile time, package co
 
 Choose axum with SSE if neither ships cleanly or if Rust 1.99 is too new for the plugin's users.
 
-## Open decisions
+## Decisions
 
-1. Is Rust 1.99 acceptable for people who use the view?
-2. Should the view show finished features, or only active ones?
-3. Should the Surf Seer findings on liveness and stale shims (1 and 6) be fixed before the view, since the view would show wrong states without them?
+Taken by the human on 2026-12-15:
+
+1. **Rust 1.99** is the minimum for `lmc` too, so that both programs stay on one version. They are one cargo workspace (`lmc-sdlc/Cargo.toml`), which holds the version, the Rust version, the release profile and the lockfile.
+2. **The view shows every feature**, active and finished, the newest first.
+3. The Surf Seer findings on liveness and stale shims (1 and 6) were fixed before the view, in `fdf73ec`.
+
+## What was built, and what it corrects
+
+- The trial read `since` from each task of the state file. The real state has no such field: `start` is the number of a ledger row, and the time is in that row. So the page does not read the files. It shows what `lmc view --json` prints, and only `lmc` knows the format. On the Surf Seer repository (9 worktrees, a ledger of 611 rows) one read takes about 20 ms.
+- `Host` is checked, and the address holds a secret. Measured: a foreign `Host` gets 403, a WebSocket from a foreign `Origin` 403, and a path without the secret 404.
+- Topcoat's morph closes a `<details>` that the human opened, because the server's HTML has no `open`. `clock.js` opens it again.
+- Chrome keeps the WebSocket of a page in its back/forward cache, so the server goes on reading for a while after the human navigates away. It stops when the tab is closed.
+- A change is on the page 0.4 to 1.0 s after it is written: the state is read once a second.
+- Not tried: Linux, Windows, and a live Claude Code session with the new `SubagentStart` hook.
 
 ## Sources
 

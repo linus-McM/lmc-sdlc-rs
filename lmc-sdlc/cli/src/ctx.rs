@@ -643,7 +643,7 @@ impl Ctx {
     /// Where a feature that begins now keeps its state: `state.json` when no feature is active
     /// there, else a file of its own.
     pub fn slot(&self, slug: &str) -> Ctx {
-        let free = load(&self.main_path()).map_or(true, |st| st.phase == "done");
+        let free = load(&self.main_path()).is_none_or(|st| st.phase == "done");
         self.bound(if free {
             self.main_path()
         } else {
@@ -1060,10 +1060,7 @@ impl Ctx {
     /// ids, FINAL and decision ids repeat in every feature of a repository, and a spec can be
     /// planned twice, so nothing that decides or reports for one feature reads the whole ledger.
     pub fn ledger_of(&self, slug: &str) -> Vec<Value> {
-        let mut led = self.ledger();
-        led.retain(|r| r["job"] == slug);
-        let start = led.iter().rposition(|r| r["gate"] == "init").unwrap_or(0);
-        led.split_off(start)
+        rows_of(&self.ledger(), slug)
     }
 
     /// Append one row `{ts, job, gate, result, detail, seq, ...extra}` and return its seq.
@@ -1368,6 +1365,13 @@ impl Ctx {
     }
 }
 
+/// The rows of the feature `slug` in the whole ledger `led` (`Ctx::ledger_of`).
+pub fn rows_of(led: &[Value], slug: &str) -> Vec<Value> {
+    let mut own: Vec<Value> = led.iter().filter(|r| r["job"] == slug).cloned().collect();
+    let start = own.iter().rposition(|r| r["gate"] == "init").unwrap_or(0);
+    own.split_off(start)
+}
+
 /// The last row of `gate` for `task` with seq greater than `after`.
 pub fn last<'a>(
     ledger: &'a [Value],
@@ -1378,7 +1382,7 @@ pub fn last<'a>(
     ledger.iter().rev().find(|r| {
         r["gate"] == gate
             && r["task"] == task
-            && after.map_or(true, |a| r["seq"].as_u64().unwrap_or(0) > a)
+            && after.is_none_or(|a| r["seq"].as_u64().unwrap_or(0) > a)
     })
 }
 

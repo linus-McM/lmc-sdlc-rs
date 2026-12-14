@@ -133,9 +133,28 @@ pub struct Prepared {
     pub report: Value,
 }
 
+/// Every checkout of the repository of `dir`, the main one first: the project's folder in it, and the
+/// branch it is on. Empty outside git.
+pub fn checkouts(ctx: &Ctx, dir: &Path) -> Vec<(PathBuf, Option<String>)> {
+    let (Some(list), Some(prefix)) = (
+        ctx.git_in(dir, &["worktree", "list", "--porcelain"]),
+        ctx.git_in(dir, &["rev-parse", "--show-prefix"]),
+    ) else {
+        return vec![];
+    };
+    list.split("\n\n")
+        .filter_map(|entry| {
+            let field = |name: &str| entry.lines().find_map(|l| l.strip_prefix(name));
+            let top = Path::new(field("worktree ")?);
+            let branch = field("branch refs/heads/").map(String::from);
+            Some((top.join(prefix.trim()), branch))
+        })
+        .collect()
+}
+
 /// True when the session's checkout is itself a linked worktree: its git folder is not the
 /// repository's own.
-fn linked(ctx: &Ctx) -> bool {
+pub fn linked(ctx: &Ctx) -> bool {
     let dir = |what: &str| {
         ctx.git(&["rev-parse", what]).map(|d| {
             let p = ctx.root.join(d.trim());

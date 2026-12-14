@@ -1565,7 +1565,7 @@ fn refresh_locked(ctx: &Ctx, graph_secs: u64) -> Res<Value> {
         let path = home.join(&c.path);
         let existing = fs::read_to_string(&path).ok().map(|t| split_document(&t));
         let unchanged = existing.as_ref().is_some_and(|(front, body)| {
-            let decided = c.status.as_ref().map_or(true, |(status, verified)| {
+            let decided = c.status.as_ref().is_none_or(|(status, verified)| {
                 front.get("status") == Some(&json!(status))
                     && front.get("verified").cloned().unwrap_or(json!([])) == json!(verified)
             });
@@ -1666,7 +1666,7 @@ fn bundle_counts(home: &Path, stamp: &str) -> Value {
             front
                 .get("verified")
                 .and_then(Value::as_array)
-                .map_or(true, Vec::is_empty),
+                .is_none_or(Vec::is_empty),
         );
     }
     json!({"concepts": total, "draft": draft, "stable": stable, "deprecated": deprecated, "stale": stale,

@@ -74,7 +74,7 @@ pub fn reopen_owners(ctx: &Ctx, st: &mut State, plan: &Plan) {
         .unwrap_or(0);
     let mut faults: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
     for t in &plan.tasks {
-        if st.tasks.get(&t.id).map_or(true, |s| s.status != "blocked") {
+        if st.tasks.get(&t.id).is_none_or(|s| s.status != "blocked") {
             continue;
         }
         let Some(row) = last(&led, "task-blocked", &t.id, None) else {

@@ -14,7 +14,17 @@ pub struct Wait {
     human: bool,
     /// It is a decision lmc asked.
     decision: bool,
-    since: i64,
+    pub since: i64,
+}
+
+impl Wait {
+    pub fn owner(&self) -> &'static str {
+        if self.human {
+            "human"
+        } else {
+            "lmc"
+        }
+    }
 }
 
 /// What the feature waits on, who owes it, and since when (PS-8).
@@ -109,7 +119,6 @@ fn waits(ctx: &Ctx) -> Vec<(String, Wait)> {
 pub fn cmd_waiting(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     let now = epoch();
     let all = waits(ctx);
-    let owner = |w: &Wait| if w.human { "human" } else { "lmc" };
     let mut lines: Vec<String> = all
         .iter()
         .map(|(slug, w)| {
@@ -117,7 +126,7 @@ pub fn cmd_waiting(ctx: &Ctx, _args: &[String]) -> Res<Value> {
                 "{slug}: {}, for {} ({})",
                 w.what,
                 span(now - w.since),
-                owner(w)
+                w.owner()
             )
         })
         .collect();
@@ -129,7 +138,7 @@ pub fn cmd_waiting(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     lines.extend(shelved.iter().map(aside));
     let rows: Vec<Value> = all
         .iter()
-        .map(|(slug, w)| json!({"feature": slug, "waits_on": w.what, "owner": owner(w), "since_s": now - w.since}))
+        .map(|(slug, w)| json!({"feature": slug, "waits_on": w.what, "owner": w.owner(), "since_s": now - w.since}))
         .collect();
     Ok(json!({"ok": true, "waiting": rows, "shelved": shelved, "message": lines.join("\n")}))
 }
@@ -418,7 +427,7 @@ pub fn integrate(ctx: &Ctx, st: &State) {
             let detail = format!("no conflict with the tip of {base} any more");
             ctx.record(&st.slug, "integration", "pass", &detail, json!({}));
         }
-    } else if failed.map_or(true, |r| r["files"] != json!(conflicts)) {
+    } else if failed.is_none_or(|r| r["files"] != json!(conflicts)) {
         let named: Vec<&str> = conflicts.iter().map(|f| f.as_str()).collect();
         ctx.record(
             &st.slug,

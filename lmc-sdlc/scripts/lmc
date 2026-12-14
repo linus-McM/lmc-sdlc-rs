@@ -7,8 +7,9 @@ case "$1:$0" in hook:*/*) b="${0%/*}/lmc-bin"; [ -x "$b" ] && exec "$b" "$@" ;; 
 here=$(cd "$(dirname "$0")" && pwd)
 bin="$here/lmc-bin"
 cli="$here/../cli"
+work="$here/.." # the cargo workspace: it holds the versions, the lockfile and the build output
 stale() {
-  [ ! -x "$bin" ] || [ -n "$(find "$cli/src" "$cli/Cargo.toml" "$cli/Cargo.lock" -newer "$bin" 2>/dev/null | head -n 1)" ]
+  [ ! -x "$bin" ] || [ -n "$(find "$cli/src" "$cli/Cargo.toml" "$work/Cargo.toml" "$work/Cargo.lock" -newer "$bin" 2>/dev/null | head -n 1)" ]
 }
 # A gate hook never builds: its timeout (10 s) is shorter than a release build, and a hook killed
 # mid-build would leave the lock behind and block every later tool call. Gate hooks run the
@@ -44,7 +45,7 @@ if [ -d "$cli" ] && stale; then
     if stale; then
       echo "lmc-sdlc: building lmc (first run or changed sources)..." >&2
       if (cd "$cli" && cargo build --release --locked --quiet) >&2 \
-        && install -m 0755 "$cli/target/release/lmc" "$bin.tmp" && mv "$bin.tmp" "$bin"; then
+        && install -m 0755 "$work/target/release/lmc" "$bin.tmp" && mv "$bin.tmp" "$bin"; then
         :
       elif [ -x "$bin" ]; then
         echo "lmc-sdlc: build failed; using the previous lmc" >&2
@@ -57,7 +58,7 @@ if [ -d "$cli" ] && stale; then
     fi
     rmdir "$lock"
   elif [ ! -x "$bin" ]; then
-    echo "lmc-sdlc: lmc is not built and cargo is missing. Install Rust 1.80+ (https://rustup.rs)." >&2
+    echo "lmc-sdlc: lmc is not built and cargo is missing. Install Rust 1.99+ (https://rustup.rs)." >&2
     exit 2
   fi
 fi

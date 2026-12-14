@@ -1,3 +1,2 @@
-cli/target/
+target/
 scripts/.build.lock/
-view/target/

@@ -1293,6 +1293,16 @@ static TASK_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^TASK:\s*(
 static BLOCKED_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^BLOCKED:\s*(T\d+)\s*[:-]?\s*(.*)$").unwrap());
 
+/// The agent an event names, when the name is safe in a path.
+pub(crate) fn agent_id(ev: &Value) -> Option<&str> {
+    ev["agent_id"].as_str().filter(|id| {
+        !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
 /// The agent's own transcript: the path the event names, or the one Claude Code keeps beside the
 /// session transcript (`<session>/subagents/agent-<agent_id>.jsonl`).
 pub(crate) fn agent_transcript(ev: &Value) -> Option<PathBuf> {
@@ -1302,12 +1312,7 @@ pub(crate) fn agent_transcript(ev: &Value) -> Option<PathBuf> {
     {
         return Some(PathBuf::from(p));
     }
-    let id = ev["agent_id"].as_str().filter(|id| {
-        !id.is_empty()
-            && id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    })?;
+    let id = agent_id(ev)?;
     let session = Path::new(ev["transcript_path"].as_str()?);
     Some(
         session
@@ -1396,7 +1401,7 @@ fn subagent_stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
         let is = |x: &Value, want: &str| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(want));
         let all = |list: &Value, key: &str, want: &str| {
             list.as_array()
-                .map_or(true, |a| a.iter().all(|x| is(&x[key], want)))
+                .is_none_or(|a| a.iter().all(|x| is(&x[key], want)))
         };
         // The verdict is not taken on trust: a PASS stands only when every criterion passed and
         // every finding is a nit. Anything else is recorded as a failed review.
@@ -1844,6 +1849,15 @@ pub fn run(name: &str) -> i32 {
     }
     if let Some(why) = ctx.newer() {
         return if name == "pre-tool" { deny(&why) } else { 0 };
+    }
+    match name {
+        "subagent-start" => {
+            crate::view::agent_began(&ctx, &ev);
+            return 0;
+        }
+        "subagent-stop" => crate::view::agent_ended(&ctx, &ev),
+        "session-start" if new_process(&ev) => crate::view::session_began(&ctx, &ev),
+        _ => {}
     }
     let own = match role(&ev) {
         "stretcher" => Some(crate::stretch::DIR),

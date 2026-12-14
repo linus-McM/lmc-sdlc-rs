@@ -20,9 +20,9 @@ claude plugin install lmc-sdlc@lmc-sdlc-rs
 
 To try it without installing, run `claude --plugin-dir ~/lmc-sdlc-rs/lmc-sdlc`.
 
-The plugin needs `git` and Rust 1.80 or later (`cargo`). `lmc` lays out the plan diagram itself, deterministically, at no cost to the session's context. To have the `drawio` skill (`~/.claude/skills/drawio`) draw it, set `LMC_DIAGRAM=skill` in the session's environment; that cost about 10,000 tokens of context for one drawing in a measured run, and after two drawings that fail `lmc diagram --check` the plugin uses its own layout. The draw.io desktop app is optional; it opens the diagram and exports it. [Graphify](https://pypi.org/project/graphifyy/) is optional too: with it, the plugin keeps a code graph and a knowledge base of the project (see Knowledge base). [Worktrunk](https://worktrunk.dev/) (`wt`) is optional as well: with it, each feature is built in a git worktree of its own (see Git worktree).
+The plugin needs `git` and Rust 1.99 or later (`cargo`). `lmc` lays out the plan diagram itself, deterministically, at no cost to the session's context. To have the `drawio` skill (`~/.claude/skills/drawio`) draw it, set `LMC_DIAGRAM=skill` in the session's environment; that cost about 10,000 tokens of context for one drawing in a measured run, and after two drawings that fail `lmc diagram --check` the plugin uses its own layout. The draw.io desktop app is optional; it opens the diagram and exports it. [Graphify](https://pypi.org/project/graphifyy/) is optional too: with it, the plugin keeps a code graph and a knowledge base of the project (see Knowledge base). [Worktrunk](https://worktrunk.dev/) (`wt`) is optional as well: with it, each feature is built in a git worktree of its own (see Git worktree).
 
-No build step: `scripts/lmc` is a launcher that builds the Rust binary (`scripts/lmc-bin`) on first use, and again whenever a file under `cli/` is newer than it. A SessionStart hook runs it, so the first build (about a minute, then seconds) happens when the session opens. If cargo is missing, an existing binary still runs. The gate hooks never build: their 10-second timeout is shorter than a release build, so they start `scripts/lmc-bin` directly; a stale binary is rebuilt by the next `.checkpoint/lmc` call or session start. If the binary is missing, a hook in a project without an active feature (none started, or the last one done or abandoned) does nothing; with an active feature, the PreToolUse hook blocks every gated tool call, `.checkpoint/lmc` calls included, with one line that names the one command that builds lmc; the hook lets exactly that command through, so an open session can go on after a plugin update. The other hooks stay silent. A feature in progress moves to the new version by itself: `.checkpoint/lmc` is rewritten when a session starts and before any call of it, with a `version` row in the ledger. A session that still runs an older plugin than the one that wrote the state changes nothing, and says to run `/reload-plugins`.
+No build step: `scripts/lmc` is a launcher that builds the Rust binary (`scripts/lmc-bin`) on first use, and again whenever a file under `cli/`, or the workspace's `Cargo.toml` or `Cargo.lock`, is newer than it. The live page is a second program of the same workspace: the first `/lmc-sdlc:view` builds it. A SessionStart hook runs it, so the first build (about a minute, then seconds) happens when the session opens. If cargo is missing, an existing binary still runs. The gate hooks never build: their 10-second timeout is shorter than a release build, so they start `scripts/lmc-bin` directly; a stale binary is rebuilt by the next `.checkpoint/lmc` call or session start. If the binary is missing, a hook in a project without an active feature (none started, or the last one done or abandoned) does nothing; with an active feature, the PreToolUse hook blocks every gated tool call, `.checkpoint/lmc` calls included, with one line that names the one command that builds lmc; the hook lets exactly that command through, so an open session can go on after a plugin update. The other hooks stay silent. A feature in progress moves to the new version by itself: `.checkpoint/lmc` is rewritten when a session starts and before any call of it, with a `version` row in the ledger. A session that still runs an older plugin than the one that wrote the state changes nothing, and says to run `/reload-plugins`.
 
 ## One approval, then a pull request
 
@@ -59,6 +59,7 @@ No build step: `scripts/lmc` is a launcher that builds the Rust binary (`scripts
 /lmc-sdlc:plan                             # resume the plan in progress
 /lmc-sdlc:run                              # build the approved plan until done; resumes where it stopped
 /lmc-sdlc:run status
+/lmc-sdlc:view                             # a live page of the plan and of what is at work now
 /lmc-sdlc:stretch docs/roadmap.md          # a stretch brief from a roadmap or backlog; plans nothing
 /lmc-sdlc:create-spec "greet in French"    # an idea into a spec: you answer its decisions, then the plan starts
 ```
@@ -263,6 +264,16 @@ With [Worktrunk](https://worktrunk.dev/) (`wt`) installed, `lmc init` gives the 
 - After each passing task check, and before `lmc verify`, `lmc` tests the feature's files against the tip of the base branch, with no commit and no merge. A conflict writes a failed `integration` row and asks `Continue`, `Replan` or `Not yet`.
 - `lmc waiting` lists every active feature with what it waits on, your decisions first. A session that starts prints one line when you owe a decision. When as many features wait on you as `inventory.max`, `lmc init` asks before it starts another.
 
+## Live view
+
+`/lmc-sdlc:view` opens a page in your browser that follows the work. From a linked worktree it shows what that worktree is about, with a link to the rest. From the main checkout it shows every worktree of the repository.
+
+- **Worktrees.** The branch, the folder, the feature that is built there, and each agent: how long ago it started, and whether it is `working` or `quiet for <time>`. Quiet means that its transcript has not grown for two minutes. A long build is silent too, so the page never says that an agent is dead. An agent is listed from its `SubagentStart` event to its `SubagentStop`, in a checkout where `lmc` keeps something.
+- **Features.** Every feature, the newest first: active, set aside, finished and abandoned. Each shows what it waits on and for how long, and its tasks with their state and their time. Open a task for its requirements, its files and its check. Of a feature whose state another one replaced, the page shows its title, its end and its times. Spec sessions are not on the page.
+- **It only reads.** The page shows what `lmc view --json` prints, read once a second while a page is open and not at all otherwise. Nothing in `.checkpoint/` changes but the agents' records, which the hooks write.
+- **The server** is one for each repository, and runs as a background command of the session that started it. When that session ends, the page says so, and `/lmc-sdlc:view` starts it again.
+- **Who can read it.** It listens on 127.0.0.1 only. Its address holds a secret that changes with each start, and is kept in `~/.lmc/view/`, readable by you alone. A request for another host name is refused (DNS rebinding), and so is a connection from another site.
+
 ## Ambition pass and verify modes
 
 - Every plan states `ambition`: what the spec asks, and each obstacle in one pile. A `real` obstacle is a lead step of yours, asked with the first workers. An `inherited` process step is a Keep or Drop question, and never a gate. A `verification` obstacle is a task that builds the missing check. The approval question lists the three piles.
@@ -313,6 +324,8 @@ With [Worktrunk](https://worktrunk.dev/) (`wt`) installed, `lmc init` gives the 
 | `~/.lmc/specs/<id>` | `lmc` | The record of a spec `lmc` wrote, by the id in its last line; for a stage, also the stage before it |
 | `.checkpoint/state.json` | `lmc` | Phase, task states, answers, approval hashes |
 | `.checkpoint/log.jsonl` | `lmc` | The ledger. A `task-check` or `verify` row carries `files_sha`, a hash of the files it ran on: nothing is committed during a build, so the commit alone does not identify the code. |
+| `.checkpoint/agents/` | The SubagentStart and SubagentStop hooks | One record for each agent, for the live view. No gate reads them, and the seal does not cover them |
+| `~/.lmc/view/<id>.json` | The live view | Where the server of a repository answers |
 | `.checkpoint/lmc` | `lmc init` | A shim, so agents call the CLI by a fixed path |
 | `.claude/jobs/<slug>.yaml` | `lmc` at approval | The CHECKPOINT job manifest |
 | `lmc/impossible/<id>.json`, `lmc/IMPOSSIBLE.md` | `lmc` | The impossible list: one entry per task no run finished, and the list of them |
@@ -333,8 +346,8 @@ The plugin adds no project policy, isolation or Code Mode. Set up CHECKPOINT §5
 ## Develop
 
 ```sh
-(cd cli && cargo test)                     # 365 end-to-end tests and 13 unit tests; human answers replay the hook event
-(cd cli && cargo clippy --all-targets -- -D warnings)
+(cd cli && cargo test)                     # 396 end-to-end tests and 13 unit tests; human answers replay the hook event
+cargo clippy --workspace --all-targets -- -D warnings   # `cli/` and `view/`: one version, one Rust version, one lockfile
 scripts/lmc --version                      # rebuilds scripts/lmc-bin if cli/ changed
 claude plugin validate lmc-sdlc
 ```

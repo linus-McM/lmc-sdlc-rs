@@ -5334,13 +5334,14 @@ fn a_human_step_outside_the_repo_needs_no_files() {
 
 // ------------------------------------------------------------------ the launcher and hooks.json
 
-const HOOKS: [&str; 8] = [
+const HOOKS: [&str; 9] = [
     "prompt",
     "pre-tool",
     "post-edit",
     "post-bash",
     "post-mcp",
     "post-ask",
+    "subagent-start",
     "subagent-stop",
     "stop",
 ];
@@ -18844,4 +18845,166 @@ fn a_failed_call_of_the_code_graph_is_no_answer() {
     griller_ends(&r, "greet-in-french");
     let v = r.lmc(&["spec", "Greet in French"]);
     assert!(v.to_string().contains("did not answer the griller"), "{v}");
+}
+
+// ------------------------------------------------------------------ the live view
+
+/// What the page shows, and the ids of the worktrees by their folder.
+fn view(r: &Repo) -> Value {
+    let v = r.lmc(&["view", "--json"]);
+    assert_eq!(v["ok"], true, "{v}");
+    v
+}
+
+/// The page shows the plan with the state of each task, and reading it changes nothing of lmc's. A
+/// feature that ended stays on the page when another one takes its place.
+#[test]
+fn the_view_shows_the_tasks_and_every_feature_that_ended() {
+    let r = Repo::new();
+    assert_eq!(view(&r)["features"], json!([]));
+    r.approved(json!({}));
+    r.lmc(&["next"]);
+    let files = || {
+        ["state.json", "log.jsonl"].map(|f| fs::read(r.root.join(".checkpoint").join(f)).unwrap())
+    };
+    let before = files();
+    let v = view(&r);
+    assert!(before == files(), "the view wrote in .checkpoint");
+    let f = &v["features"][0];
+    assert_eq!(
+        (&f["state"], &f["over"], &f["waits"]["owner"]),
+        (&json!("building"), &json!(false), &json!("lmc")),
+        "{f}"
+    );
+    let start = rows(&ledger(&r), "task-start")[0]["ts"].clone();
+    let tasks = f["tasks"].as_array().unwrap();
+    assert_eq!(tasks[0]["status"], "in_progress", "{f}");
+    assert!(tasks[0]["since"].is_i64() && start.is_string(), "{f}");
+    assert_eq!(tasks[1]["status"], "pending", "{f}");
+    assert!(tasks[1]["since"].is_null(), "{f}");
+
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    assert_eq!(view(&r)["features"][0]["tasks"][0]["status"], "in_review");
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    let t = view(&r)["features"][0]["tasks"][0].clone();
+    assert_eq!(t["status"], "passed", "{t}");
+    assert!(t["took"].is_string(), "{t}");
+
+    let v = r.lmc(&["abandon"]);
+    r.answer(&v, "Abandon");
+    r.lmc(&["init", "spec.md", "--slug", "second"]);
+    let v = view(&r);
+    let all: Vec<(&Value, &Value)> = v["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (&f["slug"], &f["state"]))
+        .collect();
+    assert_eq!(all.len(), 2, "{v}");
+    assert!(all.contains(&(&json!("second"), &json!("planning"))), "{v}");
+    assert!(all.contains(&(&json!(SLUG), &json!("abandoned"))), "{v}");
+}
+
+/// The state of a feature in a worktree of its own stays in the session's checkout. The page names
+/// both, and shows the same from each.
+#[test]
+fn the_view_joins_a_worktree_with_the_feature_it_is_for() {
+    let r = Repo::with_worktree();
+    r.approved(json!({}));
+    let v = view(&r);
+    let trees = v["worktrees"].as_array().unwrap();
+    assert_eq!(trees.len(), 2, "{v}");
+    let at = v["features"][0]["at"].as_array().unwrap();
+    for t in trees {
+        assert!(at.contains(&t["id"]), "{v}");
+    }
+    let mut c = r.cmd();
+    c.env("LMC_ROOT", r.tree()).args(["view", "--json"]);
+    assert_eq!(last_json(&piped(c, "")), v);
+}
+
+/// An agent is on the page from its start to its end. One that a hook sent back to work is on it
+/// again, and a new process of the session has none of those before.
+#[test]
+fn the_view_shows_an_agent_until_it_ends() {
+    use std::time::{Duration, SystemTime};
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let transcript = r._tmp.0.join("agent.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let event = json!({"session_id": "s1", "agent_id": "a1", "agent_type": "lmc-sdlc:planner",
+                       "agent_transcript_path": transcript});
+    let agents = || view(&r)["worktrees"][0]["agents"].clone();
+    assert_eq!(agents(), json!([]));
+    r.hook("subagent-start", event.clone());
+    assert_eq!(agents()[0]["kind"], "lmc-sdlc:planner");
+    r.hook("subagent-stop", event);
+    assert_eq!(agents(), json!([]));
+    let later = SystemTime::now() + Duration::from_secs(60);
+    let file = fs::File::options().write(true).open(&transcript).unwrap();
+    file.set_modified(later).unwrap();
+    assert_eq!(agents()[0]["kind"], "lmc-sdlc:planner", "it went on");
+    r.hook(
+        "session-start",
+        json!({"source": "startup", "session_id": "s2"}),
+    );
+    assert_eq!(agents().as_array().unwrap().len(), 1, "of another session");
+    r.hook(
+        "session-start",
+        json!({"source": "resume", "session_id": "s1"}),
+    );
+    assert_eq!(agents(), json!([]));
+
+    // An id that is no plain name reaches no file.
+    r.hook(
+        "subagent-start",
+        json!({"session_id": "s1", "agent_id": "../state", "agent_transcript_path": transcript}),
+    );
+    assert_eq!(agents(), json!([]));
+    assert_eq!(r.lmc(&["status"])["phase"], "planning");
+}
+
+/// `lmc view` finds the server by the address it wrote, and takes only one that answers it there.
+#[test]
+fn the_view_opens_the_server_that_answers_at_its_address() {
+    use std::io::Read;
+    use std::net::TcpListener;
+    let r = Repo::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/secret/", listener.local_addr().unwrap());
+    let server = r._tmp.0.join("viewer");
+    let version = env!("CARGO_PKG_VERSION");
+    let body = json!({"url": url, "version": version});
+    fs::write(&server, format!("#!/bin/sh\necho '{body}' > \"$3\"\n")).unwrap();
+    Command::new("chmod")
+        .arg("755")
+        .arg(&server)
+        .status()
+        .unwrap();
+    let lmc = |args: &[&str]| {
+        let mut c = r.cmd();
+        c.env("LMC_VIEW", &server).args(args);
+        piped(c, "")
+    };
+    let closed = last_json(&lmc(&["view"]));
+    assert_eq!(closed["running"], false, "{closed}");
+    lmc(&["view", "serve"]);
+    let answers = std::thread::spawn(move || {
+        for status in ["200 OK", "404 Not Found"] {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut asked = [0; 512];
+            let n = s.read(&mut asked).unwrap();
+            assert!(asked[..n].starts_with(b"GET /secret/ HTTP/1.1\r\n"));
+            write!(s, "HTTP/1.1 {status}\r\n\r\n").unwrap();
+        }
+    });
+    let v = last_json(&lmc(&["view"]));
+    assert_eq!(v["running"], true, "{v}");
+    assert_eq!(v["open"], format!("open '{url}'"), "{v}");
+    let v = last_json(&lmc(&["view"]));
+    assert_eq!(v["running"], false, "another program has the port: {v}");
+    answers.join().unwrap();
 }

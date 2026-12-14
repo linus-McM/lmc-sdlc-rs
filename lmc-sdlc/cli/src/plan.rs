@@ -1029,7 +1029,7 @@ fn human_reason(p: &Plan, t: &Task, e: &mut Vec<String>) {
             // An action with no rule yet waits for the human's choice, which may be to deny it.
             let may_deny = |a: &Irreversible| {
                 a.rule_text()
-                    .map_or(true, |r| !Rule::parse(r).is_ok_and(|r| r.mode == "ask"))
+                    .is_none_or(|r| !Rule::parse(r).is_ok_and(|r| r.mode == "ask"))
             };
             let mut acts = p
                 .irreversible
@@ -1085,7 +1085,7 @@ pub fn validate(p: &Plan) -> (Vec<String>, Vec<Question>) {
                 MODES.join(", ")
             )),
         }
-        if r.by_human() && r.judged_by.as_deref().map_or(true, |j| j.trim().is_empty()) {
+        if r.by_human() && r.judged_by.as_deref().is_none_or(|j| j.trim().is_empty()) {
             e.push(format!(
                 "{}: a human requirement needs `judged_by`: one sentence that says what the human looks at and \
                  what counts as good",

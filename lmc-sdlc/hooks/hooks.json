@@ -105,6 +105,17 @@
         ]
       }
     ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -x \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" ] && exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" hook subagent-start; exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook subagent-start",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "SubagentStop": [
       {
         "hooks": [

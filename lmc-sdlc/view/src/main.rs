@@ -1,33 +1,32 @@
-//! Trial of the live view: one page that shows an lmc state file and follows it.
+//! The live page of lmc-sdlc. `lmc view serve` starts it.
 //!
-//! usage: lmc-view <state.json> [port]
+//! usage: lmc-view <lmc> <project> <record>
 //!
-//! It answers any `Host` still, so it is not for use beyond the trial (DNS rebinding).
+//! It follows `lmc view --json` in <project>, and writes its address to <record>, where `lmc view`
+//! finds it.
 
+mod guard;
 mod model;
+mod page;
 
-use model::Snapshot;
-use tokio::sync::watch::Receiver;
+use std::{error::Error, fs, path::Path};
 use topcoat::{
-    Result,
     asset::{AssetConfig, Manifest, ManifestEntry, RouterBuilderAssetExt},
-    context::{Cx, context},
-    router::{
-        Body, Router, page,
-        response::{IntoResponse, Response},
-        route,
-    },
-    runtime::{RuntimeLayer, SCRIPT, connected},
-    view::{View, emit, live, view},
+    router::Router,
+    runtime::{RuntimeLayer, SCRIPT},
 };
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
-    let port = std::env::args().nth(2).unwrap_or("0".into());
-    let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
-        .await
-        .unwrap();
-    println!("http://{}", listener.local_addr().unwrap());
+async fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [lmc, root, record] = &args[..] else {
+        return Err("usage: lmc-view <lmc> <project> <record>".into());
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let host = listener.local_addr()?.to_string();
+    let prefix = format!("/{}/", guard::secret());
+    let url = format!("http://{host}{prefix}");
+
     // Topcoat serves its browser script from an asset bundle beside the binary. Named here, it comes out
     // of the binary: `topcoat.js` is `browser/dist/index.js` of topcoat-runtime 0.12.1 (MIT), and has to
     // change with the version in Cargo.toml.
@@ -41,66 +40,33 @@ async fn main() {
         version: 1,
         assets: vec![script],
     };
+    let source = model::Source {
+        lmc: lmc.into(),
+        root: root.into(),
+    };
     let router = Router::builder()
-        .assets(AssetConfig::hosted_at("/js", manifest))
-        .with(model::watch())
+        .assets(AssetConfig::hosted_at(prefix.clone(), manifest))
+        .with(source.watch().await)
+        .layer(guard::Guard { host, prefix })
         .layer(RuntimeLayer::new())
-        .page(home)
-        .route(runtime)
-        .route(clock)
+        .page(page::home)
+        .route(page::runtime)
+        .route(page::clock)
+        .route(page::style)
         .build();
-    topcoat::serve(listener, router).await.unwrap();
+    publish(Path::new(record), &url)?;
+    println!("{url}");
+    topcoat::serve(listener, router).await?;
+    Ok(())
 }
 
-#[page("/")]
-async fn home(cx: &Cx) -> Result<impl View> {
-    Ok(view! {
-        <!DOCTYPE html>
-        <html>
-            <head>
-                <title>"lmc view"</title>
-                topcoat::runtime::script()
-                <script src="/js/clock.js"></script>
-            </head>
-            <body>
-                (live! {
-                    let mut state = context::<Receiver<Snapshot>>(cx).clone();
-                    loop {
-                        let now = state.borrow_and_update().clone();
-                        let token = emit! {
-                            <h1>(now.title) " (" (now.phase) ")"</h1>
-                            <ul>
-                                for (id, status, since) in now.tasks {
-                                    <li>(id) ": " (status) " " <span data-since=(since.to_string())></span></li>
-                                }
-                            </ul>
-                        }?;
-                        if !connected(cx) || state.changed().await.is_err() {
-                            break Ok(token);
-                        }
-                    }
-                })
-            </body>
-        </html>
-    })
-}
-
-#[route(GET "/js/topcoat.js")]
-async fn runtime(cx: &Cx) -> Result<Js> {
-    Ok(Js(include_str!("topcoat.js")))
-}
-
-#[route(GET "/js/clock.js")]
-async fn clock(cx: &Cx) -> Result<Js> {
-    Ok(Js(model::CLOCK))
-}
-
-struct Js(&'static str);
-
-impl IntoResponse for Js {
-    fn into_response(self, _cx: &Cx) -> Result<Response> {
-        Ok(Response::builder()
-            .header("Content-Type", "text/javascript")
-            .body(Body::from(self.0))?)
-    }
+/// Writes the address for `lmc view`, for this user's eyes only: it holds the secret.
+fn publish(record: &Path, url: &str) -> std::io::Result<()> {
+    let body = serde_json::json!({"url": url, "version": env!("CARGO_PKG_VERSION")}).to_string();
+    let _ = fs::remove_file(record);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(record)?, body.as_bytes())
 }

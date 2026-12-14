@@ -1485,7 +1485,7 @@ fn next_plan(ctx: &Ctx, st: &mut State) -> Res<Value> {
         || st
             .revise_from
             .as_ref()
-            .map_or(true, |from| *from == key && missing());
+            .is_none_or(|from| *from == key && missing());
     if st.revise && due {
         st.revise_from = Some(key);
         return planner_round(ctx, st, "revise", &errors, &pending);
@@ -1860,7 +1860,7 @@ pub fn in_flight(ctx: &Ctx, st: &State) -> Vec<String> {
 fn cut_off(led: &[Value], since: Option<u64>) -> bool {
     led.iter().any(|r| {
         (r["gate"] == "session" || (r["gate"] == "interrupt" && r["why"] != "turn"))
-            && since.map_or(true, |a| r["seq"].as_u64().unwrap_or(0) > a)
+            && since.is_none_or(|a| r["seq"].as_u64().unwrap_or(0) > a)
     })
 }
 
@@ -1986,7 +1986,7 @@ fn failures<'a>(led: &'a [Value], id: &str) -> Vec<&'a Value> {
             r["gate"] == "task-done"
                 && r["result"] == "fail"
                 && r["task"] == id
-                && base.map_or(true, |b| r["seq"].as_u64().unwrap_or(0) > b)
+                && base.is_none_or(|b| r["seq"].as_u64().unwrap_or(0) > b)
         })
         .collect()
 }
@@ -5983,7 +5983,7 @@ pub fn cmd_verify(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     let built: Vec<&plan::Task> = plan
         .tasks
         .iter()
-        .filter(|t| st.tasks.get(&t.id).map_or(true, |s| s.status != SKIPPED))
+        .filter(|t| st.tasks.get(&t.id).is_none_or(|s| s.status != SKIPPED))
         .collect();
     let total = built.len() + finals.len() + usize::from(gated.is_some());
     ctx.verify_mark(&started, 0, total);

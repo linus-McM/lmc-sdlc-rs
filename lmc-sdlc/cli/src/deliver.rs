@@ -64,10 +64,8 @@ pub fn possible(ctx: &Ctx) -> bool {
 
 /// The same folder in the repository's main checkout, where a map outlives the worktrees.
 fn main_checkout(ctx: &Ctx) -> Option<PathBuf> {
-    let list = ctx.git_in(&ctx.tree, &["worktree", "list", "--porcelain"])?;
-    let top = list.lines().next()?.strip_prefix("worktree ")?.to_string();
-    let prefix = ctx.git_in(&ctx.tree, &["rev-parse", "--show-prefix"])?;
-    Some(Path::new(&top).join(prefix.trim()))
+    let all = crate::worktree::checkouts(ctx, &ctx.tree);
+    all.into_iter().next().map(|(dir, _)| dir)
 }
 
 fn has_map(dir: &Path) -> bool {
