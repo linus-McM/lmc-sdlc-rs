@@ -69,7 +69,8 @@ static ROOT: LazyLock<Regex> =
 static LMC_CALL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\./)?\.checkpoint/lmc(\s|$)").unwrap());
 static READ_ONLY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(cat|head|tail|grep|rg|jq|ls|wc|less|stat|file|find|git check-ignore)\b").unwrap()
+    Regex::new(r"^(cat|head|tail|grep|rg|jq|ls|wc|less|stat|file|find|git check-ignore)(?:[\s<]|$)")
+        .unwrap()
 });
 /// The options with which `find` only reads. Every other one is refused: some run a command, delete,
 /// or write a file.
@@ -997,9 +998,16 @@ fn irreversible_rule(
 }
 
 /// True when git ignores `r`, a file of `dir`: it is no part of the change, and the shell gate never
-/// sees it. What lmc and Claude Code own is ignored too, and stays guarded.
+/// sees it. What lmc and Claude Code own is ignored too, and stays guarded. So does the code of another
+/// checkout in an ignored folder, such as a worktree.
 fn ignored(ctx: &Ctx, dir: &Path, r: &str) -> bool {
-    !crate::flow::own_path(r) && ctx.git_in(dir, &["check-ignore", "-q", "--", r]).is_some()
+    let nested = || {
+        let mut folders = Path::new(r).ancestors().skip(1);
+        folders.any(|f| f != Path::new("") && dir.join(f).join(".git").exists())
+    };
+    !crate::flow::own_path(r)
+        && ctx.git_in(dir, &["check-ignore", "-q", "--", r]).is_some()
+        && !nested()
 }
 
 fn post_edit(ctx: &Ctx, ev: &Value) -> Res<i32> {
@@ -1674,6 +1682,12 @@ fn let_end(ctx: &Ctx) -> Res<i32> {
 
 fn stop(ctx: &Ctx, ev: &Value) -> Res<i32> {
     let mut st = ctx.state()?;
+    // Another session drives the build: the end of this one's turn says nothing about it.
+    if let (Some(driver), Some(sid)) = (st.session.as_deref(), session_of(ev)) {
+        if driver != sid {
+            return Ok(0);
+        }
+    }
     if !actionable(ctx, &st) {
         return let_end(ctx);
     }

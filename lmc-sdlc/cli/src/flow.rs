@@ -1018,6 +1018,9 @@ pub fn cmd_init(ctx: &Ctx, args: &[String]) -> Res<Value> {
              (LMC_WORKTREE=off, --no-worktree, or no worktree can be made here)",
         );
     }
+    if let Some(why) = (!split).then(|| crate::streams::carries(ctx)).flatten() {
+        return fail(why);
+    }
     if !active.is_empty() && !split {
         return fail(
             "a feature that starts while another is active needs a git worktree of its own, and lmc made none \
@@ -1274,22 +1277,12 @@ pub fn cmd_next(ctx: &Ctx, args: &[String]) -> Res<Value> {
     }
     let answered = take_answers(ctx, &mut st)?.is_some();
     if let Some(why) = ctx.broken_seal() {
-        raise_alarm(ctx, &mut st, "seal", &why);
-        // The question names the edited file or row: the human must see what they accept.
-        let a = decide::ask(
+        let a = seal_ask(
             ctx,
             &mut st,
-            "seal",
-            "Tampering",
-            "Look at .checkpoint/state.json and .checkpoint/log.jsonl before you answer.".into(),
-            &format!("{why}. Accept it as it is now?"),
-            &[
-                (
-                    "Accept it",
-                    "Treat the current state and ledger as genuine and continue",
-                ),
-                ("Abandon", "End the feature"),
-            ],
+            &why,
+            "state.json",
+            ("Abandon", "End the feature"),
         );
         let v = verdict(&st, vec![a]);
         ctx.save(&st)?;
@@ -2065,6 +2058,13 @@ fn stretches(st: &State) -> Vec<(&str, Option<&str>)> {
     let starts = std::iter::once(first.as_str()).chain(st.gaps.iter().map(|g| g.1.as_str()));
     let ends = st.gaps.iter().map(|g| Some(g.0.as_str())).chain([None]);
     starts.zip(ends).collect()
+}
+
+/// The last commit of a feature that is set aside. `None` when it committed nothing.
+pub(crate) fn last_commit(st: &State) -> Option<&str> {
+    let ends = stretches(st).into_iter().rev();
+    ends.filter_map(|(from, to)| Some((from, to.or(st.head_seen.as_deref())?)))
+        .find_map(|(from, to)| (from != to).then_some(to))
 }
 
 /// Every file of the change: `dirty`, which is not committed, and what was committed since the first
@@ -3476,10 +3476,14 @@ fn next_building(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<Value> {
     if st.tasks.values().all(TaskState::settled) {
         return Ok(verify_step(ctx, st));
     }
-    if let Some(a) = crate::batch::ask(ctx, st, plan, &led) {
+    if let Some(mut a) = crate::batch::ask(ctx, st, plan, &led) {
         if crate::auto::on() {
+            // Only the human can say what to do with a file that lmc cannot put back.
+            if let Err(b) = crate::batch::eject(ctx, st, plan) {
+                a["intro"] = json!(b.reason);
+                return Ok(verdict(st, vec![a]));
+            }
             st.close();
-            crate::batch::eject(ctx, st, plan)?;
             let what = "The parked items are left out of this batch; `ejected.md` lists them.";
             crate::auto::record(ctx, st, "parked", what, None);
             let left = load_plan(ctx, st)?;
@@ -4746,6 +4750,27 @@ fn clear_alarm(ctx: &Ctx, st: &mut State, gate: &str, how: &str) {
     }
 }
 
+/// The question about a broken seal. It names the edited file or row: the human must see what they
+/// accept. `state` is where the state is, under `.checkpoint/`, and `no` the option beside "Accept it".
+fn seal_ask(ctx: &Ctx, st: &mut State, why: &str, state: &str, no: (&str, &str)) -> Value {
+    raise_alarm(ctx, st, "seal", why);
+    decide::ask(
+        ctx,
+        st,
+        "seal",
+        "Tampering",
+        format!("Look at {GATE}/{state} and {GATE}/log.jsonl before you answer."),
+        &format!("{why}. Accept it as it is now?"),
+        &[
+            (
+                "Accept it",
+                "Treat the current state and ledger as genuine and continue",
+            ),
+            no,
+        ],
+    )
+}
+
 /// The text of the Blocked question. The choice comes first: a pop-up cuts the end of a long
 /// question. The reason follows in the question itself: the human must see it, whatever the
 /// session printed first. `printed` is what a failing command printed, on lines of its own.
@@ -4881,6 +4906,14 @@ fn apply(ctx: &Ctx, st: &mut State, asked: &Pending, answer: &str) -> Res<Option
             return Ok(crate::worktree::answered(ctx, st, asked, text))
         }
         (crate::spec::YOURS, text) => return crate::spec::claimed(st, asked, text),
+        // The desk's: no feature is there to pause or to abandon.
+        ("seal", "Not yet") => {
+            return Ok(Some(
+                "the human did not accept the changed files, and until they do lmc goes on with nothing. Tell them so \
+                 and end your turn: `lmc next` asks again when they say continue."
+                    .into(),
+            ))
+        }
         ("claim", "Wait") => st.held = true,
         ("claim", "Replan") => {
             let shared = load_plan(ctx, st)
@@ -4986,7 +5019,12 @@ fn apply(ctx: &Ctx, st: &mut State, asked: &Pending, answer: &str) -> Res<Option
         ("stuck", "Retry") | ("parked", "Retry them") => retry_stuck(ctx, st, None),
         ("parked", "Ship without them") => {
             let plan = load_plan(ctx, st)?;
-            crate::batch::eject(ctx, st, &plan)?;
+            if let Err(b) = crate::batch::eject(ctx, st, &plan) {
+                return Ok(Some(format!(
+                    "the parked items are still in the batch: {}. Tell the human so; the question comes again.",
+                    b.reason
+                )));
+            }
         }
         // The human fixed the project: the next `lmc next` runs the baseline step again.
         ("baseline", "Retry") if st.phase == "building" => st.baseline_run = None,
@@ -5743,16 +5781,27 @@ const CONFIRM: [(&str, &str, &str, &str); 4] = [
     ),
 ];
 
-/// The desk's open question about a revert or the impossible list, asked again with the next
-/// step of any feature. The questions of `lmc ladder set` and `lmc init` come from those commands.
+/// The desk's question about a broken seal, when no feature is there to ask it, or its open question
+/// about a revert or the impossible list, asked again with the next step of any feature. The questions of
+/// `lmc ladder set` and `lmc init` come from those commands.
 fn desk_ask(ctx: &Ctx) -> Res<Option<Value>> {
     let (desk, mut st) = ctx.desk();
-    let a = match st.pending.as_ref().map(|p| p.kind.as_str()) {
-        Some("export") => Some(confirm_ask(&desk, &mut st, "export")),
-        Some("revert" | "caught") | None => crate::signals::revert_ask(&desk, &mut st),
-        Some(_) => None,
+    let broken = ctx.broken_seal();
+    // A feature that began since has asked it.
+    let settled = broken.is_none() && st.pending.as_ref().is_some_and(|p| p.kind == "seal");
+    if settled {
+        st.close();
+    }
+    let a = match (broken, st.pending.as_ref().map(|p| p.kind.as_str())) {
+        (Some(why), _) => {
+            let no = ("Not yet", "Look at the files first; nothing goes on");
+            Some(seal_ask(&desk, &mut st, &why, "shelved/", no))
+        }
+        (_, Some("export")) => Some(confirm_ask(&desk, &mut st, "export")),
+        (_, Some("revert" | "caught") | None) => crate::signals::revert_ask(&desk, &mut st),
+        _ => None,
     };
-    if a.is_some() {
+    if a.is_some() || settled {
         desk.save(&st)?;
     }
     Ok(a)

@@ -7,6 +7,7 @@ use crate::signals::span;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
+use std::path::Path;
 
 pub struct Wait {
     pub what: String,
@@ -221,9 +222,16 @@ fn uncommitted(ctx: &Ctx, st: &State) -> Option<String> {
         .flatten()
         .collect();
     files.extend(crate::flow::load_plan(ctx, st).map_or(vec![], |p| p.files()));
-    let dirty = ctx.dirty();
-    files.retain(|f| dirty.contains(f));
-    let left: Vec<String> = files.into_iter().collect();
+    // A file that no plan lists is its work too, unless it was there before.
+    let spec = ctx.rel(Path::new(&st.spec));
+    let stray = |f: &String| {
+        *f != spec
+            && !st.earlier.contains(f)
+            && !crate::flow::own_path(f)
+            && !crate::hooks::byproduct(f)
+    };
+    let mut left = ctx.dirty();
+    left.retain(|f| files.contains(f) || stray(f));
     (!left.is_empty()).then(|| {
         format!(
             "{} is built in this checkout, and {} not committed: {}. Commit first, so that the next feature does not \
@@ -256,6 +264,28 @@ pub fn set_aside(ctx: &Ctx, mut st: State) -> Res<String> {
          `/lmc-sdlc:run unshelve {}` goes on with it.",
         st.title, st.slug
     ))
+}
+
+/// Why no feature can start in this checkout: it is on the branch of a feature that is set aside, and the
+/// next pull request would carry that one's commits. A trunk is no feature's branch: the work leaves it
+/// for a branch of its own, and the pull request names what it carries (`deliver::carried`).
+pub fn carries(ctx: &Ctx) -> Option<String> {
+    let now = ctx.with_tree(ctx.root.clone()).branch()?;
+    let shelved = ctx.shelved();
+    let (_, st) = shelved.iter().find(|(_, st)| {
+        crate::worktree::split(st).is_none()
+            && st.branch.as_ref() == Some(&now)
+            && crate::flow::last_commit(st).is_some()
+    })?;
+    let base = crate::worktree::base_of(ctx);
+    let base = base.strip_prefix("origin/").unwrap_or(&base);
+    (!crate::deliver::is_trunk(&now, base)).then(|| {
+        format!(
+            "this checkout is on `{now}`, the branch of {}, which is set aside: the pull request of the next feature \
+             would carry its commits. Switch to another branch first, such as `{base}`",
+            st.title
+        )
+    })
 }
 
 /// The branch the feature was set aside on and the one its checkout is on now, when they differ. Only for
@@ -317,7 +347,7 @@ pub fn cmd_unshelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
         ));
     }
     st.branch = None;
-    let mut again = "";
+    let (mut again, mut gap) = ("", None);
     if let (Some(then), Some(now)) = (st.head_seen.take(), shelf.head()) {
         // What is committed in a worktree of its own is its work, whenever that was.
         let shared = crate::worktree::split(&st).is_none();
@@ -332,7 +362,8 @@ pub fn cmd_unshelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
             again = " Its checks run again, because the code has changed since.";
         }
         if shared && st.base().is_some() && then != now {
-            st.gaps.push((then, now.clone()));
+            gap = Some((then, now.clone()));
+            st.gaps.extend(gap.clone());
         }
         st.head_seen = Some(now);
     }
@@ -347,7 +378,7 @@ pub fn cmd_unshelve(ctx: &Ctx, args: &[String]) -> Res<Value> {
         "interrupt",
         "pass",
         "the feature was set aside and goes on now: no agent of before is at work",
-        json!({"why": "shelve"}),
+        json!({"why": "shelve", "gap": gap}),
     );
     crate::worktree::relist(ctx, &mut st)?;
     if let Some(plan) = &plan {

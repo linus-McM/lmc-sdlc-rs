@@ -254,10 +254,15 @@ fn commit(dir: &Path, files: &[String], message: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// True for a branch that no feature commits on, and for a checkout that is on none.
+pub(crate) fn is_trunk(branch: &str, base: &str) -> bool {
+    branch == base || branch == "HEAD" || TRUNKS.contains(&branch)
+}
+
 /// The branch the work goes on: the worktree's own, or a new one when the checkout is on a trunk.
 fn branch(dir: &Path, base: &str, slug: &str) -> Result<String, String> {
     let now = sh(dir, "git rev-parse --abbrev-ref HEAD")?;
-    if now != base && now != "HEAD" && !TRUNKS.contains(&now.as_str()) {
+    if !is_trunk(&now, base) {
         return Ok(now);
     }
     let new = format!("feat/{slug}");
@@ -341,8 +346,37 @@ fn pull(
     p
 }
 
-/// What the human reads in the pull request. What only they can judge comes first.
-fn body(ctx: &Ctx, st: &State, plan: &Plan, deleted: &[String], mapped: bool) -> String {
+/// The features that are set aside and whose commits the pull request into `base` carries: they were made
+/// in this checkout, on the trunk that the work began on.
+fn carried(ctx: &Ctx, base: &str) -> Vec<String> {
+    let within = |commit: &str, tip: &str| {
+        ctx.git_in(&ctx.tree, &["merge-base", "--is-ancestor", commit, tip])
+            .is_some()
+    };
+    ctx.shelved()
+        .iter()
+        .filter(|(_, aside)| crate::worktree::split(aside).is_none())
+        .filter(|(_, aside)| {
+            flow::last_commit(aside).is_some_and(|c| within(c, "HEAD") && !within(c, base))
+        })
+        .map(|(_, aside)| {
+            format!(
+                "The commits of {} are in this pull request too: that feature is set aside and not finished",
+                aside.title
+            )
+        })
+        .collect()
+}
+
+/// What the human reads in the pull request into `base`. What only they can judge comes first.
+fn body(
+    ctx: &Ctx,
+    st: &State,
+    plan: &Plan,
+    deleted: &[String],
+    mapped: bool,
+    base: &str,
+) -> String {
     let led = ctx.ledger_of(&st.slug);
     let mut l: Vec<String> = vec![];
     let mut part = |heading: &str, lines: Vec<String>| {
@@ -359,7 +393,8 @@ fn body(ctx: &Ctx, st: &State, plan: &Plan, deleted: &[String], mapped: bool) ->
         let text = |k: &str| t[k].as_str().unwrap_or("").to_string();
         format!("Not done, it is yours: {} ({})", text("title"), text("why"))
     });
-    part("Please check", judged.chain(open).collect());
+    let carried = carried(ctx, base).into_iter();
+    part("Please check", carried.chain(judged).chain(open).collect());
     let mut built: Vec<String> = plan
         .tasks
         .iter()
@@ -454,17 +489,17 @@ pub fn cmd_deliver(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     let dir = ctx.work(&st);
     let (message, text) = (dir.join("commit.md"), dir.join("pull-request.md"));
     let ask = plan.ambition.as_ref().map_or("", |a| a.ask.as_str());
-    let body = body(ctx, &st, &plan, &deleted, map.is_some());
+    let base = match &st.worktree {
+        Some(w) if !w.base.is_empty() => w.base.clone(),
+        _ => crate::worktree::base_of(ctx),
+    };
+    let body = body(ctx, &st, &plan, &deleted, map.is_some(), &base);
     for (path, text) in [
         (&message, format!("{}\n\n{ask}\n", st.title)),
         (&text, body),
     ] {
         crate::ctx::io("write the pull request", fs::write(path, text))?;
     }
-    let base = match &st.worktree {
-        Some(w) if !w.base.is_empty() => w.base.clone(),
-        _ => crate::worktree::base_of(ctx),
-    };
     let texts = [message.as_path(), text.as_path()];
     let mut pulls = vec![pull(&ctx.tree, &base, &st.slug, &work, &st.title, texts)];
     for (repo, tree) in &st.repos {

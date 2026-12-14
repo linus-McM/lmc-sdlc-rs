@@ -19108,6 +19108,263 @@ fn the_launcher_guards_a_stream_without_a_binary() {
     assert_eq!(pre(), 2);
 }
 
+/// A word that only begins like a reader is none: `cat=1 rm x` sets a variable and runs `rm`.
+#[test]
+fn an_assignment_is_no_plain_read() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let pre = |cmd: &str| {
+        let ev = json!({"tool_name": "Bash", "tool_use_id": "b1", "tool_input": {"command": cmd}});
+        (r.hook("pre-tool", ev.clone()), ev)
+    };
+    for cmd in [
+        "cat=1 rm .checkpoint/state.json",
+        "ls=1 cp x .checkpoint/state.json",
+        "cat-x .checkpoint/state.json",
+    ] {
+        assert_eq!(deny_of(&pre(cmd).0), "deny", "{cmd}");
+    }
+    for cmd in [
+        "cat .checkpoint/state.json",
+        "cat<.checkpoint/state.json",
+        "cd lmc; ls",
+    ] {
+        assert_eq!(pre(cmd).0, json!({}), "{cmd}");
+    }
+    // It is no read for the edit gates either: what it wrote is found.
+    let (_, ev) = pre("cat=1 python3 gen.py");
+    r.write("app.py", "x\n");
+    assert_eq!(r.hook("post-bash", ev)["decision"], "block");
+}
+
+/// Git ignores the folder of the worktrees, but not the code in them: it is another branch's, and no
+/// code is edited before the approval.
+#[test]
+fn another_checkout_in_an_ignored_folder_is_guarded() {
+    let r = Repo::new();
+    r.write(".gitignore", ".worktrees/\n");
+    commit_all(&r);
+    git(&r, &["worktree", "add", "-q", ".worktrees/other"]);
+    r.lmc(&["init", "spec.md"]);
+    let edit = |file: &str| {
+        let ev = json!({"tool_name": "Write", "tool_input": {"file_path": r.path(file)}});
+        r.hook("pre-tool", ev)
+    };
+    assert_eq!(deny_of(&edit(".worktrees/other/src/a.rs")), "deny");
+    assert_eq!(deny_of(&edit(".worktrees/other/a.rs")), "deny");
+    assert_eq!(edit(".worktrees/notes.md"), json!({}));
+}
+
+/// With every feature set aside, the desk asks about a broken seal: without it, every command names
+/// `lmc next`, and that has no feature to ask for.
+#[test]
+fn a_broken_seal_is_asked_about_with_every_feature_set_aside() {
+    let r = Repo::new();
+    commit_all(&r);
+    r.approved(json!({}));
+    set_aside(&r);
+    let log = r.root.join(".checkpoint/log.jsonl");
+    let forged = row("08:00:00", SLUG, "human", "pass", json!({}));
+    let text = fs::read_to_string(&log).unwrap();
+    fs::write(&log, format!("{text}{forged}\n")).unwrap();
+    let v = r.lmc(&["unshelve", SLUG]);
+    assert!(v["reason"].to_string().contains("run `lmc next`"), "{v}");
+
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    assert!(q.contains("1 ledger row was added"), "{q}");
+    assert_eq!(question(&r.lmc(&["next"])), q, "the same question");
+    assert_eq!(rows(&ledger(&r), "seal").len(), 1);
+    let h = r.answer(&v, "Not yet");
+    assert_eq!(h["decision"], "block", "Claude is told to wait: {h}");
+    assert_eq!(r.lmc(&["unshelve", SLUG])["ok"], false);
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "Accept it");
+    let led = ledger(&r);
+    let said = rows(&led, "reseal")[0]["detail"].as_str().unwrap();
+    assert!(said.contains("1 ledger row was added"), "{said}");
+    bring_back(&r);
+}
+
+/// A batch of two items in which T2 is parked. Others change its file while the batch is set aside:
+/// before T2 starts, or after its work in that file is committed.
+fn parked_after_a_gap(begun: bool) -> (Repo, Value) {
+    let r = Repo::new();
+    let items = ["one", "two"];
+    r.write("f2.sh", "echo old\n");
+    commit_all(&r);
+    batch(&r, &items);
+    r.plan(batch_plan(&items, 2, json!([])));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    let build = || {
+        for f in ["f1.sh", "f2.sh"] {
+            r.write(f, "echo new\n");
+        }
+    };
+    if begun {
+        r.lmc(&["next"]);
+        build();
+        commit_all(&r);
+    }
+    set_aside(&r);
+    r.write(
+        "f2.sh",
+        if begun {
+            "echo new\necho theirs\n"
+        } else {
+            "echo theirs\n"
+        },
+    );
+    commit_all(&r);
+    bring_back(&r);
+    r.lmc(&["next"]);
+    if !begun {
+        build();
+    }
+    let finding = json!([{"severity": "important", "problem": "It prints the wrong word.", "path": "f2.sh", "line": 1}]);
+    let mut v = json!(null);
+    for round in 0..3 {
+        for t in ["T1", "T2"].iter().skip(round.min(1)) {
+            assert_eq!(r.lmc(&["task", "check", t])["ok"], true);
+        }
+        r.lmc(&["next"]);
+        fail_review(&r, "T2", finding.clone());
+        if round == 0 {
+            r.review("T1", "PASS", &[]);
+        }
+        v = r.lmc(&["next"]);
+    }
+    assert!(question(&v).contains("[lmc parked-"), "{v}");
+    (r, v)
+}
+
+/// "Ship without them" takes back the work of the item, and not what others committed in its file while
+/// the batch was set aside.
+#[test]
+fn an_ejected_file_keeps_the_commits_of_others() {
+    let text = |r: &Repo, f: &str| fs::read_to_string(r.root.join(f)).unwrap();
+    let (r, v) = parked_after_a_gap(false);
+    r.answer(&v, "Ship without them");
+    assert_eq!(text(&r, "f2.sh"), "echo theirs\n");
+    assert_eq!(rows(&ledger(&r), "item-eject").len(), 1);
+
+    // Both changed it: lmc cannot take the two apart.
+    let (mut r, v) = parked_after_a_gap(true);
+    let h = r.answer(&v, "Ship without them");
+    assert!(h["reason"].to_string().contains("f2.sh"), "{h}");
+    assert_eq!(text(&r, "f2.sh"), "echo new\necho theirs\n");
+    let led = ledger(&r);
+    assert!(rows(&led, "item-eject").is_empty(), "{led:?}");
+    assert!(rows(&led, "impossible").is_empty(), "{led:?}");
+    // A build that decides by itself asks the human then.
+    r.auto = true;
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains("[lmc parked-"), "{v}");
+    assert!(
+        action(&v, "ask")["intro"].to_string().contains("f2.sh"),
+        "{v}"
+    );
+}
+
+/// On the branch of a feature that is set aside, the next one would carry its commits into its own pull
+/// request.
+#[test]
+fn no_feature_starts_on_the_branch_of_a_shelved_one() {
+    for committed in [true, false] {
+        let r = Repo::new();
+        commit_all(&r);
+        git(&r, &["branch", "-M", "main"]);
+        git(&r, &["switch", "-q", "-c", "feat/first"]);
+        r.approved(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+        if committed {
+            r.lmc(&["next"]);
+            r.write("greet.sh", "echo hello\n");
+            commit_all(&r);
+        }
+        set_aside(&r);
+        r.write("other.md", "# Other\n\nCut text.\n");
+        let v = r.lmc(&["init", "other.md"]);
+        assert_eq!(v["ok"], !committed, "{v}");
+        if committed {
+            let why = v["reason"].as_str().unwrap();
+            assert!(why.contains("feat/first") && why.contains("main"), "{why}");
+            assert!(!r.root.join("lmc/other").exists());
+            git(&r, &["switch", "-q", "main"]);
+            assert_eq!(r.lmc(&["init", "other.md"])["ok"], true);
+        }
+    }
+}
+
+/// On a trunk the commits of a feature that is set aside are in the next pull request: it says so first.
+#[test]
+fn a_pull_request_names_the_shelved_feature_it_carries() {
+    let mut r = Repo::hands_off();
+    r.worktree = false;
+    r.hands_off_to_build(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    r.write("greet.sh", "echo hello\n");
+    commit_all(&r);
+    set_aside(&r);
+    r.write("other.md", "# Other\n\nCut text.\n");
+    assert_eq!(r.lmc(&["init", "other.md"])["ok"], true);
+    plan_at(&r, "other", "cut.sh");
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    r.lmc(&["next", "--stage", "build"]);
+    r.write("cut.sh", "x\n");
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["verify"])["ok"], true);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    r.lmc(&["next"]);
+    let d = r.lmc(&["deliver"]);
+    assert_eq!(d["ok"], true, "{d}");
+    let body = fs::read_to_string(r._tmp.0.join("bin/gh-body")).unwrap();
+    let first = body
+        .split("## Please check\n\n- ")
+        .nth(1)
+        .unwrap_or_default();
+    assert!(first.starts_with("The commits of Add greeting"), "{body}");
+}
+
+/// A file that no plan lists is the feature's work too. Committed while the feature is set aside, it would
+/// be in no review.
+#[test]
+fn a_file_outside_the_plan_is_committed_before_the_feature_is_set_aside() {
+    let r = Repo::new();
+    commit_all(&r);
+    r.write("mine.txt", "x\n");
+    r.approved(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    r.lmc(&["next"]);
+    fs::create_dir_all(r.root.join("__pycache__")).unwrap();
+    r.write("__pycache__/a.pyc", "x");
+    r.write("helper.sh", "x\n");
+    let v = r.lmc(&["shelve", "--stopped"]);
+    let why = v["reason"].as_str().unwrap_or_default();
+    assert!(why.contains("not committed: helper.sh."), "{v}");
+    git(&r, &["add", "helper.sh"]);
+    let name = ["-c", "user.name=test", "-c", "user.email=test@example.com"];
+    git(&r, &[&name[..], &["commit", "-qm", "helper"]].concat());
+    set_aside(&r);
+}
+
+/// The end of a turn in a second window says nothing about the build of the first one.
+#[test]
+fn the_stop_hook_leaves_another_session_alone() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    lmc_call_from(&r, "s1");
+    r.lmc(&["next"]);
+    let before = saved(&r);
+    assert_eq!(r.hook("stop", json!({"session_id": "s2"})), json!({}));
+    assert_eq!(saved(&r), before);
+    let h = r.hook("stop", json!({"session_id": "s1"}));
+    assert_eq!(h["decision"], "block", "{h}");
+}
+
 // ------------------------------------------------------------------ the live view
 
 /// What the page shows.
