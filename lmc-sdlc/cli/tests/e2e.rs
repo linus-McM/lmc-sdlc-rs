@@ -18387,6 +18387,62 @@ fn a_replan_in_words_the_human_did_not_type_is_confirmed() {
     assert_eq!(r.lmc(&["status"])["phase"], "planning");
 }
 
+/// Words picked from inside the human's message are not their change: a question, or part of a
+/// sentence, is confirmed first, and the approval stands until they answer.
+#[test]
+fn a_replan_in_words_picked_from_a_question_is_confirmed() {
+    let ready = || {
+        let mut r = Repo::new();
+        r.approved(json!({}));
+        r.auto = true;
+        lmc_call_from(&r, "s1");
+        r
+    };
+    let r = ready();
+    let clipped = format!(
+        "{}Could you look at the log, greet in French, and tell me why T2 fails?",
+        "The log is long. ".repeat(500)
+    );
+    for (said, words) in [
+        ("Why did T2 fail the tests?", "T2 fail the tests"),
+        (
+            "I do not think T2 should print goodbye, keep going.",
+            "T2 should print goodbye",
+        ),
+        (
+            "I do not think T2 should print goodbye, keep going.",
+            "keep going",
+        ),
+        (
+            "Do not, under any circumstances, greet in French.",
+            "greet in French",
+        ),
+        (clipped.as_str(), "greet in French"),
+        ("Greet in French\nWhy did T2 fail?", "T2 fail"),
+        ("yes", "yes"),
+    ] {
+        say(&r, said);
+        let c = r.lmc(&["replan", words]);
+        assert!(is_decision(&c), "{said}: {c}");
+        r.answer(&c, "Keep going");
+        assert_eq!(r.lmc(&["status"])["phase"], "building", "{said}");
+    }
+    say(&r, "Thanks. Rename greet.sh to hello.sh!");
+    assert!(kinds(&r.lmc(&["replan", "rename greet.sh to hello.sh"])).is_empty());
+    assert_eq!(r.lmc(&["status"])["phase"], "planning");
+    for said in [
+        "Greet in French\nWhy did T2 fail?",
+        "Why did T2 fail? Greet in French.",
+    ] {
+        let r = ready();
+        say(&r, said);
+        assert!(
+            kinds(&r.lmc(&["replan", "greet in French"])).is_empty(),
+            "{said}"
+        );
+    }
+}
+
 /// Finding 14: a file that git ignores is no part of the change: Write may write it, as the shell may.
 #[test]
 fn an_ignored_file_is_let_through() {

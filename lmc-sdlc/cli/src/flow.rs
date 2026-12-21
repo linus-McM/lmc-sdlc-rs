@@ -5906,12 +5906,51 @@ pub(crate) fn confirm_ask(ctx: &Ctx, st: &mut State, kind: &str) -> Value {
     )
 }
 
-/// True when `words` are in the human's last message, whatever its spaces and capitals.
+/// True when `words`, of two words or more, are the human's whole last message or a whole line
+/// or sentence of it, whatever its spaces, its capitals and a "please", and not a question. Words
+/// picked from inside a sentence ("Why did T3 fail the tests?") are not the human's change.
 fn typed_by_human(st: &State, words: &str) -> bool {
-    let fold = |s: &str| plain(s, usize::MAX).to_lowercase();
-    st.said
-        .as_deref()
-        .is_some_and(|said| fold(said).contains(&fold(words)))
+    let norm = |s: &str| {
+        let s = plain(s, usize::MAX).to_lowercase();
+        let s = s.trim_end_matches(['.', '!']);
+        let s = s.strip_prefix("please ").unwrap_or(s);
+        s.strip_suffix(" please").unwrap_or(s).to_string()
+    };
+    let words = norm(words);
+    if words.split_whitespace().count() < 2 {
+        return false;
+    }
+    let Some(said) = st.said.as_deref() else {
+        return false;
+    };
+    let mut parts = split_sentences(said);
+    // The state keeps a long message clipped: its last sentence may be a question cut short.
+    // Whole, the message may be one sentence written over several lines.
+    if said.ends_with('…') {
+        parts.pop();
+    } else {
+        parts.push(said);
+    }
+    parts.iter().any(|s| !s.ends_with('?') && norm(s) == words)
+}
+
+/// The lines and sentences of `text`. A sentence ends at '.', '!' or '?' before a space or the end
+/// of the text, so a dot inside a word (`lib.rs`, `2.0`) ends none.
+fn split_sentences(text: &str) -> Vec<&str> {
+    let mut out = vec![];
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let ends =
+            matches!(c, '.' | '!' | '?') && chars.peek().is_none_or(|(_, n)| n.is_whitespace());
+        if ends || c == '\n' {
+            out.push(text[start..=i].trim());
+            start = i + 1;
+        }
+    }
+    out.push(text[start..].trim());
+    out.retain(|s| !s.is_empty());
+    out
 }
 
 /// The human asks to replan or abandon; lmc confirms with them through AskUserQuestion.
