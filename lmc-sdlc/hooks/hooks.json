@@ -81,6 +81,41 @@
         ]
       }
     ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -x \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" ] && exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" hook post-bash; exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook post-bash",
+            "timeout": 10,
+            "onFailure": "block"
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -x \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" ] && exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" hook post-mcp; exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook post-mcp",
+            "timeout": 10,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -x \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" ] && exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc-bin\" hook subagent-start; exec \"${CLAUDE_PLUGIN_ROOT}/scripts/lmc\" hook subagent-start",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "SubagentStop": [
       {
         "hooks": [

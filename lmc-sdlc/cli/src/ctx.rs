@@ -159,6 +159,9 @@ pub struct DiagramState {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct State {
     pub version: u32,
+    /// The version of lmc that wrote this state. Each write puts its own here (`Ctx::newer`).
+    #[serde(default, serialize_with = "own_version")]
+    pub lmc: String,
     pub slug: String,
     pub title: String,
     pub phase: String,
@@ -173,6 +176,10 @@ pub struct State {
     pub approved: Option<Approved>,
     #[serde(default)]
     pub planner_rounds: u32,
+    /// The last ledger row when `lmc next` last sent the planner, until it ends: a restart of
+    /// Claude Code after that row cut the planner off (`flow::planner`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner_at: Option<u64>,
     #[serde(default)]
     pub checked: Option<String>,
     #[serde(default)]
@@ -186,6 +193,34 @@ pub struct State {
     /// The human asked for a change before approval; the next `lmc next` sends the planner back.
     #[serde(default)]
     pub revise: bool,
+    /// HEAD at the first approval: the whole change is what came after it. A later approval has a
+    /// head of its own (`Approved::head`), and work that was committed in between is before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_head: Option<String>,
+    /// Claude Code has started since the last `lmc next`. An agent sent before may have died with the
+    /// process of then, or still be at work in another session: no hook can tell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
+    /// Each time the feature was set aside, after its approval: HEAD then, and HEAD when it went on.
+    /// What was committed between the two is not its work.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<(String, String)>,
+    /// HEAD as lmc last saw it: when it moved, someone committed outside lmc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_seen: Option<String>,
+    /// The branch its code was on when the feature was set aside, while it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The human confirmed `lmc shelve`: the next `lmc next` sets the feature aside.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aside: bool,
+    /// What the human typed last: `lmc replan` takes words without a question only from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
+    /// The hash of plan.json when the planner was sent for `revise`: while the plan is still that,
+    /// the change is not in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revise_from: Option<String>,
     /// The human decision lmc is waiting on (asked with AskUserQuestion).
     #[serde(default)]
     pub pending: Option<Pending>,
@@ -396,6 +431,24 @@ pub struct State {
 }
 
 impl State {
+    /// The commit the whole change is counted from: HEAD at the first approval. The state of an lmc
+    /// that did not keep it has the head of the last one.
+    pub fn base(&self) -> Option<&String> {
+        let last = || self.approved.as_ref()?.head.as_ref();
+        self.first_head.as_ref().or_else(last)
+    }
+
+    /// True when the session `sid` drives the feature, or none does yet.
+    pub fn driven_by(&self, sid: &str) -> bool {
+        self.session.as_deref().is_none_or(|s| s == sid)
+    }
+
+    /// The plan has to change: the next `lmc next` sends the planner.
+    pub fn revise_again(&mut self) {
+        self.revise = true;
+        self.revise_from = None;
+    }
+
     /// Every decision lmc waits on: one pop-up can ask several.
     pub fn open(&self) -> impl Iterator<Item = &Pending> {
         self.pending.iter().chain(&self.beside)
@@ -503,11 +556,22 @@ pub struct Ctx {
 /// stream, with its state in `streams/<slug>.json`.
 const MAIN: &str = "state.json";
 const STREAMS: &str = "streams";
+/// The features the human set aside (`lmc shelve`): none is active, and each keeps its state.
+const SHELF: &str = "shelved";
 /// The state of the questions that are about the repository, not about one feature.
 const DESK: &str = "desk.json";
 pub const LADDER: &str = "ladder.json";
 /// The job of the desk's ledger rows. No feature has this slug.
 pub const DESK_JOB: &str = "desk";
+
+fn own_version<S: serde::Serializer>(_: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(crate::VERSION)
+}
+
+/// The numbers of a version, to compare two.
+pub fn version_parts(v: &str) -> Vec<u32> {
+    v.split('.').map(|n| n.parse().unwrap_or(0)).collect()
+}
 
 fn load(file: &Path) -> Option<State> {
     serde_json::from_str(&fs::read_to_string(file).ok()?).ok()
@@ -537,8 +601,10 @@ impl Ctx {
     /// environment that names one.
     pub fn from(here: &Path) -> Ctx {
         for d in here.ancestors() {
-            if d.join(GATE).join("state.json").exists() {
-                return Ctx::at(d.to_path_buf());
+            let at = || Ctx::at(d.to_path_buf());
+            // A project whose features are all set aside has no `state.json`.
+            if d.join(GATE).is_dir() && (at().has_state() || !at().states_in(SHELF).is_empty()) {
+                return at();
             }
         }
         for d in here.ancestors() {
@@ -585,7 +651,7 @@ impl Ctx {
     /// Where a feature that begins now keeps its state: `state.json` when no feature is active
     /// there, else a file of its own.
     pub fn slot(&self, slug: &str) -> Ctx {
-        let free = load(&self.main_path()).map_or(true, |st| st.phase == "done");
+        let free = load(&self.main_path()).is_none_or(|st| st.phase == "done");
         self.bound(if free {
             self.main_path()
         } else {
@@ -604,7 +670,11 @@ impl Ctx {
     }
 
     fn streams(&self) -> Vec<PathBuf> {
-        let mut all: Vec<PathBuf> = fs::read_dir(self.gate.join(STREAMS))
+        self.states_in(STREAMS)
+    }
+
+    pub fn states_in(&self, dir: &str) -> Vec<PathBuf> {
+        let mut all: Vec<PathBuf> = fs::read_dir(self.gate.join(dir))
             .into_iter()
             .flatten()
             .flatten()
@@ -627,6 +697,7 @@ impl Ctx {
         ]
         .iter()
         .any(|f| self.gate.join(f).exists())
+            || !self.states_in(SHELF).is_empty()
     }
 
     /// One feature at most, and no question of the desk: every hook event is about `state.json`.
@@ -638,6 +709,20 @@ impl Ctx {
     pub fn features(&self) -> Vec<(Ctx, State)> {
         let mut files = vec![self.main_path()];
         files.extend(self.streams());
+        self.loaded(files)
+    }
+
+    /// The features the human set aside, by slug.
+    pub fn shelved(&self) -> Vec<(Ctx, State)> {
+        self.loaded(self.states_in(SHELF))
+    }
+
+    /// Where `slug` keeps its state while it is set aside.
+    pub fn shelf(&self, slug: &str) -> Ctx {
+        self.bound(self.gate.join(SHELF).join(format!("{slug}.json")))
+    }
+
+    fn loaded(&self, files: Vec<PathBuf>) -> Vec<(Ctx, State)> {
         files
             .into_iter()
             .filter_map(|f| load(&f).map(|st| (self.bound_to(f, Some(&st)), st)))
@@ -648,6 +733,22 @@ impl Ctx {
         let mut all = self.features();
         all.retain(|(_, st)| st.phase != "done");
         all
+    }
+
+    /// Why this lmc leaves the project alone: a newer lmc wrote the state of a feature that is active
+    /// or set aside. This one would drop the fields it does not know.
+    pub fn newer(&self) -> Option<String> {
+        let own = crate::VERSION;
+        let (_, st) = self
+            .active()
+            .into_iter()
+            .chain(self.shelved())
+            .find(|(_, st)| version_parts(&st.lmc) > version_parts(own))?;
+        Some(format!(
+            "lmc {} wrote the state of {}, and this is lmc {own}, which must not change it. The human runs \
+             `/reload-plugins` or starts a new Claude Code session, so that the newer plugin runs",
+            st.lmc, st.title
+        ))
     }
 
     /// The finished features lmc still asks about: the keep rule is open, or the kill's lesson
@@ -707,9 +808,13 @@ impl Ctx {
     /// Remove the state file of a stream, as lmc's own write. The feature in `state.json` keeps
     /// its file: the next one takes it over.
     pub fn forget(&self) {
-        if self.file == self.main_path() {
-            return;
+        if self.file != self.main_path() {
+            self.drop_state();
         }
+    }
+
+    /// Remove the state file, as lmc's own write.
+    pub fn drop_state(&self) {
         let _lock = self.lock();
         let intact = self.hold_seal();
         let _ = fs::remove_file(&self.file);
@@ -963,10 +1068,7 @@ impl Ctx {
     /// ids, FINAL and decision ids repeat in every feature of a repository, and a spec can be
     /// planned twice, so nothing that decides or reports for one feature reads the whole ledger.
     pub fn ledger_of(&self, slug: &str) -> Vec<Value> {
-        let mut led = self.ledger();
-        led.retain(|r| r["job"] == slug);
-        let start = led.iter().rposition(|r| r["gate"] == "init").unwrap_or(0);
-        led.split_off(start)
+        rows_of(&self.ledger(), slug)
     }
 
     /// Append one row `{ts, job, gate, result, detail, seq, ...extra}` and return its seq.
@@ -1033,9 +1135,10 @@ impl Ctx {
     }
 
     /// The files the seal covers besides `state.json` and the ledger, where they exist: the
-    /// streams, the desk and the ladder.
+    /// streams, the features set aside, the desk and the ladder.
     fn sealed(&self) -> Vec<PathBuf> {
         let mut all = self.streams();
+        all.extend(self.states_in(SHELF));
         all.extend([DESK, LADDER].map(|f| self.gate.join(f)));
         all.retain(|p| p.exists());
         all
@@ -1168,6 +1271,14 @@ impl Ctx {
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// The file names a git command prints, as they are on disk.
+    pub fn names(&self, args: &[&str]) -> Option<BTreeSet<String>> {
+        let all = [&["-c", "core.quotepath=false"], args].concat();
+        let out = self.git_in(&self.tree, &all)?;
+        let names = out.lines().filter(|l| !l.is_empty());
+        Some(names.map(String::from).collect())
+    }
+
     /// Every path git reports as changed, deleted or new where the feature's code is, relative
     /// to the project root, with untracked files listed one by one. Empty when the project is
     /// not a git repository.
@@ -1208,6 +1319,18 @@ impl Ctx {
             .filter(|p| !p.is_empty())
             .map(String::from)
             .collect()
+    }
+
+    /// The branch the feature's code is on: `HEAD` when it is on none.
+    pub fn branch(&self) -> Option<String> {
+        self.git_in(&self.tree, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .map(|b| b.trim().to_string())
+    }
+
+    /// True when `tip` holds the commit `commit`.
+    pub fn within(&self, commit: &str, tip: &str) -> bool {
+        self.git_in(&self.tree, &["merge-base", "--is-ancestor", commit, tip])
+            .is_some()
     }
 
     /// The commit the feature's code is at.
@@ -1262,6 +1385,13 @@ impl Ctx {
     }
 }
 
+/// The rows of the feature `slug` in the whole ledger `led` (`Ctx::ledger_of`).
+pub fn rows_of(led: &[Value], slug: &str) -> Vec<Value> {
+    let mut own: Vec<Value> = led.iter().filter(|r| r["job"] == slug).cloned().collect();
+    let start = own.iter().rposition(|r| r["gate"] == "init").unwrap_or(0);
+    own.split_off(start)
+}
+
 /// The last row of `gate` for `task` with seq greater than `after`.
 pub fn last<'a>(
     ledger: &'a [Value],
@@ -1272,7 +1402,7 @@ pub fn last<'a>(
     ledger.iter().rev().find(|r| {
         r["gate"] == gate
             && r["task"] == task
-            && after.map_or(true, |a| r["seq"].as_u64().unwrap_or(0) > a)
+            && after.is_none_or(|a| r["seq"].as_u64().unwrap_or(0) > a)
     })
 }
 
@@ -1383,6 +1513,12 @@ pub fn epoch() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// When `p` was last changed, in seconds since the Unix epoch.
+pub fn modified(p: &Path) -> Option<i64> {
+    let at = fs::metadata(p).and_then(|m| m.modified()).ok()?;
+    Some(at.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64)
 }
 
 /// `secs` since the Unix epoch as the UTC timestamp `now` writes.

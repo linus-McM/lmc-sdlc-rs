@@ -7,24 +7,32 @@ case "$1:$0" in hook:*/*) b="${0%/*}/lmc-bin"; [ -x "$b" ] && exec "$b" "$@" ;; 
 here=$(cd "$(dirname "$0")" && pwd)
 bin="$here/lmc-bin"
 cli="$here/../cli"
+work="$here/.." # the cargo workspace: it holds the versions, the lockfile and the build output
 stale() {
-  [ ! -x "$bin" ] || [ -n "$(find "$cli/src" "$cli/Cargo.toml" "$cli/Cargo.lock" -newer "$bin" 2>/dev/null | head -n 1)" ]
+  [ ! -x "$bin" ] || [ -n "$(find "$cli/src" "$cli/Cargo.toml" "$work/Cargo.toml" "$work/Cargo.lock" -newer "$bin" 2>/dev/null | head -n 1)" ]
 }
 # A gate hook never builds: its timeout (10 s) is shorter than a release build, and a hook killed
 # mid-build would leave the lock behind and block every later tool call. Gate hooks run the
 # binary that exists; the SessionStart hook (`--version`, not `hook`) builds a missing or stale
 # one, and `.checkpoint/lmc` calls rebuild a stale one. With no binary, a project without an
-# active feature (no state.json, or phase done, which an abandoned feature also has) has nothing
-# to guard; with one, PreToolUse fails closed (exit 2), so only a new session can rebuild. Every
-# other hook exits 0 silently: PreToolUse already said it once and stops every tool call, and a
-# blocked Stop would loop.
+# active feature (no state in state.json or streams/, or only phase done, which an abandoned feature
+# also has) has nothing to guard; with one, PreToolUse fails closed (exit 2) and lets one command through: the build,
+# exactly as the refusal names it (a plugin update in an open session starts no SessionStart). A
+# quote inside a JSON string is escaped, so no other text of the event matches. Every other hook
+# exits 0 silently: PreToolUse already said it once and stops every tool call, and a blocked Stop
+# would loop.
 if [ "$1" = hook ]; then
   [ -x "$bin" ] && exec "$bin" "$@"
-  st="${LMC_ROOT:-${CLAUDE_PROJECT_DIR:-$PWD}}/.checkpoint/state.json"
-  [ -f "$st" ] || exit 0
-  grep -q '"phase": *"done"' "$st" && exit 0
+  gate="${LMC_ROOT:-${CLAUDE_PROJECT_DIR:-$PWD}}/.checkpoint"
+  open=
+  for st in "$gate/state.json" "$gate"/streams/*.json; do
+    [ -f "$st" ] && ! grep -q '"phase": *"done"' "$st" && open=1
+  done
+  [ -n "$open" ] || exit 0
   [ "$2" = pre-tool ] || exit 0
-  echo "lmc-sdlc: lmc is not built, so its gates cannot run; a new Claude Code session builds it." >&2
+  build="sh '$here/lmc' --version"
+  case "$(cat)" in *"\"command\":\"$build\""* | *"\"command\": \"$build\""*) exit 0 ;; esac
+  echo "lmc-sdlc: lmc is not built, so its gates cannot run. Run exactly this command with Bash, alone, to build it (about a minute): $build" >&2
   exit 2
 fi
 if [ -d "$cli" ] && stale; then
@@ -40,7 +48,7 @@ if [ -d "$cli" ] && stale; then
     if stale; then
       echo "lmc-sdlc: building lmc (first run or changed sources)..." >&2
       if (cd "$cli" && cargo build --release --locked --quiet) >&2 \
-        && install -m 0755 "$cli/target/release/lmc" "$bin.tmp" && mv "$bin.tmp" "$bin"; then
+        && install -m 0755 "$work/target/release/lmc" "$bin.tmp" && mv "$bin.tmp" "$bin"; then
         :
       elif [ -x "$bin" ]; then
         echo "lmc-sdlc: build failed; using the previous lmc" >&2
@@ -53,7 +61,7 @@ if [ -d "$cli" ] && stale; then
     fi
     rmdir "$lock"
   elif [ ! -x "$bin" ]; then
-    echo "lmc-sdlc: lmc is not built and cargo is missing. Install Rust 1.80+ (https://rustup.rs)." >&2
+    echo "lmc-sdlc: lmc is not built and cargo is missing. Install Rust 1.99+ (https://rustup.rs)." >&2
     exit 2
   fi
 fi

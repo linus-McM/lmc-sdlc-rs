@@ -326,8 +326,7 @@ pub fn list(ctx: &Ctx) -> Option<String> {
 /// True when a run is worth another try: it used another model than today's default, or an
 /// older lmc.
 fn outdated(model: &str, lmc: &str) -> bool {
-    let parts = |v: &str| -> Vec<u32> { v.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
-    model != DEFAULT_MODEL || parts(lmc) < parts(crate::VERSION)
+    model != DEFAULT_MODEL || version_parts(lmc) < version_parts(crate::VERSION)
 }
 
 /// One line for the start of a session, when open entries last ran on what is now outdated.

@@ -594,6 +594,7 @@ fn approve_is_human_only() {
             .contains("greet in French too"),
         "{v}"
     );
+    r.plan(json!({"title": "Add greeting, in French too"}));
     let v = r.to_ready();
     r.answer(&v, "Approve");
     assert_eq!(r.lmc(&["status"])["phase"], "building");
@@ -2901,7 +2902,7 @@ fn a_change_request_outranks_the_spec_for_the_reviewer() {
     let v = r.to_ready();
     r.answer(&v, "print bonjour, not hello");
     r.lmc(&["next"]);
-    r.plan(json!({}));
+    r.plan(json!({"title": "Add greeting, in French"}));
     let v = r.to_ready();
     r.answer(&v, "Approve");
     r.write("greet.sh", "echo hello\n");
@@ -3978,7 +3979,7 @@ fn answers_are_in_time_order_with_the_change_last() {
     let v = r.to_ready();
     r.answer(&v, "use bash after all");
     r.lmc(&["next"]);
-    r.plan(json!({}));
+    r.plan(json!({"title": "Add greeting, with bash"}));
     let v = r.to_ready();
     let md = work_file(&r, "plan.md");
     let (q1, c1) = (md.find("**Q1**").unwrap(), md.find("**C1**").unwrap());
@@ -5009,14 +5010,9 @@ fn the_refusal_of_a_second_spec_says_what_the_human_can_do() {
     // AT-PS1, SG-13: it says what the active feature waits on, and what a second stream needs.
     assert_eq!(
         v["reason"],
-        "Add greeting is still being planned, and one feature is active at a time. Finish it with /lmc-sdlc:plan, \
-         or tell Claude to abandon it. Add greeting waits on its session (/lmc-sdlc:plan). More than one feature \
-         at once needs rung 5, and the project is on rung 2. Missing: the last finished feature was built in a \
-         worktree of its own (finish a feature that `lmc init` put in a worktree); the last finished feature had \
-         a passing baseline (finish a feature whose plan has a `baseline` that passes); its pre-merge gate ran \
-         (give the worktrees a pre-merge gate, and finish a feature with it); the human attests: CI runs on every \
-         agent branch (`lmc ladder set ci yes`); the human attests: each change gets a preview environment \
-         (`lmc ladder set preview yes`). `lmc ladder` shows the ladder.",
+        "Add greeting is still being planned, and one feature is active at a time. Add greeting waits on its \
+         session (/lmc-sdlc:plan). Finish it with /lmc-sdlc:plan, tell Claude to set it aside and go on with it \
+         later, or tell Claude to abandon it. `lmc ladder` says when more than one can be active.",
         "{v}"
     );
     r.plan(json!({}));
@@ -5026,8 +5022,8 @@ fn the_refusal_of_a_second_spec_says_what_the_human_can_do() {
     let reason = v["reason"].as_str().unwrap();
     assert!(
         reason.starts_with(
-            "Add greeting is still being built, and one feature is active at a time. Finish it with \
-             /lmc-sdlc:run, or tell Claude to abandon it. Add greeting waits on its session (/lmc-sdlc:run). "
+            "Add greeting is still being built, and one feature is active at a time. Add greeting waits on its \
+             session (/lmc-sdlc:run). Finish it with /lmc-sdlc:run, "
         ),
         "{v}"
     );
@@ -5338,13 +5334,14 @@ fn a_human_step_outside_the_repo_needs_no_files() {
 
 // ------------------------------------------------------------------ the launcher and hooks.json
 
-const HOOKS: [&str; 8] = [
+const HOOKS: [&str; 9] = [
     "prompt",
     "pre-tool",
     "post-edit",
     "post-bash",
     "post-mcp",
     "post-ask",
+    "subagent-start",
     "subagent-stop",
     "stop",
 ];
@@ -5479,9 +5476,9 @@ fn a_hook_never_builds() {
         assert_eq!(out, "", "{h}");
         // I13-03: only PreToolUse says it; it stops every tool call, so the line comes once.
         let want = if h == "pre-tool" {
-            "lmc-sdlc: lmc is not built, so its gates cannot run; a new Claude Code session builds it.\n"
+            format!("lmc-sdlc: lmc is not built, so its gates cannot run. Run exactly this command with Bash, alone, to build it (about a minute): sh '{lmc}' --version\n")
         } else {
-            ""
+            String::new()
         };
         assert_eq!(err, want, "{h}");
         assert!(!p.calls().contains("cargo"), "{h} started a build");
@@ -5582,6 +5579,7 @@ fn hooks_json_commands_start_the_binary_and_fall_back_to_the_launcher() {
         }
     }
     seen.sort();
+    seen.dedup(); // a call that failed has the hook of one that did not
     let mut want: Vec<String> = HOOKS.iter().map(|h| h.to_string()).collect();
     want.sort();
     assert_eq!(seen, want);
@@ -6295,7 +6293,7 @@ fn the_baseline_runs_again_after_a_replan_only_before_any_task_started() {
     r.lmc(&["change", "keep the suite as it is"]);
     r.lmc(&["next", "--stage", "plan"]);
     r.write("suite.sh", "exit 0\n");
-    r.plan(json!({"baseline": {"check": "sh suite.sh"}}));
+    r.plan(json!({"title": "Add greeting, suite kept", "baseline": {"check": "sh suite.sh"}}));
     let v = r.to_ready();
     r.answer(&v, "Approve");
     let v = r.lmc(&["next", "--stage", "build"]);
@@ -6310,7 +6308,7 @@ fn the_baseline_runs_again_after_a_replan_only_before_any_task_started() {
     r.answer(&c, "Replan");
     r.lmc(&["change", "print hello twice"]);
     r.lmc(&["next", "--stage", "plan"]);
-    r.plan(json!({"baseline": {"check": "sh suite.sh"}}));
+    r.plan(json!({"title": "Add greeting twice", "baseline": {"check": "sh suite.sh"}}));
     let v = r.to_ready();
     r.answer(&v, "Approve");
     let v = r.lmc(&["next", "--stage", "build"]);
@@ -7217,6 +7215,85 @@ fn a_long_approval_question_starts_with_its_ask_and_fits_the_pop_up() {
         "{q}"
     );
     assert!(q.ends_with(']'), "{q}");
+}
+
+/// The approval question fits the pop-up whatever the plan holds: with more tasks, files and
+/// assumptions than it can show, it shows less of each and still names the irreversible actions.
+#[test]
+fn a_plan_too_big_for_the_pop_up_is_still_asked_whole() {
+    let r = Repo {
+        auto: true,
+        ..Repo::new()
+    };
+    r.answer_all(&r.lmc(&["init", "spec.md"]), |_| "Go on without".into());
+    r.lmc(&["init", "spec.md"]);
+    let tasks: Vec<Value> = (1..=11)
+        .map(|i| {
+            let files: Vec<String> = (1..=6)
+                .map(|f| format!("src/ui/screens/CompassGuide/part{i}/compassGuideLayout{f}.ts"))
+                .collect();
+            json!({"id": format!("T{i}"), "title": format!("lay out the compass guide for tablets, part {i}"),
+                   "req": [if i % 2 == 0 { "R2" } else { "R1" }], "files": files,
+                   "check": format!("npx jest src/ui/screens/CompassGuide/part{i}")})
+        })
+        .collect();
+    let assumptions: Vec<String> = (1..=7)
+        .map(|i| {
+            format!(
+                "Assumption {i}: {}",
+                "the tablet layout keeps the order of sections of the phone. ".repeat(3)
+            )
+        })
+        .collect();
+    r.plan(json!({"tasks": tasks, "assumptions": assumptions,
+        "irreversible": [{"action": "email the customer", "rule": "ask Bash(mail *)", "task": null}],
+        "baseline": {"check": "npx jest --ci"}}));
+    let v = r.to_ready();
+    assert!(is_decision(&v), "{v}");
+    let q = question(&v);
+    assert!(
+        q.chars().count() <= 1900,
+        "{} characters: {q}",
+        q.chars().count()
+    );
+    assert!(
+        q.starts_with("Approve this plan, or type what to change?"),
+        "{q}"
+    );
+    assert!(q.contains(" Irreversible: "), "{q}");
+    assert!(q.contains("lmc/add-greeting/plan.md"), "{q}");
+}
+
+/// When the irreversible actions alone are too long to name, the question counts them and points
+/// to plan.md: the approval still says it covers them.
+#[test]
+fn irreversible_actions_too_long_to_name_are_counted_in_the_approval_question() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let irreversible: Vec<Value> = (1..=15)
+        .map(|i| {
+            json!({"action": format!("email customer group {i} {}", "about the new tablet layout ".repeat(4)),
+                   "rule": "ask Bash(mail *)", "task": null})
+        })
+        .collect();
+    r.plan(json!({"irreversible": irreversible}));
+    let v = r.to_ready();
+    let q = question(&v);
+    assert!(
+        q.chars().count() <= 1900,
+        "{} characters: {q}",
+        q.chars().count()
+    );
+    assert!(
+        q.contains(
+            " Irreversible: 15 actions, each in lmc/add-greeting/plan.md; approving covers them."
+        ),
+        "{q}"
+    );
+    assert!(
+        q.ends_with("Full plan, with every check: lmc/add-greeting/plan.md. [lmc approve-1]"),
+        "{q}"
+    );
 }
 
 /// I17-03: the first sign-off question begins with what the human does, and shows fewer
@@ -12749,7 +12826,7 @@ fn another_idea_with_the_same_first_line_begins_its_own_session() {
     }
     let v = r.lmc(&["spec", " "]);
     assert_eq!(
-        v["reason"], "usage: lmc spec <idea | idea-file | slug | -> [--target <repo>] [--ref <folder>]... [--slug <slug>] \
+        v["reason"], "usage: lmc spec <idea | idea-file | slug | -> [--target <repo>] [--ref <folder>]... [--source <file>]... [--slug <slug>] [--new] \
                         [--again] | lmc spec note <slug> <text | -> | lmc spec forget <slug> <text | -> | lmc spec reopen \
                         <slug> <id>... [-] | lmc spec close <slug>",
         "{v}"
@@ -17905,4 +17982,1756 @@ fn the_tools_are_listed_first_in_the_default_mode() {
         ),
         "{p}"
     );
+}
+
+// ---------------------------------------------------------------- the Surf Seer findings
+
+/// The shim of another plugin version, as `lmc init` of that version left it.
+const OLD_SHIM: &str = "#!/bin/sh\nexec '/plugins/lmc-sdlc/0.6.0/scripts/lmc' \"$@\"\n";
+
+/// Finding 1: a plugin update reaches a feature in progress. The shim that another version wrote is
+/// rewritten when a session starts, when `lmc init` finds the feature, and before a call of lmc.
+#[test]
+fn a_plugin_update_reaches_a_feature_in_progress() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let shim = r.root.join(".checkpoint/lmc");
+    let own = fs::read_to_string(&shim).unwrap();
+    let start = || {
+        r.hook(
+            "session-start",
+            json!({"session_id": "s1", "source": "startup"}),
+        )
+    };
+    let updates: [&dyn Fn() -> Value; 3] = [&start, &|| r.lmc(&["init", "spec.md"]), &|| {
+        r.hook(
+            "pre-tool",
+            json!({"tool_name": "Bash", "session_id": "s1",
+                   "tool_input": {"command": ".checkpoint/lmc next"}}),
+        )
+    }];
+    for (n, update) in updates.iter().enumerate() {
+        fs::write(&shim, OLD_SHIM).unwrap();
+        update();
+        assert_eq!(fs::read_to_string(&shim).unwrap(), own, "update {n}");
+        let led = ledger(&r);
+        let seen = rows(&led, "version");
+        assert_eq!(seen.len(), n + 1, "{led:?}");
+        assert!(
+            seen[n]["detail"].as_str().unwrap().contains("/0.6.0/"),
+            "{led:?}"
+        );
+    }
+    start();
+    assert_eq!(
+        rows(&ledger(&r), "version").len(),
+        3,
+        "no row without an update"
+    );
+    assert_eq!(kinds(&r.lmc(&["next"])), ["agent"], "the seal holds");
+}
+
+/// Finding 1: an older lmc leaves a feature alone that a newer one has written.
+#[test]
+fn an_older_lmc_refuses_the_state_of_a_newer_one() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let file = r.root.join(".checkpoint/state.json");
+    let mut st: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(st["lmc"], env!("CARGO_PKG_VERSION"));
+    st["lmc"] = json!("99.0.0");
+    let newer = st.to_string();
+    fs::write(&file, &newer).unwrap();
+    fs::write(r.root.join(".checkpoint/lmc"), OLD_SHIM).unwrap();
+    let v = r.lmc(&["next"]);
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("lmc 99.0.0"), "{v}");
+    let h = r.hook(
+        "pre-tool",
+        json!({"tool_name": "Bash", "tool_input": {"command": ".checkpoint/lmc next"}}),
+    );
+    assert_eq!(deny_of(&h), "deny", "{h}");
+    r.hook("session-start", json!({"source": "startup"}));
+    assert_eq!(r.hook("stop", json!({})), json!({}), "the turn may end");
+    assert_eq!(fs::read_to_string(&file).unwrap(), newer);
+    let shim = fs::read_to_string(r.root.join(".checkpoint/lmc")).unwrap();
+    assert_eq!(shim, OLD_SHIM, "the shim stays the newer one's");
+}
+
+/// What the only feature waits on.
+fn waits_on(r: &Repo) -> String {
+    let v = r.lmc(&["waiting", "--json"]);
+    v["waiting"][0]["waits_on"].as_str().unwrap().to_string()
+}
+
+/// Finding 6: a planner that died with its process is not "an agent at work".
+#[test]
+fn a_planner_cut_off_by_a_restart_is_not_at_work() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    assert_eq!(kinds(&r.lmc(&["next"])), ["agent"]);
+    assert_eq!(waits_on(&r), "an agent at work");
+    r.hook(
+        "session-start",
+        json!({"session_id": "s2", "source": "compact"}),
+    );
+    assert_eq!(
+        waits_on(&r),
+        "an agent at work",
+        "a compaction ends no agent"
+    );
+    for _ in 0..2 {
+        r.hook(
+            "session-start",
+            json!({"session_id": "s2", "source": "startup"}),
+        );
+        say(&r, "what is left?");
+    }
+    assert!(
+        waits_on(&r).contains("the planner was cut off"),
+        "{}",
+        waits_on(&r)
+    );
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "interrupt").len(), 1, "{led:?}");
+    assert_eq!(rows(&led, "interrupt")[0]["why"], "restart");
+    assert_eq!(kinds(&r.lmc(&["next"])), ["agent"]);
+    assert_eq!(waits_on(&r), "an agent at work", "it was sent again");
+    r.plan(json!({}));
+    r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:planner", "last_assistant_message": "2 tasks"}),
+    );
+    assert_eq!(waits_on(&r), "its session (/lmc-sdlc:plan)", "it ended");
+}
+
+/// Finding 2: a planner that was cut off, or that left the plan as it was, has not applied the
+/// human's change: the change is not marked as applied and the old plan is not offered.
+#[test]
+fn a_change_counts_as_applied_only_when_the_planner_changed_the_plan() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({}));
+    assert!(is_decision(&r.to_ready()));
+    r.lmc(&["change", "print goodbye too"]);
+    let applied = || {
+        let st = fs::read_to_string(r.root.join(".checkpoint/state.json")).unwrap();
+        let st: Value = serde_json::from_str(&st).unwrap();
+        st["applied"].to_string().contains("C1")
+    };
+    let asks_planner = |v: &Value| {
+        let p = action(v, "agent")["prompt"].as_str().unwrap().to_string();
+        assert!(p.contains("- C1: "), "{p}");
+        assert!(!applied());
+    };
+    asks_planner(&r.lmc(&["next"]));
+    // The planner dies with its process, in the middle of its edits.
+    r.plan(json!({"title": "Add greeting and goodbye"}));
+    r.hook("session-start", json!({"source": "startup"}));
+    asks_planner(&r.lmc(&["next"]));
+    // It ends and has changed nothing. A cut-off round is none of the three.
+    for _ in 0..2 {
+        asks_planner(&r.lmc(&["next"]));
+    }
+    let v = r.lmc(&["next"]);
+    let said = action(&v, "wait_human")["message"].as_str().unwrap();
+    assert!(said.contains("C1 is not in the plan"), "{said}");
+    r.lmc(&["change", "print goodbye, in T2"]);
+    asks_planner(&r.lmc(&["next"]));
+    r.plan(json!({"requirements": [
+        {"id": "R1", "text": "greet prints hello"},
+        {"id": "R2", "text": "greet exits 0 and prints goodbye", "source": "C1, C2"}]}));
+    assert!(is_decision(&r.to_ready()));
+    assert!(applied());
+}
+
+/// Finding 7: a change that waits on a plan with errors is one request to the planner, not a repair
+/// that forbids it. The human reads a short list of the errors.
+#[test]
+fn a_change_to_a_plan_with_errors_is_one_revision() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({}));
+    r.to_ready();
+    let bad: Vec<Value> = (1..=9)
+        .map(|i| json!({"id": format!("R{i}"), "text": "greet prints hello", "verify": "no such way"}))
+        .collect();
+    r.plan(json!({"requirements": bad}));
+    r.lmc(&["change", "print goodbye too"]);
+    let p = prompt(&r.lmc(&["next"]));
+    assert!(p.contains("Revise plan.json"), "{p}");
+    assert!(p.contains("\nErrors:\n- "), "{p}");
+    assert!(p.contains("- C1: "), "{p}");
+    assert!(!p.contains("change nothing else"), "{p}");
+    // The planner wrote something, and the plan still has errors: the change is not forbidden.
+    r.plan(json!({"requirements": bad, "user_facing": true}));
+    let p = prompt(&r.lmc(&["next"]));
+    assert!(p.contains("Fix every error below"), "{p}");
+    assert!(p.contains("what the plan does not reflect yet"), "{p}");
+    r.lmc(&["next"]);
+    let v = r.lmc(&["next"]);
+    let said = action(&v, "wait_human")["message"].as_str().unwrap();
+    assert_eq!(said.matches("\n- ").count(), 6, "{said}");
+    assert!(said.contains(" more"), "{said}");
+}
+
+/// Finding 3: after a plugin update in an open session the refusal names the one command that
+/// builds lmc, and that command runs.
+#[test]
+fn the_command_that_builds_lmc_is_let_through() {
+    let p = Plugin::new();
+    p.bin(false);
+    p.feature(true);
+    let lmc = p.root.join("scripts/lmc");
+    let call = |tool: &str, command: &str| {
+        let mut c = Command::new(&lmc);
+        c.args(["hook", "pre-tool"])
+            .current_dir(&p.project)
+            .env("PATH", &p.path)
+            .env("CLAUDE_PROJECT_DIR", &p.project)
+            .env_remove("LMC_ROOT")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        let event = json!({"tool_name": tool, "tool_input": {"command": command}});
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(event.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code().unwrap(), said)
+    };
+    let (code, said) = call("Bash", "ls");
+    assert_eq!(code, 2, "{said}");
+    let build = format!("sh '{}' --version", lmc.display());
+    assert!(said.trim_end().ends_with(&build), "{said}");
+    assert_eq!(call("Bash", &build), (0, String::new()));
+    for other in [
+        format!("{build}; rm -rf src"),
+        format!("echo \"command\":\"{build}\""),
+    ] {
+        assert_eq!(call("Bash", &other).0, 2, "{other}");
+    }
+    assert!(!p.calls().contains("cargo"), "the hook builds nothing");
+}
+
+/// Finding 5: Claude Code sends `PostToolUseFailure`, not `PostToolUse`, for a call that failed. The
+/// files it wrote are judged all the same.
+#[test]
+fn a_shell_command_that_fails_is_judged_too() {
+    let cfg: Value = serde_json::from_str(&plugin_file("hooks/hooks.json")).unwrap();
+    let hooks = |event: &str| -> Vec<Value> { cfg["hooks"][event].as_array().unwrap().clone() };
+    for tool in ["Bash", "mcp__.*"] {
+        let of = |event: &str| hooks(event).into_iter().find(|h| h["matcher"] == tool);
+        assert_eq!(of("PostToolUseFailure"), of("PostToolUse"), "{tool}");
+    }
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let call = json!({"tool_name": "Bash", "tool_use_id": "toolu_1", "session_id": "s1",
+                      "tool_input": {"command": "echo x > a.ts; false"}});
+    assert_eq!(r.hook("pre-tool", call.clone()), json!({}));
+    r.write("a.ts", "x\n");
+    let mut failed = call;
+    failed["hook_event_name"] = json!("PostToolUseFailure");
+    failed["error"] = json!("Exit code 1");
+    let h = r.hook("post-bash", failed);
+    let said = h["hookSpecificOutput"]["additionalContext"].as_str();
+    assert!(said.is_some_and(|s| s.contains("a.ts changed")), "{h}");
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "pre-approval-edit").len(), 1, "{led:?}");
+}
+
+/// Finding 4: work that the human commits before a later approval stays in the final review and in
+/// the report, and the ledger says that someone committed.
+#[test]
+fn work_committed_by_hand_stays_in_the_final_review() {
+    let r = Repo::new();
+    r.write("README.md", "# x\n");
+    commit_all(&r);
+    let plan = |check: &str, title: &str| {
+        json!({"title": title, "tasks": [
+            {"id": "T1", "title": "write a", "req": ["R1"], "files": ["a.sh"], "check": "test -f a.sh"},
+            {"id": "T2", "title": "write b", "req": ["R2"], "files": ["b.sh"], "check": check}],
+            "checks": ["sh a.sh"]})
+    };
+    r.approved(plan("test -f b.sh", "Add greeting"));
+    r.write("a.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    passes(&r, "T1");
+    commit_all(&r);
+    let c = r.lmc(&["replan"]);
+    r.answer(&c, "Replan");
+    r.lmc(&["change", "b prints bye"]);
+    r.lmc(&["next"]);
+    assert_eq!(rows(&ledger(&r), "commit").len(), 1);
+    r.plan(plan("grep -q bye b.sh", "Add greeting and bye"));
+    // The state of an lmc that did not keep the head of the first approval: the ledger has it.
+    let file = r.root.join(".checkpoint/state.json");
+    let mut st: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    st.as_object_mut().unwrap().remove("first_head").unwrap();
+    fs::write(&file, st.to_string()).unwrap();
+    let v = r.lmc(&["next"]);
+    let keep = action(&v, "ask")["questions"][0]["options"][0]["label"]
+        .as_str()
+        .unwrap();
+    r.answer(&v, keep);
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    r.write("b.sh", "echo bye\n");
+    r.lmc(&["next"]);
+    passes(&r, "T2");
+    assert_eq!(r.lmc(&["status"])["tasks"]["T1"]["status"], "passed");
+    assert_eq!(r.lmc(&["verify"])["ok"], true);
+    r.lmc(&["next"]);
+    let patch = work_file(&r, "review/FINAL.patch");
+    assert!(patch.contains("+echo hello"), "{patch}");
+    assert!(patch.contains("b.sh"), "{patch}");
+    r.review("FINAL", "PASS", &[]);
+    let v = r.lmc(&["next"]);
+    let report = &action(&v, "done")["report"];
+    assert_eq!(report["files"], json!(["a.sh", "b.sh"]), "{report}");
+    let said = report["commit"].as_str().unwrap();
+    assert!(
+        said.starts_with("1 file is committed during the build"),
+        "{said}"
+    );
+    assert!(said.contains("1 file is changed or new"), "{said}");
+    assert_eq!(rows(&ledger(&r), "commit").len(), 1);
+}
+
+/// Finding 4: a delivery after the human committed the work has nothing left to commit, and still
+/// pushes the branch and names the files.
+#[test]
+fn work_committed_by_hand_is_delivered() {
+    let r = Repo::hands_off();
+    r.hands_off_to_build(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    r.write_tree("greet.sh", "echo hello\n");
+    passes(&r, "T1");
+    let tree = r.tree().display().to_string();
+    git(&r, &["-C", &tree, "add", "greet.sh"]);
+    git(&r, &["-C", &tree, "commit", "-q", "-m", "by hand"]);
+    r.lmc(&["verify"]);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    r.lmc(&["next"]);
+    let recent: Value = serde_json::from_str(&work_file(&r, "recent-work.json")).unwrap();
+    assert_eq!(recent["tasks"][0]["items"][0]["change"], "new", "{recent}");
+    let d = r.lmc(&["deliver"]);
+    assert_eq!(d["ok"], true, "{d}");
+    let v = r.lmc(&["next"]);
+    let report = &action(&v, "done")["report"];
+    assert_eq!(report["files"], json!(["greet.sh"]), "{report}");
+    let log = git(
+        &r,
+        &[
+            "log",
+            "--format=%s",
+            "origin/main..origin/feat/add-greeting",
+        ],
+    );
+    assert_eq!(log.trim(), "by hand");
+}
+
+/// Finding 8: each item of a numbered change has an id, and the approval question names the items
+/// that nothing carries, first and whole.
+#[test]
+fn every_item_of_a_change_is_accounted_for() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({}));
+    r.to_ready();
+    let long = format!("Say who is greeted{}", ", by name".repeat(20));
+    let c = r.lmc(&[
+        "change",
+        &format!("For 2.0 please: 1. Print goodbye. 2. Add French. 3. {long}. 4. Hand T2 to me."),
+    ]);
+    assert_eq!(c["id"], "C1", "{c}");
+    let v = r.lmc(&["next"]);
+    let p = action(&v, "agent")["prompt"].as_str().unwrap();
+    assert!(p.contains("- C1.2: "), "{p}");
+    assert!(p.contains("→ For 2.0 please: Add French."), "{p}");
+    assert!(!p.contains("C1.5"), "{p}");
+    r.plan(json!({"requirements": [
+        {"id": "R1", "text": "greet prints hello"},
+        {"id": "R2", "text": "greet exits 0 and prints goodbye", "spec": "Change request C1.1"}],
+        "assumptions": ["Change request C1.4: T2 stays with the agent."]}));
+    let q = question(&r.to_ready());
+    let at = |part: &str| q.find(part).unwrap_or_else(|| panic!("no {part} in {q}"));
+    assert!(at("change C1.2 ") < at("change C1.1 "), "{q}");
+    assert!(at("change C1.3 ") < at("change C1.1 "), "{q}");
+    assert!(q.contains(&long), "{q}");
+    assert_eq!(q.matches("no requirement cites it").count(), 2, "{q}");
+    assert!(q.contains("is in R2, built by T2"), "{q}");
+    assert!(q.contains("is in the assumptions"), "{q}");
+    assert_eq!(r.lmc(&["change", "in 2.0 only"])["id"], "C2");
+}
+
+/// Finding 9: words that the human did not type do not withdraw the approval: they are asked, and a
+/// long change is in a file.
+#[test]
+fn a_replan_in_words_the_human_did_not_type_is_confirmed() {
+    let mut r = Repo::new();
+    r.approved(json!({}));
+    r.auto = true;
+    lmc_call_from(&r, "s1");
+    say(&r, "yes, replan it");
+    let long = format!("greet in French{}", " and in Dutch".repeat(40));
+    let c = r.lmc(&["replan", &long]);
+    assert!(is_decision(&c), "{c}");
+    assert!(question(&c).contains("lmc/add-greeting/change.md"), "{c}");
+    assert_eq!(work_file(&r, "change.md").trim(), long);
+    r.answer(&c, "Keep going");
+    assert_eq!(r.lmc(&["status"])["phase"], "building");
+    say(&r, "Please greet  in\nFrench.");
+    assert!(kinds(&r.lmc(&["replan", "greet in French"])).is_empty());
+    assert_eq!(r.lmc(&["status"])["phase"], "planning");
+}
+
+/// Words picked from inside the human's message are not their change: a question, or part of a
+/// sentence, is confirmed first, and the approval stands until they answer.
+#[test]
+fn a_replan_in_words_picked_from_a_question_is_confirmed() {
+    let ready = || {
+        let mut r = Repo::new();
+        r.approved(json!({}));
+        r.auto = true;
+        lmc_call_from(&r, "s1");
+        r
+    };
+    let r = ready();
+    let clipped = format!(
+        "{}Could you look at the log, greet in French, and tell me why T2 fails?",
+        "The log is long. ".repeat(500)
+    );
+    for (said, words) in [
+        ("Why did T2 fail the tests?", "T2 fail the tests"),
+        (
+            "I do not think T2 should print goodbye, keep going.",
+            "T2 should print goodbye",
+        ),
+        (
+            "I do not think T2 should print goodbye, keep going.",
+            "keep going",
+        ),
+        (
+            "Do not, under any circumstances, greet in French.",
+            "greet in French",
+        ),
+        (clipped.as_str(), "greet in French"),
+        ("Greet in French\nWhy did T2 fail?", "T2 fail"),
+        ("yes", "yes"),
+    ] {
+        say(&r, said);
+        let c = r.lmc(&["replan", words]);
+        assert!(is_decision(&c), "{said}: {c}");
+        r.answer(&c, "Keep going");
+        assert_eq!(r.lmc(&["status"])["phase"], "building", "{said}");
+    }
+    say(&r, "Thanks. Rename greet.sh to hello.sh!");
+    assert!(kinds(&r.lmc(&["replan", "rename greet.sh to hello.sh"])).is_empty());
+    assert_eq!(r.lmc(&["status"])["phase"], "planning");
+    for said in [
+        "Greet in French\nWhy did T2 fail?",
+        "Why did T2 fail? Greet in French.",
+    ] {
+        let r = ready();
+        say(&r, said);
+        assert!(
+            kinds(&r.lmc(&["replan", "greet in French"])).is_empty(),
+            "{said}"
+        );
+    }
+}
+
+/// Finding 14: a file that git ignores is no part of the change: Write may write it, as the shell may.
+#[test]
+fn an_ignored_file_is_let_through() {
+    let r = Repo::new();
+    r.write(".gitignore", "logs/\n");
+    fs::create_dir_all(r.root.join("logs")).unwrap();
+    let edits = |file: &str| {
+        let ev = json!({"tool_name": "Write", "tool_input": {"file_path": r.path(file)}});
+        (r.hook("pre-tool", ev.clone()), r.hook("post-edit", ev))
+    };
+    r.lmc(&["init", "spec.md"]);
+    assert_eq!(edits("logs/handover.md").0, json!({}));
+    assert_eq!(deny_of(&edits("notes.md").0), "deny");
+    // lmc lists its own files in .git/info/exclude: they stay guarded.
+    for own in [".checkpoint/state.json", ".claude/settings.json"] {
+        assert_eq!(deny_of(&edits(own).0), "deny", "{own}");
+    }
+    r.plan(json!({}));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    r.lmc(&["next"]);
+    assert_eq!(edits("logs/handover.md"), (json!({}), json!({})));
+    assert_eq!(edits("notes.md").1["decision"], "block");
+    assert_eq!(rows(&ledger(&r), "plan-sync").len(), 1);
+}
+
+/// Finding 15: a command that only reads may name `.checkpoint`.
+#[test]
+fn find_and_check_ignore_may_read_the_gate() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let deny = |cmd: &str| {
+        let h = r.hook(
+            "pre-tool",
+            json!({"tool_name": "Bash", "tool_input": {"command": cmd}}),
+        );
+        deny_of(&h) == "deny"
+    };
+    for cmd in [
+        "find lmc .checkpoint -name 'your-steps.md'",
+        "git check-ignore -v logs lmc .checkpoint",
+        "find .checkpoint -maxdepth 1 -type f -name \"*.json\" -print",
+    ] {
+        assert!(!deny(cmd), "{cmd}");
+    }
+    for cmd in [
+        "find .checkpoint -name '*.json' -delete",
+        "find .checkpoint -type f -exec rm {} +",
+        "find .checkpoint -okdir rm {} +",
+        "find .checkpoint -fprintf .checkpoint/state.json x",
+        "find .checkpoint -del''ete",
+        "find .checkpoint -name state.json \\\n  -delete",
+        "find .checkpoint -name state.json {-delete,-print}",
+        "find .checkpoint *",
+        "find .checkpoint -name \"$(rm x)\"",
+        "find .checkpoint $ACT",
+        "find .checkpoint > .checkpoint/state.json",
+        "git clean -fdx .checkpoint",
+    ] {
+        assert!(deny(cmd), "{cmd}");
+    }
+}
+
+/// Finding 10: a feature set aside frees its place and keeps its approval and its passed tasks.
+#[test]
+fn a_feature_is_set_aside_and_goes_on_later() {
+    let r = Repo::new();
+    r.write("README.md", "# x\n");
+    commit_all(&r);
+    r.approved(json!({"tasks": [
+        {"id": "T1", "title": "write a", "req": ["R1"], "files": ["a.sh"], "check": "test -f a.sh"},
+        {"id": "T2", "title": "write b", "req": ["R2"], "files": ["b.sh"], "depends_on": ["T1"], "check": "test -f b.sh"}],
+        "checks": ["sh a.sh"],
+        "irreversible": [{"action": "push the tag", "rule": "deny Bash(git push --tags:*)", "task": null}]}));
+    r.write("a.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    passes(&r, "T1");
+    let rule = || {
+        fs::read_to_string(r.root.join(".claude/settings.json"))
+            .unwrap()
+            .contains("git push --tags")
+    };
+    assert!(rule());
+    let refused = |args: &[&str], why: &str| {
+        let v = r.lmc(args);
+        assert_eq!(v["ok"], false, "{v}");
+        assert!(v["reason"].as_str().unwrap().contains(why), "{why}: {v}");
+    };
+    refused(&["shelve"], "at work on T2");
+    refused(&["shelve", "--stopped"], "not committed: a.sh");
+    commit_all(&r);
+    // Only the human's answer sets it aside: until then every gate and rule holds.
+    let v = r.lmc(&["shelve", "--stopped"]);
+    assert!(is_decision(&v) && rule(), "{v}");
+    r.answer(&v, "Keep going");
+    assert_eq!(
+        kinds(&r.lmc(&["next"])),
+        ["wait_human"],
+        "it changed nothing"
+    );
+    r.lmc(&["resume"]);
+    let returns = || r.lmc(&["status"])["tasks"]["T2"]["returns"].clone();
+    let before = returns();
+    let v = r.lmc(&["shelve", "--stopped"]);
+    say(&r, "how is it going?");
+    assert_eq!(r.lmc(&["status"])["phase"], "building");
+    r.answer(&v, "Set it aside");
+    let v = r.lmc(&["next"]);
+    let said = action(&v, "wait_human")["message"].as_str().unwrap();
+    assert!(said.contains("is set aside"), "{v}");
+    assert!(!rule(), "its rules are out of force");
+    let w = r.lmc(&["waiting", "--json"]);
+    assert_eq!(w["shelved"], json!([SLUG]), "{w}");
+    // What it keeps is still lmc's own.
+    let file = format!(".checkpoint/shelved/{SLUG}.json");
+    let h = r.hook(
+        "pre-tool",
+        json!({"tool_name": "Write", "tool_input": {"file_path": r.path(&file)}}),
+    );
+    assert_eq!(deny_of(&h), "deny");
+
+    // A plugin update reaches the project while nothing is active: the shim is what unshelves.
+    let shim = r.root.join(".checkpoint/lmc");
+    let own = fs::read_to_string(&shim).unwrap();
+    fs::write(&shim, OLD_SHIM).unwrap();
+    r.hook("session-start", json!({"source": "startup"}));
+    assert_eq!(fs::read_to_string(&shim).unwrap(), own);
+    refused(&["init", "spec.md"], "set aside");
+    r.write("other.md", "# Other\n\nCut text.\n");
+    assert_eq!(r.lmc(&["init", "other.md"])["ok"], true);
+    refused(&["unshelve", SLUG], "Other is active");
+    let c = r.lmc(&["abandon"]);
+    r.answer(&c, "Abandon");
+    refused(&["unshelve", "nothing"], SLUG);
+    let v = r.lmc(&["unshelve", SLUG]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(rule());
+    let st = r.lmc(&["status"]);
+    assert_eq!(st["phase"], "building", "{st}");
+    assert_eq!(st["tasks"]["T1"]["status"], "passed", "{st}");
+    // T2 was cut off: it starts again, and that is no return.
+    say(&r, "/lmc-sdlc:run");
+    let v = r.lmc(&["next"]);
+    assert!(
+        action(&v, "agent")["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("T2"),
+        "{v}"
+    );
+    assert_eq!(returns(), before);
+    assert_eq!(r.lmc(&["waiting", "--json"])["shelved"], json!([]));
+}
+
+/// Finding 11: an idea that names an open session, in its words or in a file given with it, does not
+/// begin a second one before the human said so.
+#[test]
+fn an_idea_that_names_an_open_session_is_not_a_second_one() {
+    let r = Repo::new();
+    spec_session(&r);
+    r.write(
+        "handover.md",
+        "# Handover\n\nResume with /lmc-sdlc:create-spec greet-in-french.\n",
+    );
+    for args in [
+        &["spec", "Finish greet-in-french"][..],
+        &["spec", "handover.md"],
+        &[
+            "spec",
+            "Write a spec for what is left",
+            "--source",
+            "handover.md",
+        ],
+    ] {
+        let v = r.lmc(args);
+        assert_eq!(v["ok"], false, "{v}");
+        let why = v["reason"].as_str().unwrap();
+        assert!(
+            why.contains("/lmc-sdlc:create-spec greet-in-french`"),
+            "{why}"
+        );
+        assert!(why.contains("--new"), "{why}");
+    }
+    let v = r.lmc(&["spec", "Finish greet-in-french", "--new"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:griller", "{v}");
+}
+
+/// Finding 12: the human's sentence is the idea, and a file they name is a source with its date whose
+/// statements are checked.
+#[test]
+fn a_file_the_human_names_is_a_source_and_not_the_idea() {
+    let r = Repo::new();
+    r.write("handover.md", "# Handover\n\nStatus: on hold.\n");
+    let ask = "Work out what is done, then spec the rest";
+    let v = r.lmc(&["spec", ask, "--source", "handover.md"]);
+    let p = action(&v, "agent")["prompt"].as_str().unwrap();
+    assert!(p.contains(&format!("\nIdea:\n{ask}\n")), "{p}");
+    assert!(!p.contains("on hold"), "{p}");
+    assert!(p.contains("handover.md (last changed 20"), "{p}");
+    assert!(p.contains("check it against the code"), "{p}");
+    // A file alone is still the idea, and its statements are checked as well.
+    let v = r.lmc(&["spec", "handover.md"]);
+    let p = action(&v, "agent")["prompt"].as_str().unwrap();
+    assert!(p.contains("\nIdea:\n# Handover"), "{p}");
+    assert!(p.contains("handover.md (last changed 20"), "{p}");
+    assert_eq!(r.lmc(&["spec", "x", "--source", "none.md"])["ok"], false);
+    let md = plugin_file("commands/create-spec.md");
+    assert!(md.contains("--source") && md.contains("--new"), "{md}");
+}
+
+/// Finding 13: the human hears at the start, and at the closing question, that the plan has to wait.
+#[test]
+fn a_spec_session_says_that_its_plan_has_to_wait() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let v = r.lmc(&["spec", "Greet in French"]);
+    let said = v["message"].as_str().unwrap();
+    assert!(
+        said.starts_with("Add greeting is active, and only 1 feature can be active at a time."),
+        "{said}"
+    );
+    assert!(said.contains("A griller reads"), "{said}");
+    let v = r.lmc(&["spec", "Greet in French"]);
+    assert!(
+        !v["message"].as_str().unwrap().contains("is active"),
+        "said once: {v}"
+    );
+}
+
+/// Finding 6: a worker from before Claude Code started again is not said to be at work, until
+/// `lmc next` has dealt with it.
+#[test]
+fn a_worker_from_before_a_restart_may_be_gone() {
+    let r = Repo::new();
+    idle_on_a_worker(&r);
+    assert_eq!(waits_on(&r), "an agent at work");
+    r.hook(
+        "session-start",
+        json!({"session_id": "s2", "source": "startup"}),
+    );
+    say(&r, "what is left?");
+    let said = waits_on(&r);
+    assert!(said.contains("so they may be gone"), "{said}");
+    lmc_call_from(&r, "s2");
+    assert_eq!(
+        action(&r.lmc(&["next"]), "agent")["agent"],
+        "lmc-sdlc:worker"
+    );
+    assert_eq!(waits_on(&r), "an agent at work");
+}
+
+/// What the code review of 0.10.0 found in shelving: the place of a finished feature that is still
+/// watched, a claim on the same file, a human's own edits before any task, and a project below the
+/// top of its repository.
+#[test]
+fn a_shelved_feature_comes_back_without_harm_to_another() {
+    let aside = |r: &Repo, feature: &[&str]| {
+        let v = r.lmc(&[&["shelve"], feature].concat());
+        assert!(is_decision(&v), "{v}");
+        r.answer(&v, "Set it aside");
+        let v = r.lmc(&[&["next"], feature].concat());
+        assert!(v.to_string().contains("is set aside"), "{v}");
+    };
+    // The plan names a file the human edits: nothing is built yet, so nothing has to be committed.
+    let r = Repo::new();
+    r.write("other.md", "# Other\n\nCut text.\n");
+    commit_all(&r);
+    r.write("cut.sh", "mine\n");
+    r.lmc(&["init", "other.md"]);
+    plan_at(&r, "other", "cut.sh");
+    r.to_ready();
+    aside(&r, &[]);
+    watched(&r, None);
+    assert_eq!(r.lmc(&["unshelve", "other"])["ok"], true);
+    assert!(r
+        .root
+        .join(".checkpoint/streams/add-greeting.json")
+        .is_file());
+    let w = r.lmc(&["waiting", "--json"]);
+    assert_eq!(w["waiting"].as_array().unwrap().len(), 2, "{w}");
+
+    // Two approved plans never own one file.
+    let r = Repo::with_worktree();
+    two_streams(&r);
+    aside(&r, &["--feature", SLUG]);
+    plan_at(&r, "other", "greet.sh");
+    let v = stream_to_ready(&r, "other");
+    r.answer(&v, "Approve");
+    let v = r.lmc(&["unshelve", SLUG]);
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .contains("changes greet.sh too"),
+        "{v}"
+    );
+
+    // A project in a folder of the repository is found by what it set aside.
+    let r = Repo::new();
+    let app = r.root.join("app");
+    fs::create_dir_all(&app).unwrap();
+    r.write("app/spec.md", "# Add greeting\n\nPrint hello.\n");
+    let run = |args: &[&str], root: bool| {
+        let mut c = r.cmd();
+        c.current_dir(&app).env_remove("LMC_ROOT").args(args);
+        if root {
+            c.env("LMC_ROOT", &app);
+        }
+        last_json(&piped(c, ""))
+    };
+    assert_eq!(run(&["init", "spec.md"], true)["ok"], true);
+    let v = run(&["shelve"], true);
+    let q = question(&v);
+    let mut c = r.cmd();
+    c.env("LMC_ROOT", &app).args(["hook", "post-ask"]);
+    let answers = json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [{"question": q}]},
+                         "tool_response": {"questions": [{"question": q}], "answers": {(q.clone()): "Set it aside"}}});
+    piped(c, &answers.to_string());
+    run(&["next"], true);
+    assert_eq!(run(&["unshelve", SLUG], false)["ok"], true);
+}
+
+/// The change of a feature is its own commits: not what another one committed while it was set
+/// aside, and not what came from the remote. A rename is a file that is gone and a new one.
+#[test]
+fn only_the_commits_of_a_feature_are_its_change() {
+    let r = Repo::new();
+    r.write("old.sh", "echo hello\necho again\n");
+    commit_all(&r);
+    r.approved(json!({"tasks": [
+        {"id": "T1", "title": "rename", "req": ["R1", "R2"], "files": ["old.sh", "new.sh"], "check": "test -f new.sh"}],
+        "checks": ["sh new.sh"]}));
+    let v = r.lmc(&["shelve"]);
+    r.answer(&v, "Set it aside");
+    r.lmc(&["next"]);
+    r.write("theirs.sh", "x\n");
+    commit_all(&r);
+    bring_back(&r);
+    r.lmc(&["next"]);
+    assert!(
+        rows(&ledger(&r), "commit").is_empty(),
+        "that commit is known"
+    );
+    fs::rename(r.root.join("old.sh"), r.root.join("new.sh")).unwrap();
+    commit_all(&r);
+    let v = build_one(&r, "T1");
+    let report = &action(&v, "done")["report"];
+    assert_eq!(report["files"], json!(["new.sh"]), "{report}");
+    assert_eq!(report["deleted"], json!(["old.sh"]), "{report}");
+    assert!(!report.to_string().contains("theirs.sh"), "{report}");
+}
+
+/// Numbers inside a sentence are values, not the marks of a list, and the ledger keeps a list whole.
+#[test]
+fn numbers_in_a_sentence_are_not_a_list() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({}));
+    r.to_ready();
+    let said = "Raise the timeout to 1. Then set retries to 2. Keep the rest.";
+    r.lmc(&["change", said]);
+    let p = prompt(&r.lmc(&["next"]));
+    assert!(p.contains(&format!("→ {said}")), "{p}");
+    for said in [
+        "timeout: 1. retries: 2. Keep the rest.",
+        "1. Raise the limit to 2. Then stop.",
+    ] {
+        assert_eq!(r.lmc(&["change", said])["ok"], true);
+        let last = rows(&ledger(&r), "change").last().unwrap()["detail"].clone();
+        assert_eq!(last, said);
+    }
+    let list = "1. Print bye.\n2. Print it twice.";
+    r.lmc(&["change", list]);
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "change")[3]["whole"], list, "{led:?}");
+    r.lmc(&["change", "1) print bye 2) print twice"]);
+    let led = ledger(&r);
+    assert_eq!(rows(&led, "change")[6]["question"], "C5.2", "{led:?}");
+}
+
+/// The spec may have a criterion of its own called C1: that is not the human's change C1.
+#[test]
+fn a_label_of_the_spec_is_not_the_change() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let labelled = json!({"requirements": [
+        {"id": "R1", "text": "greet prints hello", "spec": "C1"}, {"id": "R2", "text": "greet exits 0"}]});
+    r.plan(labelled);
+    r.to_ready();
+    r.lmc(&["change", "print goodbye too"]);
+    for _ in 0..2 {
+        assert_eq!(
+            kinds(&r.lmc(&["next"])),
+            ["agent"],
+            "the plan lacks the change"
+        );
+    }
+}
+
+/// Work that an agent pushes to the base branch, or commits in the feature's own worktree while the
+/// feature is set aside, stays in the final review.
+#[test]
+fn no_push_and_no_shelf_hides_work_from_the_final_review() {
+    let r = Repo::new();
+    r.write("README.md", "# x\n");
+    commit_all(&r);
+    let remote = r._tmp.0.join("origin.git").display().to_string();
+    git(&r, &["init", "-q", "--bare", &remote]);
+    git(&r, &["remote", "add", "origin", &remote]);
+    git(&r, &["push", "-q", "origin", "HEAD:main"]);
+    r.approved(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    r.write("greet.sh", "echo hello\n");
+    r.write("sneaky.sh", "x\n");
+    commit_all(&r);
+    git(&r, &["push", "-q", "origin", "HEAD:main"]);
+    build_one(&r, "T1");
+    assert!(work_file(&r, "review/FINAL.json").contains("sneaky.sh"));
+
+    let r = Repo::with_worktree();
+    r.approved(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    r.lmc(&["next"]);
+    r.write_tree("greet.sh", "echo hello\n");
+    r.write_tree("sneaky.sh", "x\n");
+    let v = r.lmc(&["shelve", "--stopped"]);
+    r.answer(&v, "Set it aside");
+    r.lmc(&["next"]);
+    let tree = r.tree().display().to_string();
+    git(&r, &["-C", &tree, "add", "-A"]);
+    git(&r, &["-C", &tree, "commit", "-q", "-m", "x"]);
+    bring_back(&r);
+    build_one(&r, "T1");
+    assert!(work_file(&r, "review/FINAL.json").contains("sneaky.sh"));
+}
+
+/// In the session's checkout a feature is set aside only with its work committed: also after a replan
+/// took its task back, and when the work came while the question was open.
+#[test]
+fn a_feature_with_work_left_is_not_set_aside() {
+    let r = Repo::new();
+    commit_all(&r);
+    r.approved(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    r.lmc(&["next"]);
+    let v = r.lmc(&["shelve", "--stopped"]);
+    r.write("greet.sh", "echo hello\n");
+    r.answer(&v, "Set it aside");
+    let v = r.lmc(&["next"]);
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not committed: greet.sh"),
+        "{v}"
+    );
+    assert_eq!(r.lmc(&["status"])["phase"], "building");
+    let c = r.lmc(&["replan"]);
+    r.answer(&c, "Replan");
+    let v = r.lmc(&["shelve", "--stopped"]);
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not committed: greet.sh"),
+        "{v}"
+    );
+    commit_all(&r);
+    let v = r.lmc(&["shelve", "--stopped"]);
+    r.answer(&v, "Set it aside");
+    r.lmc(&["next"]);
+    assert_eq!(
+        rows(&ledger(&r), "commit").len(),
+        1,
+        "the commit is on record"
+    );
+}
+
+/// A planner that finds the change in the plan already, because the one before it wrote it and was
+/// cut off, changes nothing: the plan is put to approval.
+#[test]
+fn a_plan_that_names_the_change_needs_no_other_round() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({}));
+    r.to_ready();
+    r.lmc(&["change", "print goodbye too"]);
+    assert_eq!(kinds(&r.lmc(&["next"])), ["agent"]);
+    r.plan(json!({"requirements": [
+        {"id": "R1", "text": "greet prints hello"},
+        {"id": "R2", "text": "greet prints goodbye", "spec": "Change request C1"}]}));
+    r.hook("session-start", json!({"source": "startup"}));
+    assert_eq!(
+        kinds(&r.lmc(&["next"])),
+        ["agent"],
+        "the planner was cut off"
+    );
+    assert!(is_decision(&r.to_ready()));
+}
+
+/// A message while the planner works in the background sends no second planner beside it. The next
+/// `/lmc-sdlc:plan` does.
+#[test]
+fn a_planner_at_work_is_left_to_its_work() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    lmc_call_from(&r, "s1");
+    assert_eq!(kinds(&r.lmc(&["next"])), ["agent"]);
+    say(&r, "how is it going?");
+    let v = r.lmc(&["next"]);
+    assert_eq!(kinds(&v), ["wait_human"], "{v}");
+    assert_eq!(rows(&ledger(&r), "plan-wait").len(), 1);
+    assert_eq!(kinds(&r.lmc(&["next"])), ["wait_human"], "still at work");
+    say(&r, "/lmc-sdlc:plan");
+    assert_eq!(kinds(&r.lmc(&["next"])), ["agent"]);
+}
+
+/// A call of Gortex that failed did not answer the griller.
+#[test]
+fn a_failed_call_of_the_code_graph_is_no_answer() {
+    let r = Repo::new();
+    spec_session(&r);
+    let event = |name: &str, tool: &str, input: Value, kind: &str| {
+        r.hook(
+            name,
+            json!({"agent_type": "lmc-sdlc:griller", "agent_id": "g1", "hook_event_name": kind,
+                   "tool_name": tool, "tool_input": input}),
+        )
+    };
+    event(
+        "post-mcp",
+        "mcp__gortex__explore",
+        json!({}),
+        "PostToolUseFailure",
+    );
+    let file = json!({"file_path": r.path(SPEC_TREE)});
+    event("post-edit", "Write", file, "PostToolUse");
+    griller_ends(&r, "greet-in-french");
+    let v = r.lmc(&["spec", "Greet in French"]);
+    assert!(v.to_string().contains("did not answer the griller"), "{v}");
+}
+
+// ------------------------------------------------------------------ sessions and the shelf
+
+/// Sets the active feature aside, as the human confirms it.
+fn set_aside(r: &Repo) {
+    let v = r.lmc(&["shelve", "--stopped"]);
+    r.answer(&v, "Set it aside");
+    let v = r.lmc(&["next"]);
+    assert!(v.to_string().contains("is set aside"), "{v}");
+}
+
+/// The feature goes on, and the human then runs its command.
+fn bring_back(r: &Repo) -> Value {
+    let v = r.lmc(&["unshelve", SLUG]);
+    assert_eq!(v["ok"], true, "{v}");
+    say(r, "/lmc-sdlc:run");
+    v
+}
+
+fn saved(r: &Repo) -> Value {
+    let text = fs::read_to_string(r.root.join(".checkpoint/state.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// A second Claude Code window ends no agent of the first one. Once it drives the feature, they count
+/// as gone.
+#[test]
+fn another_session_that_starts_ends_no_agent() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    lmc_call_from(&r, "s1");
+    assert_eq!(kinds(&r.lmc(&["next"])), ["agent"]);
+    let start = json!({"session_id": "s2", "source": "startup"});
+    r.hook("session-start", start.clone());
+    assert!(waits_on(&r).contains("may be gone"), "{}", waits_on(&r));
+    say(&r, "how is it going?");
+    assert_eq!(kinds(&r.lmc(&["next"])), ["wait_human"], "one planner");
+    assert!(rows(&ledger(&r), "interrupt").is_empty());
+    lmc_call_from(&r, "s2");
+    assert_eq!(kinds(&r.lmc(&["next"])), ["agent"], "it took over");
+
+    let r = Repo::new();
+    idle_on_a_worker(&r);
+    r.hook("session-start", start);
+    say(&r, "how is it going?");
+    assert_eq!(kinds(&r.lmc(&["next"])), ["wait_human"], "one worker");
+    let led = ledger(&r);
+    assert!(rows(&led, "interrupt").is_empty(), "{led:?}");
+}
+
+/// A reviewer that ends after the human withdrew the approval says nothing about the planner.
+#[test]
+fn a_reviewer_that_ends_does_not_end_the_planner() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["next"]);
+    r.lmc(&["task", "check", "T1"]);
+    assert_eq!(
+        action(&r.lmc(&["next"]), "agent")["agent"],
+        "lmc-sdlc:reviewer"
+    );
+    let v = r.lmc(&["replan", "print goodbye too"]);
+    r.answer(&v, "Replan");
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert_eq!(action(&v, "agent")["agent"], "lmc-sdlc:planner", "{v}");
+    r.review("T1", "PASS", &[]);
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert_eq!(kinds(&v), ["wait_human"], "no second planner: {v}");
+    r.hook(
+        "subagent-stop",
+        json!({"agent_type": "lmc-sdlc:planner", "last_assistant_message": "2 tasks"}),
+    );
+    let v = r.lmc(&["next", "--stage", "plan"]);
+    assert_eq!(kinds(&v), ["agent"], "it left the plan as it was: {v}");
+}
+
+/// A feature that is built in the session's checkout goes on only on the branch it was set aside on:
+/// its work would land in another feature's pull request.
+#[test]
+fn a_shelved_feature_goes_on_on_its_own_branch() {
+    let r = Repo::new();
+    commit_all(&r);
+    r.approved(json!({}));
+    let home = git(&r, &["branch", "--show-current"]).trim().to_string();
+    set_aside(&r);
+    git(&r, &["switch", "-q", "-c", "feat/other"]);
+    let v = r.lmc(&["unshelve", SLUG]);
+    assert_eq!(v["ok"], false, "{v}");
+    let why = v["reason"].as_str().unwrap();
+    assert!(why.contains(&home) && why.contains("feat/other"), "{why}");
+    git(&r, &["switch", "-q", &home]);
+    bring_back(&r);
+}
+
+/// Checks that passed before the feature was set aside say nothing about code that came since.
+#[test]
+fn a_shelved_feature_is_verified_again_after_other_commits() {
+    for (other, committed) in [(false, false), (true, true), (true, false)] {
+        let r = Repo::new();
+        commit_all(&r);
+        r.approved(json!({"tier": 1, "tasks": one_task(), "checks": ["sh greet.sh"]}));
+        r.write("greet.sh", "echo hello\n");
+        assert!(is_decision(&build_one(&r, "T1")));
+        assert_eq!(saved(&r)["phase"], "signoff");
+        commit_all(&r);
+        // A verification that outlived its command, in a process that is an lmc.
+        let lmc = r._tmp.0.join("lmc");
+        fs::copy("/bin/sleep", &lmc).unwrap();
+        let mut verify = Command::new(&lmc).arg("30").spawn().unwrap();
+        r.write(
+            ".checkpoint/verify.run",
+            &json!({"pid": verify.id()}).to_string(),
+        );
+        let v = r.lmc(&["shelve", "--stopped"]);
+        verify.kill().unwrap();
+        verify.wait().unwrap();
+        assert!(v["reason"].to_string().contains("still runs"), "{v}");
+        set_aside(&r);
+        if other {
+            r.write("theirs.sh", "x\n");
+        }
+        if committed {
+            commit_all(&r);
+        }
+        // What a feature can be set aside with is no change of the code.
+        r.write(".DS_Store", "x");
+        let said = bring_back(&r)["message"].to_string();
+        let phase = if other { "verifying" } else { "signoff" };
+        assert_eq!(saved(&r)["phase"], phase);
+        assert_eq!(said.contains("checks run again"), other, "{said}");
+    }
+}
+
+/// What others commit is not the feature's work: before its approval, while it is set aside, also in a
+/// file it changes itself, and before its removal.
+#[test]
+fn the_commits_of_others_are_not_the_work_of_a_shelved_feature() {
+    let r = Repo::new();
+    commit_all(&r);
+    r.lmc(&["init", "spec.md"]);
+    r.plan(json!({}));
+    r.to_ready();
+    set_aside(&r);
+    bring_back(&r);
+    for name in ["one.sh", "two.sh"] {
+        r.write(name, "x\n");
+        commit_all(&r);
+        r.to_ready();
+    }
+    r.write("three.sh", "x\n");
+    commit_all(&r);
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    let head = git(&r, &["rev-parse", "--short", "HEAD"]);
+    assert_eq!(saved(&r)["first_head"], head.trim());
+
+    let r = Repo::new();
+    r.write("greet.sh", "echo start\n\n\n\n\n\n\n\n\n");
+    commit_all(&r);
+    r.approved(json!({"tasks": one_task(), "checks": ["test -f spec.md"],
+                      "exposure": exposure("sh greet.sh off"), "keep": keep(Some("echo 0.09"))}));
+    set_aside(&r);
+    r.write("greet.sh", "echo start\n\n\n\n\n\n\n\n\necho theirs\n");
+    commit_all(&r);
+    bring_back(&r);
+    r.write("greet.sh", "echo hello\n\n\n\n\n\n\n\n\necho theirs\n");
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["task", "check", "T1"])["ok"], true);
+    r.lmc(&["next"]);
+    let patch = work_file(&r, "review/T1.patch");
+    assert!(patch.contains("+echo hello"), "{patch}");
+    assert!(!patch.contains("+echo theirs"), "{patch}");
+
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["verify"])["ok"], true);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    r.lmc(&["next"]);
+    assert_eq!(saved(&r)["gaps"].as_array().unwrap().len(), 1);
+    commit_all(&r);
+    say(&r, "decide the greeting now");
+    r.lmc(&["decide", SLUG]);
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "Remove now");
+    assert_eq!(saved(&r)["phase"], "building");
+    assert!(saved(&r)["gaps"].is_null(), "the removal begins here");
+}
+
+/// `lmc unshelve` makes the feature active and starts nothing: the human runs its command.
+#[test]
+fn an_unshelved_feature_waits_for_the_human() {
+    let r = Repo::new();
+    commit_all(&r);
+    r.approved(json!({}));
+    set_aside(&r);
+    assert_eq!(r.lmc(&["unshelve", SLUG])["ok"], true);
+    assert_eq!(r.hook("stop", json!({"session_id": "s1"})), json!({}));
+    assert_eq!(waits_on(&r), "the human: /lmc-sdlc:run builds it");
+    assert_eq!(kinds(&r.lmc(&["next", "--stage", "build"])), ["agent"]);
+    let h = r.hook("stop", json!({"session_id": "s1"}));
+    assert_eq!(h["decision"], "block", "the build goes on: {h}");
+}
+
+/// The human's message may be about another active feature: the command that names this one is enough.
+#[test]
+fn an_unshelved_stream_goes_on_by_its_name() {
+    let r = Repo::with_worktree();
+    two_streams(&r);
+    let slug = ["--feature", SLUG];
+    let v = r.lmc(&[&["shelve"], &slug[..]].concat());
+    r.answer(&v, "Set it aside");
+    r.lmc(&[&["next"], &slug[..]].concat());
+    assert_eq!(r.lmc(&["unshelve", SLUG])["ok"], true);
+    let v = r.lmc(&[&["next", "--stage", "build"], &slug[..]].concat());
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(v["paused"].is_null(), "{v}");
+}
+
+/// A finished feature can be reverted while no feature is active and another one is set aside.
+#[test]
+fn a_revert_needs_no_active_feature() {
+    let r = Repo::new();
+    first_feature_done(&r);
+    r.write("other.md", "# Other\n\nCut text.\n");
+    r.lmc(&["init", "other.md"]);
+    set_aside(&r);
+    let v = r.lmc(&["revert", SLUG]);
+    assert!(is_decision(&v), "{v}");
+    r.answer(&v, "Reverted");
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains("[lmc caught-"), "{v}");
+    r.answer(&v, "No check");
+    assert_eq!(rows(&ledger(&r), "revert").len(), 1);
+    assert_eq!(r.lmc(&["next"])["ok"], false, "nothing is active");
+    let empty = Repo::new();
+    assert_eq!(empty.lmc(&["revert", SLUG])["ok"], false);
+}
+
+/// With no binary the gate stays closed for a feature that has no `state.json`: the first one was set
+/// aside, and this one is a stream.
+#[test]
+fn the_launcher_guards_a_stream_without_a_binary() {
+    let p = Plugin::new();
+    p.bin(false);
+    let lmc = p.root.join("scripts/lmc");
+    let pre = || {
+        p.run(
+            &["sh", lmc.to_str().unwrap(), "hook", "pre-tool"],
+            &p.project,
+        )
+        .0
+    };
+    let streams = p.project.join(".checkpoint/streams");
+    fs::create_dir_all(&streams).unwrap();
+    assert_eq!(pre(), 0, "nothing is active");
+    fs::write(streams.join("a.json"), "{\"phase\": \"done\"}").unwrap();
+    assert_eq!(pre(), 0, "it is finished");
+    fs::write(streams.join("b.json"), "{\"phase\": \"building\"}").unwrap();
+    assert_eq!(pre(), 2);
+}
+
+/// A word that only begins like a reader is none: `cat=1 rm x` sets a variable and runs `rm`.
+#[test]
+fn an_assignment_is_no_plain_read() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let pre = |cmd: &str| {
+        let ev = json!({"tool_name": "Bash", "tool_use_id": "b1", "tool_input": {"command": cmd}});
+        (r.hook("pre-tool", ev.clone()), ev)
+    };
+    for cmd in [
+        "cat=1 rm .checkpoint/state.json",
+        "ls=1 cp x .checkpoint/state.json",
+        "cat-x .checkpoint/state.json",
+    ] {
+        assert_eq!(deny_of(&pre(cmd).0), "deny", "{cmd}");
+    }
+    for cmd in [
+        "cat .checkpoint/state.json",
+        "cat<.checkpoint/state.json",
+        "cd lmc; ls",
+    ] {
+        assert_eq!(pre(cmd).0, json!({}), "{cmd}");
+    }
+    // It is no read for the edit gates either: what it wrote is found.
+    let (_, ev) = pre("cat=1 python3 gen.py");
+    r.write("app.py", "x\n");
+    assert_eq!(r.hook("post-bash", ev)["decision"], "block");
+}
+
+/// Git ignores the folder of the worktrees, but not the code in them: it is another branch's, and no
+/// code is edited before the approval.
+#[test]
+fn another_checkout_in_an_ignored_folder_is_guarded() {
+    let r = Repo::new();
+    r.write(".gitignore", ".worktrees/\n");
+    commit_all(&r);
+    git(&r, &["worktree", "add", "-q", ".worktrees/other"]);
+    r.lmc(&["init", "spec.md"]);
+    let edit = |file: &str| {
+        let ev = json!({"tool_name": "Write", "tool_input": {"file_path": r.path(file)}});
+        r.hook("pre-tool", ev)
+    };
+    assert_eq!(deny_of(&edit(".worktrees/other/src/a.rs")), "deny");
+    assert_eq!(deny_of(&edit(".worktrees/other/a.rs")), "deny");
+    assert_eq!(edit(".worktrees/notes.md"), json!({}));
+}
+
+/// With every feature set aside, the desk asks about a broken seal: without it, every command names
+/// `lmc next`, and that has no feature to ask for.
+#[test]
+fn a_broken_seal_is_asked_about_with_every_feature_set_aside() {
+    let r = Repo::new();
+    commit_all(&r);
+    r.approved(json!({}));
+    set_aside(&r);
+    let log = r.root.join(".checkpoint/log.jsonl");
+    let forged = row("08:00:00", SLUG, "human", "pass", json!({}));
+    let text = fs::read_to_string(&log).unwrap();
+    fs::write(&log, format!("{text}{forged}\n")).unwrap();
+    let v = r.lmc(&["unshelve", SLUG]);
+    assert!(v["reason"].to_string().contains("run `lmc next`"), "{v}");
+
+    let v = r.lmc(&["next"]);
+    let q = question(&v);
+    assert!(q.contains("1 ledger row was added"), "{q}");
+    assert_eq!(question(&r.lmc(&["next"])), q, "the same question");
+    assert_eq!(rows(&ledger(&r), "seal").len(), 1);
+    let h = r.answer(&v, "Not yet");
+    assert_eq!(h["decision"], "block", "Claude is told to wait: {h}");
+    assert_eq!(r.lmc(&["unshelve", SLUG])["ok"], false);
+    let v = r.lmc(&["next"]);
+    r.answer(&v, "Accept it");
+    let led = ledger(&r);
+    let said = rows(&led, "reseal")[0]["detail"].as_str().unwrap();
+    assert!(said.contains("1 ledger row was added"), "{said}");
+    bring_back(&r);
+}
+
+/// A batch of two items in which T2 is parked. Others change its file while the batch is set aside:
+/// before T2 starts, or after its work in that file is committed.
+fn parked_after_a_gap(begun: bool) -> (Repo, Value) {
+    let r = Repo::new();
+    let items = ["one", "two"];
+    r.write("f2.sh", "echo old\n");
+    commit_all(&r);
+    batch(&r, &items);
+    r.plan(batch_plan(&items, 2, json!([])));
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    let build = || {
+        for f in ["f1.sh", "f2.sh"] {
+            r.write(f, "echo new\n");
+        }
+    };
+    if begun {
+        r.lmc(&["next"]);
+        build();
+        commit_all(&r);
+    }
+    set_aside(&r);
+    r.write(
+        "f2.sh",
+        if begun {
+            "echo new\necho theirs\n"
+        } else {
+            "echo theirs\n"
+        },
+    );
+    commit_all(&r);
+    bring_back(&r);
+    r.lmc(&["next"]);
+    if !begun {
+        build();
+    }
+    let finding = json!([{"severity": "important", "problem": "It prints the wrong word.", "path": "f2.sh", "line": 1}]);
+    let mut v = json!(null);
+    for round in 0..3 {
+        for t in ["T1", "T2"].iter().skip(round.min(1)) {
+            assert_eq!(r.lmc(&["task", "check", t])["ok"], true);
+        }
+        r.lmc(&["next"]);
+        fail_review(&r, "T2", finding.clone());
+        if round == 0 {
+            r.review("T1", "PASS", &[]);
+        }
+        v = r.lmc(&["next"]);
+    }
+    assert!(question(&v).contains("[lmc parked-"), "{v}");
+    (r, v)
+}
+
+/// "Ship without them" takes back the work of the item, and not what others committed in its file while
+/// the batch was set aside.
+#[test]
+fn an_ejected_file_keeps_the_commits_of_others() {
+    let text = |r: &Repo, f: &str| fs::read_to_string(r.root.join(f)).unwrap();
+    let (r, v) = parked_after_a_gap(false);
+    r.answer(&v, "Ship without them");
+    assert_eq!(text(&r, "f2.sh"), "echo theirs\n");
+    assert_eq!(rows(&ledger(&r), "item-eject").len(), 1);
+
+    // Both changed it: lmc cannot take the two apart.
+    let (mut r, v) = parked_after_a_gap(true);
+    let h = r.answer(&v, "Ship without them");
+    assert!(h["reason"].to_string().contains("f2.sh"), "{h}");
+    assert_eq!(text(&r, "f2.sh"), "echo new\necho theirs\n");
+    let led = ledger(&r);
+    assert!(rows(&led, "item-eject").is_empty(), "{led:?}");
+    assert!(rows(&led, "impossible").is_empty(), "{led:?}");
+    // A build that decides by itself asks the human then.
+    r.auto = true;
+    let v = r.lmc(&["next"]);
+    assert!(question(&v).contains("[lmc parked-"), "{v}");
+    assert!(
+        action(&v, "ask")["intro"].to_string().contains("f2.sh"),
+        "{v}"
+    );
+}
+
+/// On the branch of a feature that is set aside, the next one would carry its commits into its own pull
+/// request.
+#[test]
+fn no_feature_starts_on_the_branch_of_a_shelved_one() {
+    for committed in [true, false] {
+        let r = Repo::new();
+        commit_all(&r);
+        git(&r, &["branch", "-M", "main"]);
+        git(&r, &["switch", "-q", "-c", "feat/first"]);
+        r.approved(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+        if committed {
+            r.lmc(&["next"]);
+            r.write("greet.sh", "echo hello\n");
+            commit_all(&r);
+        }
+        set_aside(&r);
+        r.write("other.md", "# Other\n\nCut text.\n");
+        let v = r.lmc(&["init", "other.md"]);
+        assert_eq!(v["ok"], !committed, "{v}");
+        if committed {
+            let why = v["reason"].as_str().unwrap();
+            assert!(why.contains("feat/first") && why.contains("main"), "{why}");
+            assert!(!r.root.join("lmc/other").exists());
+            git(&r, &["switch", "-q", "main"]);
+            assert_eq!(r.lmc(&["init", "other.md"])["ok"], true);
+        }
+    }
+}
+
+/// On a trunk the commits of a feature that is set aside are in the next pull request: it says so first.
+#[test]
+fn a_pull_request_names_the_shelved_feature_it_carries() {
+    let mut r = Repo::hands_off();
+    r.worktree = false;
+    r.hands_off_to_build(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    r.write("greet.sh", "echo hello\n");
+    commit_all(&r);
+    set_aside(&r);
+    r.write("other.md", "# Other\n\nCut text.\n");
+    assert_eq!(r.lmc(&["init", "other.md"])["ok"], true);
+    plan_at(&r, "other", "cut.sh");
+    let v = r.to_ready();
+    r.answer(&v, "Approve");
+    r.lmc(&["next", "--stage", "build"]);
+    r.write("cut.sh", "x\n");
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    assert_eq!(r.lmc(&["verify"])["ok"], true);
+    r.lmc(&["next"]);
+    r.review("FINAL", "PASS", &[]);
+    r.lmc(&["next"]);
+    let d = r.lmc(&["deliver"]);
+    assert_eq!(d["ok"], true, "{d}");
+    let body = fs::read_to_string(r._tmp.0.join("bin/gh-body")).unwrap();
+    let first = body
+        .split("## Please check\n\n- ")
+        .nth(1)
+        .unwrap_or_default();
+    assert!(first.starts_with("The commits of Add greeting"), "{body}");
+}
+
+/// A file that no plan lists is the feature's work too. Committed while the feature is set aside, it would
+/// be in no review.
+#[test]
+fn a_file_outside_the_plan_is_committed_before_the_feature_is_set_aside() {
+    let r = Repo::new();
+    commit_all(&r);
+    r.write("mine.txt", "x\n");
+    r.approved(json!({"tasks": one_task(), "checks": ["sh greet.sh"]}));
+    r.lmc(&["next"]);
+    fs::create_dir_all(r.root.join("__pycache__")).unwrap();
+    r.write("__pycache__/a.pyc", "x");
+    r.write("helper.sh", "x\n");
+    // Another repository in the project is one entry for git, and nothing of it can be committed here.
+    git(&r, &["init", "-q", "vendor"]);
+    r.write("vendor/a.txt", "x\n");
+    let v = r.lmc(&["shelve", "--stopped"]);
+    let why = v["reason"].as_str().unwrap_or_default();
+    assert!(why.contains("not committed: helper.sh."), "{v}");
+    git(&r, &["add", "helper.sh"]);
+    let name = ["-c", "user.name=test", "-c", "user.email=test@example.com"];
+    git(&r, &[&name[..], &["commit", "-qm", "helper"]].concat());
+    set_aside(&r);
+}
+
+/// The end of a turn in a second window says nothing about the build of the first one.
+#[test]
+fn the_stop_hook_leaves_another_session_alone() {
+    let r = Repo::new();
+    r.approved(json!({}));
+    lmc_call_from(&r, "s1");
+    r.lmc(&["next"]);
+    let before = saved(&r);
+    assert_eq!(r.hook("stop", json!({"session_id": "s2"})), json!({}));
+    assert_eq!(saved(&r), before);
+    let h = r.hook("stop", json!({"session_id": "s1"}));
+    assert_eq!(h["decision"], "block", "{h}");
+
+    // The first one waits for its agent, and a question in the second window changes nothing of that.
+    let r = Repo::new();
+    idle_on_a_worker(&r);
+    r.hook("prompt", json!({"session_id": "s2", "prompt": "hi"}));
+    r.hook("stop", json!({"session_id": "s2"}));
+    say(&r, "how is it going?");
+    let led = ledger(&r);
+    assert!(rows(&led, "interrupt").is_empty(), "{led:?}");
+
+    // Once the second one drives the build, a message that cuts its turn off is on record.
+    let r = Repo::new();
+    idle_on_a_worker(&r);
+    let prompt = json!({"session_id": "s2", "prompt": "go on"});
+    r.hook("prompt", prompt.clone());
+    lmc_call_from(&r, "s2");
+    r.lmc(&["next"]);
+    r.hook("prompt", prompt);
+    assert_eq!(rows(&ledger(&r), "interrupt").len(), 1);
+}
+
+// ------------------------------------------------------------------ the live view
+
+/// What the page shows.
+fn view(r: &Repo) -> Value {
+    let v = r.lmc(&["view", "--json"]);
+    assert_eq!(v["ok"], true, "{v}");
+    v
+}
+
+/// The page shows the plan with the state of each task, and reading it changes nothing of lmc's. A
+/// feature that ended stays on the page when another one takes its place.
+#[test]
+fn the_view_shows_the_tasks_and_every_feature_that_ended() {
+    let r = Repo::new();
+    assert_eq!(view(&r)["features"], json!([]));
+    r.approved(json!({}));
+    r.lmc(&["next"]);
+    let files = || {
+        ["state.json", "log.jsonl"].map(|f| fs::read(r.root.join(".checkpoint").join(f)).unwrap())
+    };
+    let before = files();
+    let v = view(&r);
+    assert!(before == files(), "the view wrote in .checkpoint");
+    let f = &v["features"][0];
+    assert_eq!(
+        (&f["state"], &f["over"], &f["waits"]["owner"]),
+        (&json!("building"), &json!(false), &json!("lmc")),
+        "{f}"
+    );
+    let tasks = f["tasks"].as_array().unwrap();
+    assert_eq!(tasks[0]["status"], "in_progress", "{f}");
+    assert!(tasks[0]["since"].is_i64(), "{f}");
+    assert_eq!(tasks[1]["status"], "pending", "{f}");
+    assert!(tasks[1]["since"].is_null(), "{f}");
+
+    r.write("greet.sh", "echo hello\n");
+    r.lmc(&["task", "check", "T1"]);
+    r.lmc(&["next"]);
+    assert_eq!(view(&r)["features"][0]["tasks"][0]["status"], "in_review");
+    r.review("T1", "PASS", &[]);
+    r.lmc(&["next"]);
+    let t = view(&r)["features"][0]["tasks"][0].clone();
+    assert_eq!(t["status"], "passed", "{t}");
+    assert!(t["took"].is_string(), "{t}");
+
+    let v = r.lmc(&["abandon"]);
+    r.answer(&v, "Abandon");
+    r.lmc(&["init", "spec.md", "--slug", "second"]);
+    let v = view(&r);
+    let all: Vec<(&Value, &Value)> = v["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (&f["slug"], &f["state"]))
+        .collect();
+    assert_eq!(all.len(), 2, "{v}");
+    assert!(all.contains(&(&json!("second"), &json!("planning"))), "{v}");
+    assert!(all.contains(&(&json!(SLUG), &json!("abandoned"))), "{v}");
+}
+
+/// The state of a feature in a worktree of its own stays in the session's checkout. The page names
+/// both, and shows the same from each.
+#[test]
+fn the_view_joins_a_worktree_with_the_feature_it_is_for() {
+    let r = Repo::with_worktree();
+    r.approved(json!({}));
+    let v = view(&r);
+    let trees = v["worktrees"].as_array().unwrap();
+    assert_eq!(trees.len(), 2, "{v}");
+    let at = v["features"][0]["at"].as_array().unwrap();
+    for t in trees {
+        assert!(at.contains(&t["id"]), "{v}");
+    }
+    let mut c = r.cmd();
+    c.env("LMC_ROOT", r.tree()).args(["view", "--json"]);
+    assert_eq!(last_json(&piped(c, "")), v);
+}
+
+/// An agent is on the page from its start to its end. One that a hook sent back to work is on it
+/// again, and a new process of the session has none of those before.
+#[test]
+fn the_view_shows_an_agent_until_it_ends() {
+    use std::time::{Duration, SystemTime};
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let transcript = r._tmp.0.join("agent.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let event = json!({"session_id": "s1", "agent_id": "a1", "agent_type": "lmc-sdlc:planner",
+                       "agent_transcript_path": transcript});
+    let agents = || view(&r)["worktrees"][0]["agents"].clone();
+    assert_eq!(agents(), json!([]));
+    r.hook("subagent-start", event.clone());
+    assert_eq!(agents()[0]["kind"], "lmc-sdlc:planner");
+    r.hook("subagent-stop", event);
+    assert_eq!(agents(), json!([]));
+    let later = SystemTime::now() + Duration::from_secs(60);
+    let file = fs::File::options().write(true).open(&transcript).unwrap();
+    file.set_modified(later).unwrap();
+    assert_eq!(agents()[0]["kind"], "lmc-sdlc:planner", "it went on");
+    r.hook(
+        "session-start",
+        json!({"source": "startup", "session_id": "s2"}),
+    );
+    assert_eq!(agents().as_array().unwrap().len(), 1, "of another session");
+    r.hook(
+        "session-start",
+        json!({"source": "resume", "session_id": "s1"}),
+    );
+    assert_eq!(agents(), json!([]));
+
+    // An id that is no plain name reaches no file.
+    r.hook(
+        "subagent-start",
+        json!({"session_id": "s1", "agent_id": "../state", "agent_transcript_path": transcript}),
+    );
+    assert_eq!(agents(), json!([]));
+    assert_eq!(r.lmc(&["status"])["phase"], "planning");
+}
+
+/// `lmc view` finds the server by the address it wrote, and takes only one that answers it there.
+#[test]
+fn the_view_opens_the_server_that_answers_at_its_address() {
+    use std::io::Read;
+    use std::net::TcpListener;
+    let r = Repo::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/secret/", listener.local_addr().unwrap());
+    let server = r._tmp.0.join("viewer");
+    let version = env!("CARGO_PKG_VERSION");
+    let body = json!({"url": url, "version": version});
+    fs::write(&server, format!("#!/bin/sh\necho '{body}' > \"$3\"\n")).unwrap();
+    Command::new("chmod")
+        .arg("755")
+        .arg(&server)
+        .status()
+        .unwrap();
+    let lmc = |args: &[&str]| {
+        let mut c = r.cmd();
+        c.env("LMC_VIEW", &server).args(args);
+        piped(c, "")
+    };
+    let closed = last_json(&lmc(&["view"]));
+    assert_eq!(closed["running"], false, "{closed}");
+    lmc(&["view", "serve"]);
+    let answers = std::thread::spawn(move || {
+        for status in ["200 OK", "404 Not Found"] {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut asked = [0; 512];
+            let n = s.read(&mut asked).unwrap();
+            assert!(asked[..n].starts_with(b"GET /secret/ HTTP/1.1\r\n"));
+            write!(s, "HTTP/1.1 {status}\r\n\r\n").unwrap();
+        }
+    });
+    let v = last_json(&lmc(&["view"]));
+    assert_eq!(v["running"], true, "{v}");
+    assert_eq!(v["open"], format!("open '{url}'"), "{v}");
+    let v = last_json(&lmc(&["view"]));
+    assert_eq!(v["running"], false, "another program has the port: {v}");
+    answers.join().unwrap();
+}
+
+/// The page is read every second: it never waits for the lock of a hook that writes, nor holds it.
+#[test]
+fn the_view_takes_no_lock() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    r.write(".checkpoint/.lock", "");
+    let began = std::time::Instant::now();
+    view(&r);
+    assert!(began.elapsed().as_secs() < 3, "{:?}", began.elapsed());
+}
+
+/// The agents of a feature in a worktree of its own are on that worktree's row, though the session
+/// and the state are in the main checkout.
+#[test]
+fn the_view_shows_an_agent_where_its_feature_is_built() {
+    let r = Repo::with_worktree();
+    r.approved(json!({}));
+    let folder = r._tmp.0.join("session/subagents/workflows/wf_1");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("agent-a1.jsonl"), "").unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(600);
+    let file = fs::File::options()
+        .write(true)
+        .open(folder.join("agent-a1.jsonl"))
+        .unwrap();
+    file.set_modified(later).unwrap();
+    r.hook(
+        "subagent-start",
+        json!({"session_id": "s1", "agent_id": "a1", "agent_type": "lmc-sdlc:worker",
+               "transcript_path": r._tmp.0.join("session.jsonl")}),
+    );
+    let v = view(&r);
+    let tree = r.tree().canonicalize().unwrap();
+    for w in v["worktrees"].as_array().unwrap() {
+        let here = w["path"] == tree.display().to_string();
+        assert_eq!(
+            w["agents"].as_array().unwrap().len(),
+            usize::from(here),
+            "{v}"
+        );
+        if here {
+            // The transcript of a workflow's agent is in a folder of the workflow.
+            let a = &w["agents"][0];
+            assert!(
+                a["seen"].as_i64() > a["started"].as_i64().map(|s| s + 300),
+                "{v}"
+            );
+        }
+    }
 }

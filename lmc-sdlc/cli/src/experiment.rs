@@ -370,6 +370,8 @@ pub fn view<'a>(st: &'a State, plan: &Plan, task: &str) -> Cow<'a, State> {
     if let Some(a) = seen.approved.as_mut() {
         a.head = t.head.clone();
     }
+    seen.first_head = t.head.clone();
+    seen.gaps.clear();
     Cow::Owned(seen)
 }
 
@@ -384,7 +386,7 @@ fn variant_dirs(st: &State) -> impl Iterator<Item = &str> {
 }
 
 /// The worktrees of the feature besides its own: its variants', and its second repositories'.
-fn dirs(st: &State) -> impl Iterator<Item = &str> {
+pub fn dirs(st: &State) -> impl Iterator<Item = &str> {
     variant_dirs(st).chain(st.repos.values().map(|t| t.worktree.dir.as_str()))
 }
 

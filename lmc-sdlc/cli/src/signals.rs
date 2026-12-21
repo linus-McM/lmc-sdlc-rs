@@ -23,15 +23,17 @@ struct Claim {
 
 /// One feature as the ledger tells it, from its `init` row on.
 #[derive(Default)]
-struct Feature {
-    job: String,
+pub struct Feature {
+    pub job: String,
     /// The index of its `init` row.
-    first: usize,
+    pub first: usize,
     claim: Option<Claim>,
     /// When its last verification passed, while that verification stands.
     verified: Option<i64>,
     done: Option<i64>,
-    abandoned: bool,
+    pub abandoned: bool,
+    /// When it was finished or abandoned.
+    pub ended: Option<i64>,
     reverted: bool,
     /// When its keep decision is overdue, while it is watching.
     overdue: Option<i64>,
@@ -87,7 +89,7 @@ pub fn facts(led: &[Value], size: usize) -> Facts {
     }
 }
 
-fn features(led: &[Value]) -> Vec<Feature> {
+pub fn features(led: &[Value]) -> Vec<Feature> {
     let mut all: Vec<Feature> = vec![];
     for (i, r) in led.iter().enumerate() {
         let (job, gate) = (
@@ -141,8 +143,14 @@ fn features(led: &[Value]) -> Vec<Feature> {
             "wt-gate" => f.gated = pass,
             "baseline" => f.baseline = pass,
             "replan" => f.verified = None,
-            "done" if pass => f.done = ts,
-            "abandon" => f.abandoned = true,
+            "done" if pass => {
+                f.done = ts;
+                f.ended = ts;
+            }
+            "abandon" => {
+                f.abandoned = true;
+                f.ended = ts;
+            }
             "revert" => {
                 f.reverted = true;
                 f.check = r["check"].as_str().map(String::from);
@@ -473,9 +481,6 @@ pub fn cmd_revert(ctx: &Ctx, args: &[String]) -> Res<Value> {
     let [slug] = args else {
         return fail("usage: lmc revert <slug>");
     };
-    if !ctx.has_state() {
-        return fail("no feature has run here, so there is none to revert");
-    }
     // A revert is about the repository, not about the feature that runs now: the desk asks.
     let (desk, mut st) = ctx.desk();
     if st.pending.is_some() {

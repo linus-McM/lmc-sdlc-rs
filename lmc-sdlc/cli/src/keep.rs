@@ -35,7 +35,7 @@ pub fn on_time(ctx: &Ctx, w: &Watch) -> bool {
 
 /// The decision is due on the decide-by date, or earlier when the human asked (KL-9).
 pub fn due(w: &Watch) -> bool {
-    w.early || secs(&w.decide_by).map_or(true, |d| epoch() >= d)
+    w.early || secs(&w.decide_by).is_none_or(|d| epoch() >= d)
 }
 
 /// The question a watched feature asks now, if any: the reading when the decision is due and

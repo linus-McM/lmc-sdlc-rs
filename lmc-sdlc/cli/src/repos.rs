@@ -174,7 +174,13 @@ pub fn report(ctx: &Ctx, st: &State, report: &mut Value) {
         .iter()
         .map(|(repo, t)| {
             let w = &t.worktree;
-            let files = ctx.dirty_in(Path::new(&w.dir));
+            let there = ctx.with_tree(PathBuf::from(&w.dir));
+            let seen = State {
+                worktree: Some(w.clone()),
+                first_head: t.head.clone(),
+                ..State::default()
+            };
+            let files = crate::flow::touched(&there, &seen, &there.dirty());
             json!({"repo": repo, "worktree": w.path, "branch": w.branch, "files": files,
                    "message": format!(
                        "The work in {repo} is in the git worktree {} (branch {}). lmc commits nothing there.",

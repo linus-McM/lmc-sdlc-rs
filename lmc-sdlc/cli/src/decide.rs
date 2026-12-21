@@ -10,6 +10,7 @@
 //! exact question text (`flow::on_answer`); there is no command that records one.
 
 use crate::ctx::*;
+use crate::flow::QUESTION_MAX;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::sync::LazyLock;
@@ -63,7 +64,17 @@ pub fn popup(ctx: &Ctx, st: &mut State, asks: &[Ask]) -> Value {
             Some(i) => open.swap_remove(i).id,
             None => next_id(ctx, st, a),
         };
-        let question = tagged(a.prompt, &id);
+        let mut question = tagged(a.prompt, &id);
+        let over = question.chars().count().saturating_sub(QUESTION_MAX);
+        // Every caller fits its question to the pop-up; a debug build fails one that does not.
+        debug_assert!(
+            over == 0,
+            "a question over {QUESTION_MAX} characters: {question}"
+        );
+        if over > 0 {
+            let max = a.prompt.chars().count().saturating_sub(over);
+            question = tagged(&fit(a.prompt, max, &ctx.rel(&ctx.work(st))), &id);
+        }
         let options: Vec<Value> = a
             .options
             .iter()
@@ -111,6 +122,37 @@ fn next_id(ctx: &Ctx, st: &mut State, a: &Ask) -> String {
 /// it can never pair with an answer.
 pub fn tagged(prompt: &str, id: &str) -> String {
     format!("{} [lmc {id}]", prompt.replace("[lmc ", "[lmc: "))
+}
+
+/// `head`, then as many of `lines` as fit in `max` characters with `tail`, one per line, and
+/// how many are left out.
+pub fn listed(head: &str, lines: &[String], tail: &str, max: usize) -> String {
+    let text = |k: usize| {
+        let mut t = format!("{head}\n");
+        for l in &lines[..k] {
+            t += l;
+            t.push('\n');
+        }
+        if k < lines.len() {
+            t += &format!("And {} more.\n", lines.len() - k);
+        }
+        t + tail
+    };
+    (0..=lines.len())
+        .rev()
+        .map(text)
+        .find(|t| t.chars().count() <= max)
+        .unwrap_or_else(|| text(0))
+}
+
+/// `text` in at most `max` characters: whole when it fits, or else cut at a word and ended with
+/// where the rest is.
+fn fit(text: &str, max: usize, rest: &str) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let tail = format!(" The rest is in {rest}.");
+    clip_words(text, max.saturating_sub(tail.chars().count())) + &tail
 }
 
 /// An open decision the hook has recorded the human's answer to, and that answer. Clears it; call
@@ -340,5 +382,40 @@ pub fn filled(ti: &Value) -> bool {
         Value::Object(m) => !m.is_empty(),
         Value::Null => false,
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_keeps_a_text_that_fits_and_cuts_one_that_does_not_at_a_word() {
+        assert_eq!(
+            fit("Approve this plan?", 18, "plan.md"),
+            "Approve this plan?"
+        );
+        let text = format!(
+            "Approve this plan? {}Irreversible: email.",
+            "T1 lay out the guide. ".repeat(20)
+        );
+        let cut = fit(&text, 100, "lmc/x/plan.md");
+        assert!(cut.chars().count() <= 100, "{cut}");
+        assert!(cut.starts_with("Approve this plan? T1 lay out"), "{cut}");
+        assert!(cut.ends_with("… The rest is in lmc/x/plan.md."), "{cut}");
+    }
+
+    #[test]
+    fn listed_keeps_the_head_and_tail_and_counts_the_lines_that_do_not_fit() {
+        let lines: Vec<String> = (1..=5).map(|i| format!("- T{i} is blocked.")).collect();
+        assert_eq!(
+            listed("2 tasks are stuck:", &lines[..2], "How?", usize::MAX),
+            "2 tasks are stuck:\n- T1 is blocked.\n- T2 is blocked.\nHow?"
+        );
+        let short = listed("5 tasks are stuck:", &lines, "How?", 70);
+        assert_eq!(
+            short,
+            "5 tasks are stuck:\n- T1 is blocked.\n- T2 is blocked.\nAnd 3 more.\nHow?"
+        );
     }
 }

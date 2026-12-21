@@ -8,6 +8,7 @@ Arguments: $ARGUMENTS
 - `status`: run `.checkpoint/lmc status` and show its `message`. Stop.
 - A spec path: run `"${CLAUDE_PLUGIN_ROOT}/scripts/lmc" init <spec-path>`, then the loop. Add `--no-worktree`, `--branch <name>` or `--kind <batch|experiment>` only when the human asked for it. A spec that is a stage waits until the stage before it is merged: add `--merged` only when the human says that it is merged. When the verdict has `worktree.message`, show it verbatim before the loop. When it has `actions`, do them, then do what its `after` says.
 - A refusal that tells you to put `LMC_ROOT` before the command is about `init`: run it again with that. `.checkpoint/lmc` knows its project, so put nothing before it.
+- The human asks to set the active feature aside for now: run `.checkpoint/lmc shelve`, do its `actions`, then do what its `after` says. When `ok` is false, show `reason`. Add `--stopped` only when every agent you started has ended or the human stopped it. `.checkpoint/lmc unshelve <slug>` goes on with it.
 - The slug of an active feature: the loop for that feature.
 - Nothing: the loop (it resumes the plan in progress).
 

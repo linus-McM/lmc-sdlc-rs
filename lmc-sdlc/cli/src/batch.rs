@@ -282,31 +282,64 @@ pub fn blobs(ctx: &Ctx, files: &[String]) -> Value {
     Value::Object(files.iter().map(|f| (f.clone(), json!(blob(f)))).collect())
 }
 
-/// `file` as it was at the latest passing check of an item that stays, or at the approved commit.
-/// A file that only the ejected items created is deleted.
-fn restore(ctx: &Ctx, st: &State, led: &[Value], gone: &[&str], file: &str) -> Res<()> {
+/// The blob of `file` at the commit `rev`: `Some(None)` when the commit does not have it, and `None` when
+/// git cannot say. `file` is relative to the project's folder, which may sit below the top of the repository.
+fn blob_at(ctx: &Ctx, rev: &str, file: &str) -> Option<Option<String>> {
+    let listed = ctx.git_in(&ctx.tree, &["ls-tree", rev, "--", file])?;
+    Some(listed.split_whitespace().nth(2).map(String::from))
+}
+
+/// What `file` goes back to: its blob at the latest passing check of an item that stays, or at the
+/// approved commit, with what others committed in it since while the batch was set aside. `Some(None)` is
+/// a file that only the ejected items created, and `None` one that stays as it is.
+fn original(
+    ctx: &Ctx,
+    st: &State,
+    led: &[Value],
+    gone: &[&str],
+    file: &str,
+) -> Res<Option<Option<String>>> {
     let kept = led.iter().rev().find(|r| {
         r["gate"] == "task-check"
             && r["result"] == "pass"
             && !gone.contains(&r["task"].as_str().unwrap_or_default())
             && r["blobs"].get(file).is_some()
     });
-    let object = match (kept, st.approved.as_ref().and_then(|a| a.head.as_ref())) {
-        (Some(r), _) => r["blobs"][file].as_str().map(String::from),
+    let mut object = match kept {
+        Some(r) => r["blobs"][file].as_str().map(String::from),
         // Not committed when the feature began, or no commit to go back to: the human's own
         // work, which stays as it is.
-        (None, _) if st.earlier.iter().any(|f| f == file) => return Ok(()),
-        (None, None) => return Ok(()),
-        // `file` is relative to the project's folder, which may sit below the top of the
-        // repository. When git cannot say whether the commit has the file, the file stays.
-        (None, Some(head)) => {
-            let listed = ["ls-tree", "--name-only", head, "--", file];
-            let Some(found) = ctx.git_in(&ctx.tree, &listed) else {
-                return Ok(());
+        None if st.earlier.iter().any(|f| f == file) => return Ok(None),
+        None => {
+            let head = st.approved.as_ref().and_then(|a| a.head.as_ref());
+            let Some(blob) = head.and_then(|head| blob_at(ctx, head, file)) else {
+                return Ok(None);
             };
-            (!found.trim().is_empty()).then(|| format!("{head}:./{file}"))
+            blob
         }
     };
+    let from = kept.or_else(|| led.iter().rev().find(|r| r["gate"] == "approve"));
+    let since = from.and_then(|r| r["seq"].as_u64());
+    for gap in led.iter().filter(|r| r["seq"].as_u64() > since) {
+        let (Some(then), Some(now)) = (gap["gap"][0].as_str(), gap["gap"][1].as_str()) else {
+            continue;
+        };
+        match (blob_at(ctx, then, file), blob_at(ctx, now, file)) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(a), Some(b)) if a == object => object = b,
+            _ => {
+                return fail(format!(
+                    "{file} has work of a parked item and commits that others made while the batch was set aside, and \
+                     lmc cannot take them apart"
+                ))
+            }
+        }
+    }
+    Ok(Some(object))
+}
+
+/// Puts `file` back to the blob `object`, or deletes it.
+fn restore(ctx: &Ctx, file: &str, object: Option<String>) -> Res<()> {
     let path = ctx.tree.join(file);
     let Some(object) = object else {
         let _ = fs::remove_file(path);
@@ -329,14 +362,21 @@ fn restore(ctx: &Ctx, st: &State, led: &[Value], gone: &[&str], file: &str) -> R
 /// when it reached the return cap; its files go back, and `ejected.md` lists it.
 pub fn eject(ctx: &Ctx, st: &mut State, plan: &Plan) -> Res<()> {
     let gone = parked(st, plan);
-    crate::impossible::keep(ctx, st, crate::impossible::stuck(ctx, st, plan));
     let led = ctx.ledger_of(&st.slug);
     let ids: Vec<&str> = gone.iter().map(|t| t.id.as_str()).collect();
     // An item that never started changed no file.
     let started = |t: &&&Task| last(&led, "task-start", &t.id, None).is_some();
     let files: BTreeSet<&String> = gone.iter().filter(started).flat_map(|t| &t.files).collect();
+    // A refusal comes before the first file is written.
+    let mut back = vec![];
     for f in files {
-        restore(ctx, st, &led, &ids, f)?;
+        if let Some(object) = original(ctx, st, &led, &ids, f)? {
+            back.push((f, object));
+        }
+    }
+    crate::impossible::keep(ctx, st, crate::impossible::stuck(ctx, st, plan));
+    for (f, object) in back {
+        restore(ctx, f, object)?;
     }
     let path = ctx.work(st).join(EJECTED);
     let mut list =

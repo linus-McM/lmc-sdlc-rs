@@ -13,7 +13,6 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::UNIX_EPOCH;
 
 pub const PHASE: &str = "deliver";
 /// Floorplan's folder: at the top of the code it maps, and ignored by git.
@@ -65,10 +64,8 @@ pub fn possible(ctx: &Ctx) -> bool {
 
 /// The same folder in the repository's main checkout, where a map outlives the worktrees.
 fn main_checkout(ctx: &Ctx) -> Option<PathBuf> {
-    let list = ctx.git_in(&ctx.tree, &["worktree", "list", "--porcelain"])?;
-    let top = list.lines().next()?.strip_prefix("worktree ")?.to_string();
-    let prefix = ctx.git_in(&ctx.tree, &["rev-parse", "--show-prefix"])?;
-    Some(Path::new(&top).join(prefix.trim()))
+    let all = crate::worktree::checkouts(ctx, &ctx.tree);
+    all.into_iter().next().map(|(dir, _)| dir)
 }
 
 fn has_map(dir: &Path) -> bool {
@@ -94,22 +91,29 @@ fn copy_map(from: &Path, to: &Path) {
     copy(&from.join(MAP), &to.join(MAP));
 }
 
-/// The files of the project's tasks that the build changed or made, and the ones it deleted.
-fn changed(ctx: &Ctx, files: &[String]) -> (Vec<String>, Vec<String>) {
-    let dirty = ctx.dirty();
-    let mine = files.iter().filter(|f| dirty.contains(f)).cloned();
+/// The files of the project's tasks that the build changed or made, and the ones it deleted, also
+/// where someone has committed them already.
+fn changed(
+    ctx: &Ctx,
+    st: &State,
+    files: &[String],
+    dirty: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let touched = flow::touched(ctx, st, dirty);
+    let mine = files.iter().filter(|f| touched.contains(*f)).cloned();
     mine.partition(|f| ctx.tree.join(f).exists())
 }
 
 /// Floorplan's "Recent work": what was asked, and for each file why the build changed it.
 fn recent_work(ctx: &Ctx, st: &State, plan: &Plan) -> Value {
     let led = ctx.ledger_of(&st.slug);
-    let (files, _) = changed(ctx, &plan.files());
+    let (files, _) = changed(ctx, st, &plan.files(), &ctx.dirty());
+    let before = st.base().map_or("HEAD", String::as_str);
     let items: Vec<Value> = files
         .iter()
         .map(|f| {
             let known = ctx
-                .git_in(&ctx.tree, &["cat-file", "-e", &format!("HEAD:./{f}")])
+                .git_in(&ctx.tree, &["cat-file", "-e", &format!("{before}:./{f}")])
                 .is_some();
             let why: Vec<String> = plan
                 .tasks
@@ -161,9 +165,7 @@ fn map_action(ctx: &Ctx, st: &State, plan: &Plan) -> Value {
 /// next build refreshes it and does not start again.
 fn drawn(ctx: &Ctx, since: i64) -> Option<String> {
     let page = ctx.tree.join(MAP).join("index.html");
-    let at = fs::metadata(&page).and_then(|m| m.modified()).ok()?;
-    let at = at.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
-    if at < since {
+    if crate::ctx::modified(&page)? < since {
         return None;
     }
     if let Some(home) = main_checkout(ctx).filter(|d| *d != ctx.tree && !has_map(d)) {
@@ -252,10 +254,20 @@ fn commit(dir: &Path, files: &[String], message: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The name on the remote of the branch `base`.
+pub(crate) fn target(base: &str) -> &str {
+    base.strip_prefix("origin/").unwrap_or(base)
+}
+
+/// True for a branch that no feature commits on, and for a checkout that is on none.
+pub(crate) fn is_trunk(branch: &str, base: &str) -> bool {
+    branch == base || branch == "HEAD" || TRUNKS.contains(&branch)
+}
+
 /// The branch the work goes on: the worktree's own, or a new one when the checkout is on a trunk.
 fn branch(dir: &Path, base: &str, slug: &str) -> Result<String, String> {
     let now = sh(dir, "git rev-parse --abbrev-ref HEAD")?;
-    if now != base && now != "HEAD" && !TRUNKS.contains(&now.as_str()) {
+    if !is_trunk(&now, base) {
         return Ok(now);
     }
     let new = format!("feat/{slug}");
@@ -274,7 +286,7 @@ fn pull(
     text: [&Path; 2],
 ) -> Pull {
     let ahead = format!("git rev-list --count {}..HEAD", q(base));
-    let base = base.strip_prefix("origin/").unwrap_or(base).to_string();
+    let base = target(base).to_string();
     let mut p = Pull {
         base: base.clone(),
         ..Pull::default()
@@ -339,8 +351,15 @@ fn pull(
     p
 }
 
-/// What the human reads in the pull request. What only they can judge comes first.
-fn body(ctx: &Ctx, st: &State, plan: &Plan, deleted: &[String], mapped: bool) -> String {
+/// What the human reads in the pull request into `base`. What only they can judge comes first.
+fn body(
+    ctx: &Ctx,
+    st: &State,
+    plan: &Plan,
+    deleted: &[String],
+    mapped: bool,
+    base: &str,
+) -> String {
     let led = ctx.ledger_of(&st.slug);
     let mut l: Vec<String> = vec![];
     let mut part = |heading: &str, lines: Vec<String>| {
@@ -357,7 +376,13 @@ fn body(ctx: &Ctx, st: &State, plan: &Plan, deleted: &[String], mapped: bool) ->
         let text = |k: &str| t[k].as_str().unwrap_or("").to_string();
         format!("Not done, it is yours: {} ({})", text("title"), text("why"))
     });
-    part("Please check", judged.chain(open).collect());
+    let carried = crate::streams::carried(ctx, base).into_iter().map(|aside| {
+        format!(
+            "The commits of {} are in this pull request too: that feature is set aside and not finished",
+            aside.title
+        )
+    });
+    part("Please check", carried.chain(judged).chain(open).collect());
     let mut built: Vec<String> = plan
         .tasks
         .iter()
@@ -438,8 +463,11 @@ pub fn cmd_deliver(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     let plan = flow::load_plan(ctx, &st)?;
     let map = st.map_at.and_then(|at| drawn(ctx, at));
     let earlier = st.delivery.take().unwrap_or_default();
-    let (mut files, mut deleted) = changed(ctx, &plan.files());
-    let work: Vec<String> = files.iter().chain(&deleted).cloned().collect();
+    let dirty = ctx.dirty();
+    let (mut files, mut deleted) = changed(ctx, &st, &plan.files(), &dirty);
+    // What is left to commit.
+    let all = files.iter().chain(&deleted);
+    let work: Vec<String> = all.filter(|f| dirty.contains(f)).cloned().collect();
     // A delivery that goes on finds its files committed already.
     for (now, before) in [(&mut files, earlier.files), (&mut deleted, earlier.deleted)] {
         now.extend(before);
@@ -449,25 +477,25 @@ pub fn cmd_deliver(ctx: &Ctx, _args: &[String]) -> Res<Value> {
     let dir = ctx.work(&st);
     let (message, text) = (dir.join("commit.md"), dir.join("pull-request.md"));
     let ask = plan.ambition.as_ref().map_or("", |a| a.ask.as_str());
-    let body = body(ctx, &st, &plan, &deleted, map.is_some());
+    let base = match &st.worktree {
+        Some(w) if !w.base.is_empty() => w.base.clone(),
+        _ => crate::worktree::base_of(ctx),
+    };
+    let body = body(ctx, &st, &plan, &deleted, map.is_some(), &base);
     for (path, text) in [
         (&message, format!("{}\n\n{ask}\n", st.title)),
         (&text, body),
     ] {
         crate::ctx::io("write the pull request", fs::write(path, text))?;
     }
-    let base = match &st.worktree {
-        Some(w) if !w.base.is_empty() => w.base.clone(),
-        _ => crate::worktree::base_of(ctx),
-    };
     let texts = [message.as_path(), text.as_path()];
     let mut pulls = vec![pull(&ctx.tree, &base, &st.slug, &work, &st.title, texts)];
     for (repo, tree) in &st.repos {
         let there = ctx.with_tree(PathBuf::from(&tree.worktree.dir));
         let tasks = plan.tasks.iter().filter(|t| t.repo.as_ref() == Some(repo));
         let listed: BTreeSet<String> = tasks.flat_map(|t| t.files.clone()).collect();
-        let (new, gone) = changed(&there, &listed.into_iter().collect::<Vec<_>>());
-        let work: Vec<String> = new.into_iter().chain(gone).collect();
+        let dirty = there.dirty();
+        let work: Vec<String> = listed.into_iter().filter(|f| dirty.contains(f)).collect();
         let w = &tree.worktree;
         pulls.push(Pull {
             repo: Some(repo.clone()),
@@ -488,6 +516,7 @@ pub fn cmd_deliver(ctx: &Ctx, _args: &[String]) -> Res<Value> {
         deleted,
         pulls: pulls.clone(),
     });
+    st.head_seen = ctx.head();
     ctx.save(&st)?;
     let after = json!(format!("run `{}`", next_cmd(&st)));
     if problems.is_empty() {

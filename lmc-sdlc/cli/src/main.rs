@@ -28,6 +28,7 @@ mod spec;
 mod steps;
 mod streams;
 mod stretch;
+mod view;
 mod worktree;
 
 use ctx::{Ctx, Res};
@@ -139,6 +140,21 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
         "waiting                       every active feature and what it waits on",
     ),
     (
+        "view",
+        view::cmd_view,
+        "view [serve | --json]         the live page of every worktree: open it, run its server, or print what it shows",
+    ),
+    (
+        "shelve",
+        streams::cmd_shelve,
+        "shelve [--stopped]            set the feature aside because the human asked; another can start",
+    ),
+    (
+        "unshelve",
+        streams::cmd_unshelve,
+        "unshelve <slug>               go on with a feature that was set aside",
+    ),
+    (
         "stretch",
         stretch::cmd_stretch,
         "stretch <file> | stretch check <brief>   a stretch brief from a roadmap or a backlog",
@@ -146,7 +162,7 @@ const COMMANDS: &[(&str, Cmd, &str)] = &[
     (
         "spec",
         spec::cmd_spec,
-        "spec <idea | idea-file | slug | -> [--target <repo>] [--ref <folder>]... [--slug <slug>] [--again]\n                              an idea into a spec: its open decisions, each with its impact on the code\n  spec note <slug> <text | ->   an instruction of the human during a spec session\n  spec forget <slug> <text | ->   take such an instruction back\n  spec close <slug>             ask the human to end a spec session without a spec\n  spec reopen <slug> <id>... [-]   ask answered decisions of a spec session again",
+        "spec <idea | idea-file | slug | -> [--target <repo>] [--ref <folder>]... [--source <file>]... [--slug <slug>] [--new] [--again]\n                              an idea into a spec: its open decisions, each with its impact on the code\n  spec note <slug> <text | ->   an instruction of the human during a spec session\n  spec forget <slug> <text | ->   take such an instruction back\n  spec close <slug>             ask the human to end a spec session without a spec\n  spec reopen <slug> <id>... [-]   ask answered decisions of a spec session again",
     ),
     (
         "knowledge",
@@ -165,6 +181,8 @@ const REPO: &[&str] = &[
     "knowledge",
     "ladder",
     "waiting",
+    "view",
+    "unshelve",
     "stretch",
     "spec",
 ];
@@ -190,7 +208,7 @@ fn main() {
             for (_, _, help) in COMMANDS {
                 println!("  {help}");
             }
-            println!("  hook <pre-tool|post-edit|post-bash|post-ask|subagent-stop|stop|prompt|session-start>\n  hook post-commit              git's post-commit hook: re-index the knowledge layer\n\nThe plan's open questions and the human decisions (approve, sign-off, retry, replan, abandon)\nare asked with AskUserQuestion; only the PostToolUse hook records an answer.");
+            println!("  hook <pre-tool|post-edit|post-bash|post-ask|subagent-start|subagent-stop|stop|prompt|session-start>\n  hook post-commit              git's post-commit hook: re-index the knowledge layer\n\nThe plan's open questions and the human decisions (approve, sign-off, retry, replan, abandon)\nare asked with AskUserQuestion; only the PostToolUse hook records an answer.");
             0
         }
         Some("--version") => {
@@ -217,9 +235,13 @@ fn main() {
                     slug
                 });
                 let ctx = Ctx::discover();
-                // `knowledge` reads and writes nothing under `.checkpoint/`.
-                let free = ["init", "status", "next", "knowledge"].contains(&name);
-                let verdict = match ctx.broken_seal().filter(|_| !free) {
+                // `knowledge` reads and writes nothing under `.checkpoint/`, and `view` only reads.
+                let free = ["init", "status", "next", "knowledge", "view"].contains(&name);
+                let newer = (!["status", "knowledge", "view"].contains(&name))
+                    .then(|| ctx.newer())
+                    .flatten();
+                let verdict = match (!free).then(|| ctx.broken_seal()).flatten() {
+                    _ if newer.is_some() => json!({"ok": false, "reason": newer}),
                     Some(why) => {
                         json!({"ok": false, "reason": format!("{why}; run `lmc next` so the human can decide")})
                     }
