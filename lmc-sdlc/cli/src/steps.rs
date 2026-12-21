@@ -3,7 +3,7 @@
 //! is sent for one, unless the human hands it to an agent.
 
 use crate::ctx::{last, Ctx, State, SKIPPED};
-use crate::decide::Ask;
+use crate::decide::{listed, Ask};
 use crate::flow::{plain, why_text, QUESTION_MAX, TAG_ROOM};
 use crate::plan::{Plan, Rule, Task};
 use regex::Regex;
@@ -267,17 +267,16 @@ pub fn questions(
                 ),
             );
         }
-        // A pop-up cuts a long question: the failures are then in the file only.
-        let compose = |with_failure: bool| {
-            let list: Vec<String> = open.iter().map(|t| line(t, with_failure)).collect();
-            format!(
-                "{lead}\n{}\nThe full steps, with each command and check: {file}. {close}",
-                list.join("\n")
-            )
+        // A pop-up cuts a long question: the failures are then in the file only, and then fewer
+        // steps are listed.
+        let list = |with_failure: bool| -> Vec<String> {
+            open.iter().map(|t| line(t, with_failure)).collect()
         };
-        let mut prompt = compose(true);
-        if prompt.chars().count() > QUESTION_MAX - TAG_ROOM {
-            prompt = compose(false);
+        let tail = format!("The full steps, with each command and check: {file}. {close}");
+        let max = QUESTION_MAX - TAG_ROOM;
+        let mut prompt = listed(lead, &list(true), &tail, usize::MAX);
+        if prompt.chars().count() > max {
+            prompt = listed(lead, &list(false), &tail, max);
         }
         out.push(Text {
             kind: kind.into(),

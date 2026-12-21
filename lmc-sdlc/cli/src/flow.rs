@@ -3586,14 +3586,16 @@ fn stuck_question(st: &State, led: &[Value]) -> Option<String> {
     if stuck.is_empty() {
         return None;
     }
-    Some(format!(
-        "{}:\n{}\nHow should the build continue? If a task waits for your decision, type it.",
-        if stuck.len() == 1 {
-            "1 task is stuck".to_string()
-        } else {
-            format!("{} tasks are stuck", stuck.len())
-        },
-        stuck.join("\n")
+    let head = if stuck.len() == 1 {
+        "1 task is stuck:".to_string()
+    } else {
+        format!("{} tasks are stuck:", stuck.len())
+    };
+    Some(decide::listed(
+        &head,
+        &stuck,
+        "How should the build continue? If a task waits for your decision, type it.",
+        QUESTION_MAX - TAG_ROOM,
     ))
 }
 
@@ -4420,8 +4422,6 @@ const BASELINE_SHOWN_MAX: usize = 120;
 fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
     /// The longest text of a change that no requirement cites.
     const MISSING_MAX: usize = 400;
-    const TASKS: usize = 6;
-    const FILES: usize = 4;
     // One name throughout: the spec's heading, as in the status, the sign-off and the report.
     // A batch gives its counts first (BT-6).
     let mut s = match plan.is_batch() {
@@ -4516,66 +4516,93 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
         s += &format!(" {routing}");
     }
     let head = std::mem::take(&mut s);
+    let md = ctx.rel(&ctx.work(st).join("plan.md"));
     // After a replan the question says what the new plan removes, adds and builds again: the
     // requirements that cite a change do not show what the change took away.
-    s += &replan_note(ctx, st, plan);
-    for t in plan.tasks.iter().take(TASKS) {
-        let mut files = t
-            .files
-            .iter()
-            .take(FILES)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
-        if t.files.len() > FILES {
-            files += &format!(" +{} more", t.files.len() - FILES);
-        }
-        // A short check is shown whole. A long one is not clipped to a prefix that says nothing
-        // (five checks of one plan began `python3 -m unittest -v tests.test_… && python3 -c "…`):
-        // it is in plan.md, in full.
-        // A step the human does themselves is named as theirs: no agent is sent for it.
-        let whose = match (t.by_human(), t.why_human(), &t.repo) {
-            (true, "", _) => " (your step, no agent)".to_string(),
-            (true, why, _) => format!(" (your step, no agent: {why})"),
-            (false, _, Some(repo)) => format!(" (in {repo})"),
-            _ => String::new(),
-        };
-        if t.files.is_empty() {
-            files = "no repo file".into();
-        }
-        s += &format!(" {} {}{whose}: {files}", t.id, t.title);
-        if t.check.chars().count() <= BRIEF_CHECK_MAX && !t.check.contains('\n') {
-            s += &format!("; check `{}`", t.check);
-        } else {
-            s += "; check in plan.md";
-        }
-        s.push('.');
-    }
-    if plan.tasks.len() > TASKS {
-        s += &format!(" And {} more.", n(plan.tasks.len() - TASKS, "task"));
-    }
-    for a in &plan.irreversible {
-        s += &format!(" Irreversible: {}.", plan::irreversible_line(plan, a));
-    }
-    if let Some(k) = &plan.keep {
-        s += &format!(
-            " Keep rule: {} {} by {}; if it is not met, {} take the change out.",
-            k.metric,
-            k.threshold,
-            k.decide_by,
-            n(k.removal.tasks.len(), "removal task")
-        );
-    }
+    let replan = replan_note(ctx, st, plan);
     let stretch: Vec<&str> = plan
         .requirements
         .iter()
         .filter(|r| r.stretch())
         .map(|r| r.id.as_str())
         .collect();
-    if !stretch.is_empty() {
-        s += &format!(" From the stretch: {}.", all_ids(&stretch));
-    }
-    let md = ctx.rel(&ctx.work(st).join("plan.md"));
+    // The tasks, the irreversible actions and the baseline, with as much of each as `d` shows.
+    let body = |d: Detail| {
+        let mut s = replan.clone();
+        for t in plan.tasks.iter().take(d.tasks) {
+            // A step the human does themselves is named as theirs: no agent is sent for it.
+            let whose = match (t.by_human(), t.why_human(), &t.repo) {
+                (true, "", _) => " (your step, no agent)".to_string(),
+                (true, why, _) => format!(" (your step, no agent: {why})"),
+                (false, _, Some(repo)) => format!(" (in {repo})"),
+                _ => String::new(),
+            };
+            s += &format!(" {} {}{whose}", t.id, t.title);
+            if t.files.is_empty() {
+                s += ": no repo file";
+            } else if d.files > 0 {
+                s += &format!(": {}", t.files[..d.files.min(t.files.len())].join(", "));
+                if t.files.len() > d.files {
+                    s += &format!(" +{} more", t.files.len() - d.files);
+                }
+            }
+            // A short check is shown whole. A long one is not clipped to a prefix that says nothing
+            // (five checks of one plan began `python3 -m unittest -v tests.test_… && python3 -c "…`):
+            // it is in plan.md, in full.
+            if d.checks {
+                s += &if t.check.chars().count() <= BRIEF_CHECK_MAX && !t.check.contains('\n') {
+                    format!("; check `{}`", t.check)
+                } else {
+                    "; check in plan.md".to_string()
+                };
+            }
+            s.push('.');
+        }
+        if plan.tasks.len() > d.tasks {
+            s += &match d.tasks {
+                0 => format!(" Every task is in {md}."),
+                shown => format!(" And {} more.", n(plan.tasks.len() - shown, "task")),
+            };
+        }
+        if d.name_irreversible {
+            for a in &plan.irreversible {
+                s += &format!(" Irreversible: {}.", plan::irreversible_line(plan, a));
+            }
+        } else if !plan.irreversible.is_empty() {
+            s += &format!(
+                " Irreversible: {}, each in {md}; approving covers them.",
+                n(plan.irreversible.len(), "action")
+            );
+        }
+        if let Some(k) = &plan.keep {
+            s += &format!(
+                " Keep rule: {} {} by {}; if it is not met, {} take the change out.",
+                k.metric,
+                k.threshold,
+                k.decide_by,
+                n(k.removal.tasks.len(), "removal task")
+            );
+        }
+        if !stretch.is_empty() {
+            s += &format!(" From the stretch: {}.", all_ids(&stretch));
+        }
+        // The human approves that lmc runs it before the build, so the question names it.
+        if let Some(b) = &plan.baseline {
+            let cmd = b.check.trim();
+            let what = if !d.short_baseline
+                && cmd.chars().count() <= BASELINE_SHOWN_MAX
+                && !cmd.contains('\n')
+            {
+                format!("`{cmd}`")
+            } else {
+                format!("the command in {md}")
+            };
+            s += &format!(
+                " Baseline: lmc runs {what} before the first task, on the project as it is; if it fails, lmc asks you before the build starts."
+            );
+        }
+        s
+    };
     // What the ambition pass found, under the heading of each pile.
     let piles: String = plan
         .piles()
@@ -4585,24 +4612,10 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
             format!("\n{heading}:\n- {}", lines.join("\n- "))
         })
         .collect();
-    // The human approves that lmc runs it before the build, so the question names it.
-    if let Some(b) = &plan.baseline {
-        let cmd = b.check.trim();
-        s += &if cmd.chars().count() <= BASELINE_SHOWN_MAX && !cmd.contains('\n') {
-            format!(
-                " Baseline: lmc runs `{}` before the first task, on the project as it is; if it fails, lmc asks you before the build starts.",
-                cmd
-            )
-        } else {
-            format!(
-                " Baseline: lmc runs the command in {md} before the first task, on the project as it is; if it fails, lmc asks you before the build starts."
-            )
-        };
-    }
     // The planner's assumptions are not asked one by one: the approval covers them, so the
     // question lists them, each on a line of its own and in full. plan.md has every one.
-    let compose = |shown_changes: usize, shown: usize, with_piles: bool| {
-        let mut t = head.clone();
+    let compose = |head: &str, shown_changes: usize, shown: usize, with_piles: bool, d: Detail| {
+        let mut t = head.to_string();
         for c in changed.iter().take(shown_changes) {
             t += c;
         }
@@ -4610,7 +4623,7 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
             let more = changed.len() - shown_changes;
             t += &format!(" And {more} more of your changes: {md} lists them under Answers.");
         }
-        t += &s;
+        t += &body(d);
         if with_piles {
             t += &piles;
         } else {
@@ -4645,7 +4658,9 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
         t + &format!("Full plan, with every check: {md}.")
     };
     // A pop-up cuts a long question: fewer assumptions, then fewer changes, until it fits; then
-    // the same without the piles, which plan.md holds.
+    // the same without the piles, which plan.md holds. Then less of the tasks: no checks, no
+    // files, fewer tasks, and the baseline by name only. The approve sentence and the
+    // irreversible actions stay: the approval covers them.
     let all = ASSUMPTIONS_SHOWN.min(plan.assumptions.len());
     let cuts: Vec<(usize, usize)> = (0..=all)
         .rev()
@@ -4655,15 +4670,65 @@ fn brief(ctx: &Ctx, st: &State, plan: &Plan, max: usize) -> String {
     let with = [true, false]
         .into_iter()
         .take(1 + usize::from(!piles.is_empty()));
-    let tries = with.flat_map(|p| cuts.iter().map(move |(c, k)| (*c, *k, p)));
+    let full = Detail::FULL;
+    let lean = Detail {
+        checks: false,
+        files: 0,
+        ..full
+    };
+    let less = [Detail {
+        checks: false,
+        ..full
+    }]
+    .into_iter()
+    .chain((0..=full.tasks).rev().map(|tasks| Detail { tasks, ..lean }))
+    .chain([Detail {
+        tasks: 0,
+        short_baseline: true,
+        ..lean
+    }]);
+    let least = Detail {
+        tasks: 0,
+        short_baseline: true,
+        name_irreversible: false,
+        ..lean
+    };
+    // The last of the tries above: without the piles, when there are any.
+    let with_piles = piles.is_empty();
+    let tries = with
+        .flat_map(|p| cuts.iter().map(move |(c, k)| (*c, *k, p, full)))
+        .chain(less.chain([least]).map(|d| (0, 0, with_piles, d)));
     let mut text = String::new();
-    for (c, k, p) in tries {
-        text = compose(c, k, p);
+    for (c, k, p, d) in tries {
+        text = compose(&head, c, k, p, d);
         if text.chars().count() <= max {
-            break;
+            return text;
         }
     }
-    text
+    // The title and the counts give way last: what the approval covers stays in the question.
+    let over = text.chars().count() - max;
+    let head = clip_words(&head, head.chars().count().saturating_sub(over));
+    compose(&head, 0, 0, with_piles, least)
+}
+
+/// How much of each task and of the baseline the approval question shows.
+#[derive(Clone, Copy)]
+struct Detail {
+    tasks: usize,
+    files: usize,
+    checks: bool,
+    short_baseline: bool,
+    name_irreversible: bool,
+}
+
+impl Detail {
+    const FULL: Detail = Detail {
+        tasks: 6,
+        files: 4,
+        checks: true,
+        short_baseline: false,
+        name_irreversible: true,
+    };
 }
 
 /// Every id: `R1`, `R1 and R2`, `R1, R2 and R3`.

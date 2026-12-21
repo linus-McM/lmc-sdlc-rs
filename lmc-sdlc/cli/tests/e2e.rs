@@ -7217,6 +7217,85 @@ fn a_long_approval_question_starts_with_its_ask_and_fits_the_pop_up() {
     assert!(q.ends_with(']'), "{q}");
 }
 
+/// The approval question fits the pop-up whatever the plan holds: with more tasks, files and
+/// assumptions than it can show, it shows less of each and still names the irreversible actions.
+#[test]
+fn a_plan_too_big_for_the_pop_up_is_still_asked_whole() {
+    let r = Repo {
+        auto: true,
+        ..Repo::new()
+    };
+    r.answer_all(&r.lmc(&["init", "spec.md"]), |_| "Go on without".into());
+    r.lmc(&["init", "spec.md"]);
+    let tasks: Vec<Value> = (1..=11)
+        .map(|i| {
+            let files: Vec<String> = (1..=6)
+                .map(|f| format!("src/ui/screens/CompassGuide/part{i}/compassGuideLayout{f}.ts"))
+                .collect();
+            json!({"id": format!("T{i}"), "title": format!("lay out the compass guide for tablets, part {i}"),
+                   "req": [if i % 2 == 0 { "R2" } else { "R1" }], "files": files,
+                   "check": format!("npx jest src/ui/screens/CompassGuide/part{i}")})
+        })
+        .collect();
+    let assumptions: Vec<String> = (1..=7)
+        .map(|i| {
+            format!(
+                "Assumption {i}: {}",
+                "the tablet layout keeps the order of sections of the phone. ".repeat(3)
+            )
+        })
+        .collect();
+    r.plan(json!({"tasks": tasks, "assumptions": assumptions,
+        "irreversible": [{"action": "email the customer", "rule": "ask Bash(mail *)", "task": null}],
+        "baseline": {"check": "npx jest --ci"}}));
+    let v = r.to_ready();
+    assert!(is_decision(&v), "{v}");
+    let q = question(&v);
+    assert!(
+        q.chars().count() <= 1900,
+        "{} characters: {q}",
+        q.chars().count()
+    );
+    assert!(
+        q.starts_with("Approve this plan, or type what to change?"),
+        "{q}"
+    );
+    assert!(q.contains(" Irreversible: "), "{q}");
+    assert!(q.contains("lmc/add-greeting/plan.md"), "{q}");
+}
+
+/// When the irreversible actions alone are too long to name, the question counts them and points
+/// to plan.md: the approval still says it covers them.
+#[test]
+fn irreversible_actions_too_long_to_name_are_counted_in_the_approval_question() {
+    let r = Repo::new();
+    r.lmc(&["init", "spec.md"]);
+    let irreversible: Vec<Value> = (1..=15)
+        .map(|i| {
+            json!({"action": format!("email customer group {i} {}", "about the new tablet layout ".repeat(4)),
+                   "rule": "ask Bash(mail *)", "task": null})
+        })
+        .collect();
+    r.plan(json!({"irreversible": irreversible}));
+    let v = r.to_ready();
+    let q = question(&v);
+    assert!(
+        q.chars().count() <= 1900,
+        "{} characters: {q}",
+        q.chars().count()
+    );
+    assert!(
+        q.contains(
+            " Irreversible: 15 actions, each in lmc/add-greeting/plan.md; approving covers them."
+        ),
+        "{q}"
+    );
+    assert!(
+        q.ends_with("Full plan, with every check: lmc/add-greeting/plan.md. [lmc approve-1]"),
+        "{q}"
+    );
+}
+
 /// I17-03: the first sign-off question begins with what the human does, and shows fewer
 /// findings when they would make it longer than the pop-up shows; signoff.md has every one.
 #[test]
